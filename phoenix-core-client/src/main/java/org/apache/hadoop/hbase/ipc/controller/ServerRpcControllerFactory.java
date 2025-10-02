@@ -17,11 +17,9 @@
  */
 package org.apache.hadoop.hbase.ipc.controller;
 
-import java.util.List;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.hbase.CellScannable;
-import org.apache.hadoop.hbase.CellScanner;
 import org.apache.hadoop.hbase.ipc.HBaseRpcController;
+import org.apache.hadoop.hbase.ipc.RpcControllerFactory;
 import org.apache.phoenix.compat.hbase.CompatRPCControllerFactory;
 
 /**
