@@ -216,7 +216,11 @@ public enum ExpressionType {
   ProtoExistsFunction(ProtoExistsFunction.class),
   ProtoArrayLengthFunction(ProtoArrayLengthFunction.class),
   ProtoFieldTypeFunction(ProtoFieldTypeFunction.class),
-  ProtoValueAtTagFunction(ProtoValueAtTagFunction.class);
+  ProtoValueAtTagFunction(ProtoValueAtTagFunction.class),
+  L2DistanceFunction(L2DistanceFunction.class),
+  L2DistanceSquaredFunction(L2DistanceSquaredFunction.class),
+  CosineDistanceFunction(CosineDistanceFunction.class),
+  InnerProductDistanceFunction(InnerProductDistanceFunction.class);
 
   ExpressionType(Class<? extends Expression> clazz) {
     this.clazz = clazz;
