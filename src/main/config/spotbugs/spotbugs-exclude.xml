@@ -100,4 +100,22 @@ limitations under the License.
     <Class name="org.apache.phoenix.schema.types.PProtobuf" />
     <BugPattern name="HE_INHERITS_EQUALS_USE_HASHCODE" />
   </Match>
+  <Match>
+    <!-- Vector data types are singletons that compare by class through PDataType -->
+    <Or>
+      <Class name="org.apache.phoenix.schema.types.PVectorFloat" />
+      <Class name="org.apache.phoenix.schema.types.PVectorDouble" />
+    </Or>
+    <BugPattern name="HE_INHERITS_EQUALS_USE_HASHCODE" />
+  </Match>
+  <Match>
+    <!-- ANTLR generates the lexer and the parser. These findings come from the grammar. -->
+    <Class name="~org\.apache\.phoenix\.parse\.PhoenixSQL(Lexer|Parser)(\$.*)?" />
+    <Or>
+      <BugPattern name="SF_SWITCH_NO_DEFAULT" />
+      <BugPattern name="EI_EXPOSE_REP" />
+      <BugPattern name="EI_EXPOSE_REP2" />
+      <BugPattern name="RCN_REDUNDANT_NULLCHECK_OF_NONNULL_VALUE" />
+    </Or>
+  </Match>
 </FindBugsFilter>
