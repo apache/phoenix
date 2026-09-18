@@ -22,6 +22,7 @@ import static org.apache.phoenix.schema.PTableImpl.getColumnsToClone;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -221,6 +222,10 @@ public class ConnectionlessQueryServicesImpl extends DelegateQueryServices
 
   protected String getIdxCdcTrackerDDL() {
     return setSystemDDLProperties(QueryConstants.CREATE_IDX_CDC_TRACKER_METADATA);
+  }
+
+  protected String getVectorCentroidDDL() {
+    return setSystemDDLProperties(QueryConstants.CREATE_VECTOR_CENTROID_METADATA);
   }
 
   private String setSystemDDLProperties(String ddl) {
@@ -502,6 +507,10 @@ public class ConnectionlessQueryServicesImpl extends DelegateQueryServices
         }
         try {
           metaConnection.createStatement().executeUpdate(getIdxCdcTrackerDDL());
+        } catch (TableAlreadyExistsException ignore) {
+        }
+        try (Statement statement = metaConnection.createStatement()) {
+          statement.executeUpdate(getVectorCentroidDDL());
         } catch (TableAlreadyExistsException ignore) {
         }
       } catch (SQLException e) {

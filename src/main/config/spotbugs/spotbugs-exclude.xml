@@ -118,4 +118,10 @@ limitations under the License.
       <BugPattern name="RCN_REDUNDANT_NULLCHECK_OF_NONNULL_VALUE" />
     </Or>
   </Match>
+  <Match>
+    <!-- The vector centroid table name constants follow the PhoenixDatabaseMetaData pattern -->
+    <Class name="org.apache.phoenix.jdbc.PhoenixDatabaseMetaData" />
+    <Field name="~SYSTEM_VECTOR_CENTROID_.*_BYTES" />
+    <BugPattern name="MS_MUTABLE_ARRAY" />
+  </Match>
 </FindBugsFilter>
