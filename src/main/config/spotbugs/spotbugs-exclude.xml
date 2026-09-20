@@ -124,4 +124,10 @@ limitations under the License.
     <Field name="~SYSTEM_VECTOR_CENTROID_.*_BYTES" />
     <BugPattern name="MS_MUTABLE_ARRAY" />
   </Match>
+  <Match>
+    <!-- The region server sets its configuration once. The cache only reads it. -->
+    <Class name="org.apache.phoenix.cache.VectorCentroidCache" />
+    <Method name="setServerConfiguration" />
+    <BugPattern name="EI_EXPOSE_STATIC_REP2" />
+  </Match>
 </FindBugsFilter>
