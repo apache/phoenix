@@ -128,7 +128,7 @@
     <commons-codec.version>1.16.0</commons-codec.version>
     <jodatime.version>2.10.5</jodatime.version>
     <joni.version>2.1.31</joni.version>
-    <omid.version>1.1.4-SNAPSHOT-HBase3</omid.version>
+    <omid.version>1.1.4-SNAPSHOT-asd</omid.version>
     <stream.version>2.9.5</stream.version>
     <icu4j.version>72.1</icu4j.version>
     <guice.version>5.1.0</guice.version>
@@ -1618,6 +1618,13 @@
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-failsafe-plugin</artifactId>
+          <dependencies>
+            <dependency>
+              <groupId>org.apache.maven.surefire</groupId>
+              <artifactId>surefire-junit47</artifactId>
+              <version>3.2.5</version>
+            </dependency>
+          </dependencies>
           <!-- Common settings for all executions -->
           <configuration>
             <encoding>UTF-8</encoding>
@@ -1948,6 +1955,13 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
+          <dependencies>
+            <dependency>
+              <groupId>org.apache.maven.surefire</groupId>
+              <artifactId>surefire-junit47</artifactId>
+              <version>3.2.5</version>
+            </dependency>
+          </dependencies>
         <configuration>
           <forkCount>${numForkedUT}</forkCount>
           <reuseForks>true</reuseForks>
