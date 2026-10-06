@@ -138,4 +138,18 @@ limitations under the License.
     </Or>
     <BugPattern name="CT_CONSTRUCTOR_THROW" />
   </Match>
+  <Match>
+    <!-- Centroid models and index metrics sources are shared on purpose. Callers only read them. -->
+    <Or>
+      <Class name="org.apache.phoenix.index.vector.CentroidManager$Model" />
+      <Class name="org.apache.phoenix.hbase.index.metrics.MetricsIndexerSourceFactory" />
+    </Or>
+    <BugPattern name="EI_EXPOSE_REP" />
+  </Match>
+  <Match>
+    <!-- The scorecard query uses the escaped name of the index table. No user text goes in. -->
+    <Class name="org.apache.phoenix.index.vector.VectorIndexScorecard" />
+    <Method name="countPostings" />
+    <BugPattern name="SQL_NONCONSTANT_STRING_PASSED_TO_EXECUTE" />
+  </Match>
 </FindBugsFilter>

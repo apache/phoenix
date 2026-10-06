@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <!DOCTYPE suppressions PUBLIC
         "-//Puppy Crawl//DTD Suppressions 1.1//EN"
-        "http://www.puppycrawl.com/dtds/suppressions_1_1.dtd">
+        "https://checkstyle.org/dtds/suppressions_1_1.dtd">
 <!--
 Licensed to the Apache Software Foundation (ASF) under one or more
 contributor license agreements.  See the NOTICE file distributed with
@@ -40,6 +40,10 @@ limitations under the License.
 
   <!-- And likewise in ubenchmark -->
   <suppress checks="JavadocPackage" files="StatementTest.java"/>
+
+  <!-- The server module shares the vector index package with the client module. The client
+       module holds the package-info.java file of the package. -->
+  <suppress checks="JavadocPackage" files="phoenix-core-server[/\\]src[/\\]main[/\\]java[/\\]org[/\\]apache[/\\]phoenix[/\\]index[/\\]vector[/\\]"/>
 
   <!-- Method names in Resource can have underscores -->
   <suppress checks="MethodName" files="CalciteResource.java"/>
