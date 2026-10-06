@@ -134,6 +134,7 @@ limitations under the License.
     <!-- Vector plans and functions validate their arguments in the constructor -->
     <Or>
       <Class name="org.apache.phoenix.execute.VectorIndexScanPlan" />
+      <Class name="org.apache.phoenix.expression.function.BsonVectorValueFunction" />
     </Or>
     <BugPattern name="CT_CONSTRUCTOR_THROW" />
   </Match>
