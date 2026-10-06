@@ -130,4 +130,11 @@ limitations under the License.
     <Method name="setServerConfiguration" />
     <BugPattern name="EI_EXPOSE_STATIC_REP2" />
   </Match>
+  <Match>
+    <!-- Vector plans and functions validate their arguments in the constructor -->
+    <Or>
+      <Class name="org.apache.phoenix.execute.VectorIndexScanPlan" />
+    </Or>
+    <BugPattern name="CT_CONSTRUCTOR_THROW" />
+  </Match>
 </FindBugsFilter>
