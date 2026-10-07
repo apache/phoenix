@@ -152,4 +152,30 @@ limitations under the License.
     <Method name="countPostings" />
     <BugPattern name="SQL_NONCONSTANT_STRING_PASSED_TO_EXECUTE" />
   </Match>
+  <Match>
+    <!-- The index fsck tool shares connections, configuration, and reports with its providers
+         on purpose. The tool is a command line program, not a library API. -->
+    <Or>
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.IndexFsckContext" />
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.IndexFsckTool" />
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.Report" />
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.ivf.IvfIndexContext" />
+      <Class name="~org\.apache\.phoenix\.mapreduce\.index\.fsck\.ivf\.IvfIndexReader(\$.*)?" />
+    </Or>
+    <Or>
+      <BugPattern name="EI_EXPOSE_REP" />
+      <BugPattern name="EI_EXPOSE_REP2" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- The context opens its connections and reads the index metric in the constructor -->
+    <Class name="org.apache.phoenix.mapreduce.index.fsck.ivf.IvfIndexContext" />
+    <BugPattern name="CT_CONSTRUCTOR_THROW" />
+  </Match>
+  <Match>
+    <!-- The tool reports every failure, including unchecked exceptions, as an exit code -->
+    <Class name="org.apache.phoenix.mapreduce.index.fsck.IndexFsckTool" />
+    <Method name="run" />
+    <BugPattern name="REC_CATCH_EXCEPTION" />
+  </Match>
 </FindBugsFilter>
