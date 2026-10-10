@@ -185,6 +185,8 @@ public interface QueryServices extends SQLCloseable {
   // Minimum time in milliseconds from the last rebuild of a vector index to the start of an
   // automatic rebuild. Manual rebuilds do not use this value.
   String VECTOR_REBUILD_MIN_INTERVAL_MS_ATTRIB = "phoenix.vector.rebuild.min.interval.ms";
+  // The maximum off-heap memory, in bytes, for the loaded HNSW graph segments of one JVM
+  String HNSW_OFFHEAP_MAX_BYTES_ATTRIB = "phoenix.vector.hnsw.offheap.max.bytes";
   public static final String HA_GROUP_NAME_ATTRIB = "phoenix.ha.group";
   public static final String AUTO_UPGRADE_WHITELIST_ATTRIB = "phoenix.client.autoUpgradeWhiteList";
   // Mainly for testing to force spilling

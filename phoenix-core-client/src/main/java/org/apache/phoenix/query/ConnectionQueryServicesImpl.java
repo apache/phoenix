@@ -2930,10 +2930,6 @@ public class ConnectionQueryServicesImpl extends DelegateQueryServices
     }
   }
 
-  private void dropTable(byte[] tableNameToDelete) throws SQLException {
-    dropTables(Collections.<byte[]> singletonList(tableNameToDelete));
-  }
-
   @Override
   public void truncateTable(String schemaName, String tableName, boolean isNamespaceMapped,
     boolean preserveSplits) throws SQLException {

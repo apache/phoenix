@@ -226,6 +226,10 @@
       <artifactId>opentelemetry-context</artifactId>
       <scope>provided</scope>
     </dependency>
+    <dependency>
+      <groupId>io.github.jbellis</groupId>
+      <artifactId>jvector</artifactId>
+    </dependency>
   </dependencies>
 
   <build>

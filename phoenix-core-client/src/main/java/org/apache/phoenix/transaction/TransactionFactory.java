@@ -31,7 +31,7 @@ public class TransactionFactory {
     OMID((byte) 2, OmidTransactionProvider.getInstance());
 
     private final byte code;
-    private final PhoenixTransactionProvider provider;
+    private final transient PhoenixTransactionProvider provider;
 
     Provider(byte code, PhoenixTransactionProvider provider) {
       this.code = code;

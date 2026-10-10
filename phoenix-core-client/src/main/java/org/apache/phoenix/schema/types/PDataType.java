@@ -103,7 +103,8 @@ public abstract class PDataType<T> implements DataType<T>, Comparable<PDataType<
   }
 
   /**
-   * Returns true if {@link PDataType} supports equality operators (=,!=,<,>,<=,>=) otherwise false.
+   * Returns true if {@link PDataType} supports the comparison operators
+   * {@code =, !=, <, >, <=, >=}, otherwise false.
    */
   public boolean isComparisonSupported() {
     return true;

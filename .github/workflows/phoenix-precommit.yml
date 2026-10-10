@@ -156,7 +156,7 @@ jobs:
           GITHUB_USE_TOKEN: "true"
           PATCHDIR: ${{ github.workspace }}/yetus-general-check/output
           PLUGINS: "all,-findbugs,-gitlab,-jira,-unit"
-          SET_JAVA_HOME: /usr/lib/jvm/java-8-openjdk-amd64
+          SET_JAVA_HOME: /usr/lib/jvm/java-11-openjdk-amd64
           SOURCEDIR: ${{ github.workspace }}/src
           TESTS_FILTER: dummy
           YETUSDIR: ${{ github.workspace }}/yetus
@@ -243,7 +243,7 @@ jobs:
           GITHUB_USE_TOKEN: "true"
           PATCHDIR: ${{ github.workspace }}/yetus-unit-check/output
           PLUGINS: "github,htmlout,maven,unit"
-          SET_JAVA_HOME: /usr/lib/jvm/java-8-openjdk-amd64
+          SET_JAVA_HOME: /usr/lib/jvm/java-11-openjdk-amd64
           SOURCEDIR: ${{ github.workspace }}/src
           TESTS_FILTER: dummy
           YETUSDIR: ${{ github.workspace }}/yetus

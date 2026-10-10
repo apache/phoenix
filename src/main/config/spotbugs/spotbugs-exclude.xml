@@ -200,4 +200,38 @@ limitations under the License.
     <Field name="VECTOR_LOCAL_INDEX_COLUMN_FAMILY_BYTES" />
     <BugPattern name="MS_MUTABLE_ARRAY" />
   </Match>
+  <Match>
+    <!-- Java 11 bytecode for try-with-resources has a null check that the source does not have -->
+    <Class name="org.apache.phoenix.index.vector.VectorIndexRebuilder" />
+    <Or>
+      <Method name="rebuild" />
+      <Method name="reconcile" />
+    </Or>
+    <Or>
+      <BugPattern name="NP_LOAD_OF_KNOWN_NULL_VALUE" />
+      <BugPattern name="RCN_REDUNDANT_NULLCHECK_OF_NULL_VALUE" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- The input format reports every failure, including unchecked exceptions, in one way -->
+    <Class name="org.apache.phoenix.mapreduce.PhoenixServerBuildIndexInputFormat" />
+    <Method name="getQueryPlan" />
+    <BugPattern name="REC_CATCH_EXCEPTION" />
+  </Match>
+  <Match>
+    <!-- A segment is immutable. It shares its arrays with callers that only read them. -->
+    <Or>
+      <Class name="org.apache.phoenix.hbase.index.hnsw.HnswSegment" />
+      <Class name="org.apache.phoenix.hbase.index.hnsw.HnswSegment$KeyStream" />
+    </Or>
+    <Or>
+      <BugPattern name="EI_EXPOSE_REP" />
+      <BugPattern name="EI_EXPOSE_REP2" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- The segment store validates its group size in the constructor -->
+    <Class name="org.apache.phoenix.hbase.index.hnsw.HnswSegmentStore" />
+    <BugPattern name="CT_CONSTRUCTOR_THROW" />
+  </Match>
 </FindBugsFilter>
