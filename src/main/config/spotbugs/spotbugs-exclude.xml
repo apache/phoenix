@@ -194,4 +194,10 @@ limitations under the License.
     <Class name="org.apache.phoenix.index.GlobalIndexChecker$GlobalIndexScanner" />
     <BugPattern name="CT_CONSTRUCTOR_THROW" />
   </Match>
+  <Match>
+    <!-- The hidden vector family name follows the other byte[] constants of QueryConstants -->
+    <Class name="org.apache.phoenix.query.QueryConstants" />
+    <Field name="VECTOR_LOCAL_INDEX_COLUMN_FAMILY_BYTES" />
+    <BugPattern name="MS_MUTABLE_ARRAY" />
+  </Match>
 </FindBugsFilter>

@@ -112,9 +112,14 @@ import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.USE_STATS_FOR_PARA
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_CENTROID_GENERATION;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_DIMENSION;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_DISTANCE_METRIC;
+import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_HNSW_ALPHA;
+import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_HNSW_EF_CONSTRUCTION;
+import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_HNSW_M;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_INDEX_ALGORITHM;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_IVF_LISTS;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_IVF_SAMPLE_SIZE;
+import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_PQ_SEGMENTS;
+import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VECTOR_QUANTIZATION_TYPE;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VIEW_CONSTANT;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VIEW_INDEX_ID_DATA_TYPE;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.VIEW_STATEMENT;
@@ -250,7 +255,6 @@ import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.jdbc.PhoenixDatabaseMetaData;
 import org.apache.phoenix.jdbc.PhoenixStatement;
 import org.apache.phoenix.monitoring.TableMetricsManager;
-import org.apache.phoenix.optimize.DistanceMetric;
 import org.apache.phoenix.parse.AddColumnStatement;
 import org.apache.phoenix.parse.AlterIndexStatement;
 import org.apache.phoenix.parse.AlterProtobufDescriptorStatement;
@@ -386,9 +390,11 @@ public class MetaDataClient {
     + SCHEMA_VERSION + "," + STREAMING_TOPIC_NAME + "," + INDEX_WHERE + "," + CDC_INCLUDE_TABLE
     + "," + TTL + "," + ROW_KEY_MATCHER + "," + IS_STRICT_TTL + "," + INDEX_CONSISTENCY + ","
     + VECTOR_INDEX_ALGORITHM + "," + VECTOR_DISTANCE_METRIC + "," + VECTOR_DIMENSION + ","
-    + VECTOR_IVF_LISTS + "," + VECTOR_IVF_SAMPLE_SIZE + "," + VECTOR_CENTROID_GENERATION
+    + VECTOR_IVF_LISTS + "," + VECTOR_IVF_SAMPLE_SIZE + "," + VECTOR_CENTROID_GENERATION + ","
+    + VECTOR_HNSW_M + "," + VECTOR_HNSW_EF_CONSTRUCTION + "," + VECTOR_HNSW_ALPHA + ","
+    + VECTOR_QUANTIZATION_TYPE + "," + VECTOR_PQ_SEGMENTS
     + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-    + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
   private static final String CREATE_SCHEMA = "UPSERT INTO " + SYSTEM_CATALOG_SCHEMA + ".\""
     + SYSTEM_CATALOG_TABLE + "\"( " + TABLE_SCHEM + "," + TABLE_NAME + ") VALUES (?,?)";
@@ -1567,7 +1573,7 @@ public class MetaDataClient {
             dataTableRef.getTable().getTableName().getString(), false, PIndexState.ACTIVE);
       alterIndex(indexStatement);
 
-      if (index.isVectorIndex()) {
+      if (index.getVectorIndexType() == VectorIndexType.IVF) {
         // Set the first scorecard counts from the built index. Inline index maintenance then
         // changes them.
         try (PhoenixConnection internal = CentroidManager.newInternalConnection(connection)) {
@@ -1658,8 +1664,8 @@ public class MetaDataClient {
    * column.
    * @return MutationState from population of index table from data table
    */
-  public MutationState createIndex(CreateIndexStatement statement, byte[][] splits)
-    throws SQLException {
+  public MutationState createIndex(CreateIndexStatement statement, byte[][] splits,
+    PTable.VectorIndex vectorIndex) throws SQLException {
     IndexKeyConstraint ik = statement.getIndexConstraint();
     TableName indexTableName = statement.getIndexTableName();
 
@@ -1784,15 +1790,9 @@ public class MetaDataClient {
           col.getName().getString(), col.isRowTimestamp()));
       }
 
-      boolean isVectorIndex = statement.getIndexType() == IndexType.VECTOR_GLOBAL;
-      if (isVectorIndex && splits != null && splits.length > 0) {
-        verifyVectorIndexSplits(dataTable, tableProps);
-      }
-      if (isVectorIndex) {
-        addVectorCentroidIdColumn(allPkColumns, columnDefs);
-      }
-      List<ColumnDef> vectorColDefs = isVectorIndex ? new ArrayList<ColumnDef>() : null;
-      Integer vectorDimension = null;
+      List<ColumnDef> vectorColDefs = prepareVectorIndexColumns(statement, dataTable, splits,
+        vectorIndex, tableProps, allPkColumns, columnDefs);
+      boolean isVectorIndex = vectorColDefs != null;
 
       PhoenixStatement phoenixStatment = new PhoenixStatement(connection);
       StatementContext context = new StatementContext(phoenixStatment, resolver);
@@ -1807,7 +1807,12 @@ public class MetaDataClient {
         expressionIndexCompiler.reset();
         Expression expression = parseNode.accept(expressionIndexCompiler);
         validateIndexExpression(expressionIndexCompiler, expression);
-        unusedPkColumns.remove(expression);
+        // A VECTOR_LOCAL index keeps all primary key columns of the data table in its primary key.
+        // This includes a vector column of the key, which the index also keeps in another column.
+        // IndexMaintainer needs all of these columns.
+        if (statement.getIndexType() != IndexType.VECTOR_LOCAL) {
+          unusedPkColumns.remove(expression);
+        }
 
         // Go through parse node to get string as otherwise we
         // can lose information during compilation
@@ -1844,9 +1849,8 @@ public class MetaDataClient {
         }
         indexedColumnNames.add(colName);
         if (isVectorIndex) {
-          vectorDimension = expression.getMaxLength();
           vectorColDefs.add(vectorIndexColumnDef(dataTable, colRef, expression, expressionStr,
-            pair.getSecond(), isRowTimestamp));
+            pair.getSecond(), isRowTimestamp, statement.getIndexType() == IndexType.VECTOR_LOCAL));
         } else {
           PDataType dataType =
             IndexUtil.getIndexColumnDataType(expression.isNullable(), expression.getDataType());
@@ -1984,7 +1988,7 @@ public class MetaDataClient {
       tableProps.put(MetaDataUtil.DATA_TABLE_NAME_PROP_NAME,
         dataTable.getPhysicalName().getString());
       if (isVectorIndex) {
-        putVectorIndexProperties(statement, vectorDimension, tableProps);
+        putVectorIndexProperties(vectorIndex, tableProps);
       }
       CreateTableStatement tableStatement = FACTORY.createTable(indexTableName,
         statement.getProps(), columnDefs, pk, statement.getSplitNodes(), PTableType.INDEX,
@@ -2002,7 +2006,7 @@ public class MetaDataClient {
     if (LOGGER.isInfoEnabled())
       LOGGER.info("Created index " + table.getName().getString() + " at " + table.getTimeStamp());
 
-    if (table.isVectorIndex()) {
+    if (table.getVectorIndexType() == VectorIndexType.IVF) {
       enqueueScorecardReconciliation(table);
     }
 
@@ -2020,11 +2024,14 @@ public class MetaDataClient {
       return new MutationState(0, 0, connection);
     }
 
-    // If we create index in create_disabled state, we will build them later
-    if (table.getIndexState() == PIndexState.CREATE_DISABLE) {
+    // If we create index in create_disabled state, we will build them later. An HNSW index stays
+    // in BUILDING state until IndexTool builds its segments.
+    if (
+      table.getIndexState() == PIndexState.CREATE_DISABLE
+        || table.getVectorIndexType() == VectorIndexType.HNSW
+    ) {
       return new MutationState(0, 0, connection);
     }
-
     // A vector index must have a trained centroid generation before the build. buildVectorIndex
     // trains the first generation and then builds the index rows. If another rebuild holds the
     // claim, or the training does not complete, it does not build the index rows.
@@ -2077,6 +2084,30 @@ public class MetaDataClient {
   }
 
   /**
+   * Checks the splits of a vector index and adds the key columns that the algorithm needs. An IVF
+   * index adds the centroid ID column to its primary key. An HNSW index has only the primary key
+   * columns of the data table.
+   * @return an empty list for the vector column definitions, or null if the index is not a vector
+   *         index
+   */
+  private static List<ColumnDef> prepareVectorIndexColumns(CreateIndexStatement statement,
+    PTable dataTable, byte[][] splits, PTable.VectorIndex vectorIndex,
+    Map<String, Object> tableProps, List<ColumnDefInPkConstraint> allPkColumns,
+    List<ColumnDef> columnDefs) throws SQLException {
+    IndexType indexType = statement.getIndexType();
+    if (indexType != IndexType.VECTOR_GLOBAL && indexType != IndexType.VECTOR_LOCAL) {
+      return null;
+    }
+    if (indexType == IndexType.VECTOR_GLOBAL && splits != null && splits.length > 0) {
+      verifyVectorIndexSplits(dataTable, tableProps);
+    }
+    if (VectorIndexType.fromAlgorithm(vectorIndex.getAlgorithm()) == VectorIndexType.IVF) {
+      addVectorCentroidIdColumn(allPkColumns, columnDefs);
+    }
+    return new ArrayList<>();
+  }
+
+  /**
    * Adds the centroid id column to the index row key. The centroid id groups the rows of a vector
    * index into one posting list for each centroid.
    */
@@ -2091,10 +2122,12 @@ public class MetaDataClient {
 
   /**
    * Returns the definition of the covered column that holds the indexed vector. The vector is not
-   * part of the row key, so the column goes into a column family of the data table.
+   * part of the row key, so the column goes into a column family of the data table. A VECTOR_LOCAL
+   * index keeps the column in the hidden family of the data table.
    */
   private static ColumnDef vectorIndexColumnDef(PTable dataTable, ColumnRef colRef,
-    Expression expression, String expressionStr, SortOrder sortOrder, boolean isRowTimestamp) {
+    Expression expression, String expressionStr, SortOrder sortOrder, boolean isRowTimestamp,
+    boolean isLocal) {
     String defaultFamily = dataTable.getDefaultFamilyName() != null
       ? dataTable.getDefaultFamilyName().getString()
       : QueryConstants.DEFAULT_COLUMN_FAMILY;
@@ -2110,6 +2143,10 @@ public class MetaDataClient {
       vectorColDefName =
         ColumnName.caseSensitiveColumnName(defaultFamily, IndexUtil.getIndexColumnName(null, name));
     }
+    if (isLocal) {
+      vectorColDefName = ColumnName.caseSensitiveColumnName(
+        QueryConstants.VECTOR_LOCAL_INDEX_COLUMN_FAMILY, vectorColDefName.getColumnName());
+    }
     return FACTORY.columnDef(vectorColDefName, expression.getDataType().getSqlTypeName(),
       expression.isNullable(), expression.getMaxLength(), expression.getScale(), false, sortOrder,
       expressionStr, isRowTimestamp);
@@ -2119,14 +2156,18 @@ public class MetaDataClient {
    * Puts the normalized vector index metadata into the table properties. createTableInternal writes
    * these properties to SYSTEM.CATALOG.
    */
-  private static void putVectorIndexProperties(CreateIndexStatement statement,
-    Integer vectorDimension, Map<String, Object> tableProps) {
-    tableProps.put(VECTOR_INDEX_ALGORITHM, statement.getVectorAlgorithm().toUpperCase());
-    tableProps.put(VECTOR_DISTANCE_METRIC,
-      DistanceMetric.fromString(statement.getVectorMetric()).name());
-    tableProps.put(VECTOR_DIMENSION, vectorDimension);
-    tableProps.put(VECTOR_IVF_LISTS, statement.getVectorLists());
-    tableProps.put(VECTOR_IVF_SAMPLE_SIZE, statement.getVectorSampleSize());
+  private static void putVectorIndexProperties(PTable.VectorIndex vectorIndex,
+    Map<String, Object> tableProps) {
+    tableProps.put(VECTOR_INDEX_ALGORITHM, vectorIndex.getAlgorithm());
+    tableProps.put(VECTOR_DISTANCE_METRIC, vectorIndex.getDistanceMetric());
+    tableProps.put(VECTOR_DIMENSION, vectorIndex.getDimension());
+    tableProps.put(VECTOR_IVF_LISTS, vectorIndex.getIvfLists());
+    tableProps.put(VECTOR_IVF_SAMPLE_SIZE, vectorIndex.getIvfSampleSize());
+    tableProps.put(VECTOR_HNSW_M, vectorIndex.getHnswM());
+    tableProps.put(VECTOR_HNSW_EF_CONSTRUCTION, vectorIndex.getHnswEfConstruction());
+    tableProps.put(VECTOR_HNSW_ALPHA, vectorIndex.getHnswAlpha());
+    tableProps.put(VECTOR_QUANTIZATION_TYPE, vectorIndex.getQuantizationType());
+    tableProps.put(VECTOR_PQ_SEGMENTS, vectorIndex.getPqSegments());
   }
 
   /**
@@ -2801,6 +2842,9 @@ public class MetaDataClient {
         ? SchemaUtil.isNamespaceMappingEnabled(tableType, connection.getQueryServices().getProps())
         : parent.isNamespaceMapped();
       boolean isLocalIndex = indexType == IndexType.LOCAL;
+      // A VECTOR_LOCAL index uses the data table as its physical table, as a local index does. It
+      // has no index id.
+      boolean isVectorLocalIndex = indexType == IndexType.VECTOR_LOCAL;
       QualifierEncodingScheme encodingScheme = NON_ENCODED_QUALIFIERS;
       ImmutableStorageScheme immutableStorageScheme = ONE_CELL_PER_COLUMN;
       int baseTableColumnCount = tableType == PTableType.VIEW
@@ -2836,7 +2880,9 @@ public class MetaDataClient {
             .buildException();
         }
         ttl = getCompatibleTTLExpression(ttlProp, tableType, viewType, fullTableName);
-      } else {
+      } else if (indexType != IndexType.VECTOR_LOCAL) {
+        // An HNSW index does not inherit the TTL of its data table, so it has no TTL. An inherited
+        // conditional TTL can refer to columns that the index does not hold.
         ttlFromHierarchy = checkAndGetTTLFromHierarchy(parent, tableName, indexType);
         if (!ttlFromHierarchy.equals(TTL_EXPRESSION_NOT_DEFINED)) {
           ttlFromHierarchy.validateTTLOnCreate(connection, statement, parent, tableProps);
@@ -2872,19 +2918,20 @@ public class MetaDataClient {
         // table instead of only a view? We don't have anywhere to put the link
         // from the table to the index, though.
         if (
-          isLocalIndex
+          isLocalIndex || isVectorLocalIndex
             || (parent.getType() == PTableType.VIEW && parent.getViewType() != ViewType.MAPPED)
         ) {
           PName physicalName = parent.getPhysicalName();
 
           saltBucketNum = parent.getBucketNum();
-          addSaltColumn = (saltBucketNum != null && !isLocalIndex);
+          addSaltColumn = saltBucketNum != null && !isLocalIndex && !isVectorLocalIndex;
           defaultFamilyName = parent.getDefaultFamilyName() == null
             ? null
             : parent.getDefaultFamilyName().getString();
-          if (isLocalIndex) {
-            defaultFamilyName = parent.getDefaultFamilyName() == null
-              ? QueryConstants.DEFAULT_LOCAL_INDEX_COLUMN_FAMILY
+          if (isLocalIndex || isVectorLocalIndex) {
+            defaultFamilyName = isVectorLocalIndex ? QueryConstants.VECTOR_LOCAL_INDEX_COLUMN_FAMILY
+              : parent.getDefaultFamilyName() == null
+                ? QueryConstants.DEFAULT_LOCAL_INDEX_COLUMN_FAMILY
               : IndexUtil.getLocalIndexColumnFamily(parent.getDefaultFamilyName().getString());
             saltBucketNum = null;
             // Set physical name of local index table
@@ -2986,7 +3033,10 @@ public class MetaDataClient {
       }
 
       // Can't set any of these on views or shared indexes on views
-      if (tableType != PTableType.VIEW && tableType != PTableType.CDC && !allocateIndexId) {
+      if (
+        tableType != PTableType.VIEW && tableType != PTableType.CDC && !allocateIndexId
+          && !isVectorLocalIndex
+      ) {
         saltBucketNum = (Integer) TableProperty.SALT_BUCKETS.getValue(tableProps);
         if (saltBucketNum != null) {
           if (saltBucketNum < 0 || saltBucketNum > SaltingUtil.MAX_BUCKET_NUM) {
@@ -3876,7 +3926,7 @@ public class MetaDataClient {
           defaultCreateState = PIndexState.BUILDING;
         }
       }
-      if (indexType == IndexType.VECTOR_GLOBAL) {
+      if (indexType == IndexType.VECTOR_GLOBAL || isVectorLocalIndex) {
         defaultCreateState = PIndexState.BUILDING;
       }
       PIndexState indexState =
@@ -3894,13 +3944,30 @@ public class MetaDataClient {
       Integer vectorIvfLists = null;
       Integer vectorIvfSampleSize = null;
       Long vectorCentroidGeneration = null;
-      if (indexType == IndexType.VECTOR_GLOBAL) {
+      Integer vectorHnswM = null;
+      Integer vectorHnswEfConstruction = null;
+      Double vectorHnswAlpha = null;
+      String vectorQuantizationType = null;
+      Integer vectorPqSegments = null;
+      if (indexType == IndexType.VECTOR_GLOBAL || isVectorLocalIndex) {
         vectorIndexAlgorithm = (String) tableProps.remove(VECTOR_INDEX_ALGORITHM);
         vectorDistanceMetric = (String) tableProps.remove(VECTOR_DISTANCE_METRIC);
         vectorDimension = (Integer) tableProps.remove(VECTOR_DIMENSION);
         vectorIvfLists = (Integer) tableProps.remove(VECTOR_IVF_LISTS);
         vectorIvfSampleSize = (Integer) tableProps.remove(VECTOR_IVF_SAMPLE_SIZE);
         vectorCentroidGeneration = (Long) tableProps.remove(VECTOR_CENTROID_GENERATION);
+        vectorHnswM = (Integer) tableProps.remove(VECTOR_HNSW_M);
+        vectorHnswEfConstruction = (Integer) tableProps.remove(VECTOR_HNSW_EF_CONSTRUCTION);
+        vectorHnswAlpha = (Double) tableProps.remove(VECTOR_HNSW_ALPHA);
+        vectorQuantizationType = (String) tableProps.remove(VECTOR_QUANTIZATION_TYPE);
+        vectorPqSegments = (Integer) tableProps.remove(VECTOR_PQ_SEGMENTS);
+      }
+      // A VECTOR_LOCAL index shares the HBase table of its data table. Like a local index, it
+      // accepts no HBase table properties. This check comes after the removal of the vector index
+      // keys, which are not HBase table properties.
+      if (isVectorLocalIndex && SchemaUtil.hasHTableDescriptorProps(tableProps)) {
+        throw new SQLExceptionInfo.Builder(SQLExceptionCode.VIEW_WITH_PROPERTIES).build()
+          .buildException();
       }
       PreparedStatement tableUpsert = connection.prepareStatement(CREATE_TABLE);
       tableUpsert.setString(1, tenantIdStr);
@@ -4076,6 +4143,36 @@ public class MetaDataClient {
         tableUpsert.setLong(45, vectorCentroidGeneration);
       }
 
+      if (vectorHnswM == null) {
+        tableUpsert.setNull(46, Types.INTEGER);
+      } else {
+        tableUpsert.setInt(46, vectorHnswM);
+      }
+
+      if (vectorHnswEfConstruction == null) {
+        tableUpsert.setNull(47, Types.INTEGER);
+      } else {
+        tableUpsert.setInt(47, vectorHnswEfConstruction);
+      }
+
+      if (vectorHnswAlpha == null) {
+        tableUpsert.setNull(48, Types.DOUBLE);
+      } else {
+        tableUpsert.setDouble(48, vectorHnswAlpha);
+      }
+
+      if (vectorQuantizationType == null) {
+        tableUpsert.setNull(49, Types.VARCHAR);
+      } else {
+        tableUpsert.setString(49, vectorQuantizationType);
+      }
+
+      if (vectorPqSegments == null) {
+        tableUpsert.setNull(50, Types.INTEGER);
+      } else {
+        tableUpsert.setInt(50, vectorPqSegments);
+      }
+
       tableUpsert.execute();
 
       if (asyncCreatedDate != null) {
@@ -4123,7 +4220,9 @@ public class MetaDataClient {
           + allocateIndexId);
       }
       MetaDataMutationResult result = connection.getQueryServices().createTable(tableMetaData,
-        viewType == ViewType.MAPPED || allocateIndexId ? physicalNames.get(0).getBytes() : null,
+        viewType == ViewType.MAPPED || allocateIndexId || isVectorLocalIndex
+          ? physicalNames.get(0).getBytes()
+          : null,
         tableType, tableProps, familyPropList, splits, isNamespaceMapped, allocateIndexId,
         UpgradeUtil.isNoUpgradeSet(connection.getClientInfo()), parent);
       MutationCode code = result.getMutationCode();
@@ -4216,7 +4315,10 @@ public class MetaDataClient {
           .setRowKeyMatcher(rowKeyMatcher).setVectorIndexAlgorithm(vectorIndexAlgorithm)
           .setVectorDistanceMetric(vectorDistanceMetric).setVectorDimension(vectorDimension)
           .setVectorIvfLists(vectorIvfLists).setVectorIvfSampleSize(vectorIvfSampleSize)
-          .setVectorCentroidGeneration(vectorCentroidGeneration).build();
+          .setVectorCentroidGeneration(vectorCentroidGeneration).setVectorHnswM(vectorHnswM)
+          .setVectorHnswEfConstruction(vectorHnswEfConstruction).setVectorHnswAlpha(vectorHnswAlpha)
+          .setVectorQuantizationType(vectorQuantizationType).setVectorPqSegments(vectorPqSegments)
+          .build();
         result = new MetaDataMutationResult(code, result.getMutationTime(), table, true);
         addTableToCache(result, false);
         return table;
@@ -4470,7 +4572,9 @@ public class MetaDataClient {
   private void truncateGlobalIndexes(PTable pTable, List<String> truncatedObjectList,
     boolean preserveSplits) throws SQLException {
     for (PTable index : pTable.getIndexes()) {
-      if (index.getIndexType() != IndexType.LOCAL) {
+      if (
+        index.getIndexType() != IndexType.LOCAL && index.getIndexType() != IndexType.VECTOR_LOCAL
+      ) {
         if (!preserveSplits && index.getBucketNum() != null) {
           throw new SQLExceptionInfo.Builder(
             SQLExceptionCode.TRUNCATE_MUST_PRESERVE_SPLITS_FOR_SALTED_TABLE)
@@ -5169,6 +5273,19 @@ public class MetaDataClient {
   }
 
   public MutationState addColumn(AddColumnStatement statement) throws SQLException {
+    // A new column must not go into a family whose name contains V#. That name is reserved for the
+    // hidden family of VECTOR_LOCAL indexes.
+    if (statement.getColumnDefs() != null) {
+      for (ColumnDef columnDef : statement.getColumnDefs()) {
+        String familyName = columnDef.getColumnDefName().getFamilyName();
+        if (
+          familyName != null && familyName.contains(QueryConstants.VECTOR_LOCAL_INDEX_COLUMN_FAMILY)
+        ) {
+          throw new SQLExceptionInfo.Builder(SQLExceptionCode.UNALLOWED_COLUMN_FAMILY).build()
+            .buildException();
+        }
+      }
+    }
     PTable table = FromCompiler.getResolver(statement, connection).getTables().get(0).getTable();
     return addColumn(table, statement.getColumnDefs(), statement.getProps(),
       statement.ifNotExists(), false, statement.getTable(), statement.getTableType(),
@@ -6427,7 +6544,9 @@ public class MetaDataClient {
           .setSchemaName(schemaName).setTableName(indexName).build().buildException();
       }
 
-      if (newIndexState == PIndexState.REBUILD && table.isVectorIndex()) {
+      if (
+        newIndexState == PIndexState.REBUILD && table.getVectorIndexType() == VectorIndexType.IVF
+      ) {
         return rebuildVectorIndex(table, isAsync);
       }
       if (newIndexState == PIndexState.REBUILD) {
@@ -6477,7 +6596,12 @@ public class MetaDataClient {
         }
 
         if (isTransformNeeded) {
-          if (indexRef.getTable().getViewIndexId() != null) {
+          // Like a local index, a VECTOR_LOCAL index uses the data table as its physical table, so
+          // it cannot move to a new physical table. It has no view index id.
+          if (
+            indexRef.getTable().getViewIndexId() != null
+              || indexRef.getTable().getIndexType() == IndexType.VECTOR_LOCAL
+          ) {
             throw new SQLExceptionInfo.Builder(
               SQLExceptionCode.CANNOT_TRANSFORM_LOCAL_OR_VIEW_INDEX).setSchemaName(schemaName)
                 .setTableName(indexName).build().buildException();
@@ -6498,7 +6622,9 @@ public class MetaDataClient {
             // rowKeyOrderOptimizable flag set
             indexRef.setTable(result.getTable());
             if (newIndexState == PIndexState.BUILDING && isAsync) {
-              if (isRebuildAll) {
+              // IndexTool builds HNSW segments and deletes no index rows first. Thus an HNSW
+              // REBUILD ALL is a plain REBUILD, and it enqueues no rebuild task.
+              if (isRebuildAll && table.getVectorIndexType() != VectorIndexType.HNSW) {
                 List<Task.TaskRecord> tasks = Task.queryTaskTable(connection, null, schemaName,
                   tableName, PTable.TaskType.INDEX_REBUILD, tenantId, indexName);
                 if (tasks == null || tasks.size() == 0) {
@@ -6551,7 +6677,12 @@ public class MetaDataClient {
             }
           }
         }
-        if (newIndexState == PIndexState.BUILDING && !isAsync) {
+        // A synchronous REBUILD does not build HNSW segments on the client. IndexTool builds them,
+        // and the index stays in BUILDING state until then.
+        if (
+          newIndexState == PIndexState.BUILDING && !isAsync
+            && table.getVectorIndexType() != VectorIndexType.HNSW
+        ) {
           PTable index = indexRef.getTable();
           // First delete any existing rows of the index
           if (IndexUtil.isGlobalIndex(index) && index.getViewIndexId() == null) {
