@@ -234,4 +234,14 @@ limitations under the License.
     <Class name="org.apache.phoenix.hbase.index.hnsw.HnswSegmentStore" />
     <BugPattern name="CT_CONSTRUCTOR_THROW" />
   </Match>
+  <Match>
+    <!-- The HNSW scan plan reads the query vector from its arguments in the constructor -->
+    <Class name="org.apache.phoenix.execute.HnswScanPlan" />
+    <BugPattern name="CT_CONSTRUCTOR_THROW" />
+  </Match>
+  <Match>
+    <!-- Each queued rebuild has a unique sequence, so compareTo agrees with identity equality -->
+    <Class name="org.apache.phoenix.hbase.index.vector.HnswIndexManager$Rebuild" />
+    <BugPattern name="EQ_COMPARETO_USE_OBJECT_EQUALS" />
+  </Match>
 </FindBugsFilter>
