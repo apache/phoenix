@@ -244,4 +244,24 @@ limitations under the License.
     <Class name="org.apache.phoenix.hbase.index.vector.HnswIndexManager$Rebuild" />
     <BugPattern name="EQ_COMPARETO_USE_OBJECT_EQUALS" />
   </Match>
+  <Match>
+    <!-- The HNSW fsck classes share connections, maintainers, and segments with each other on
+         purpose. The tool is a command line program, not a library API. -->
+    <Or>
+      <Class name="~org\.apache\.phoenix\.mapreduce\.index\.fsck\.hnsw\.HnswIndexContext(\$.*)?" />
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.hnsw.HnswRegionSegments" />
+    </Or>
+    <Or>
+      <BugPattern name="EI_EXPOSE_REP" />
+      <BugPattern name="EI_EXPOSE_REP2" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- The HNSW fsck context and reader build their state in the constructor. The build can fail. -->
+    <Or>
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.hnsw.HnswIndexContext" />
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.hnsw.HnswIndexReader" />
+    </Or>
+    <BugPattern name="CT_CONSTRUCTOR_THROW" />
+  </Match>
 </FindBugsFilter>
