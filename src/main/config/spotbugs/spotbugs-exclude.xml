@@ -178,4 +178,19 @@ limitations under the License.
     <Method name="run" />
     <BugPattern name="REC_CATCH_EXCEPTION" />
   </Match>
+  <Match>
+    <!-- Index scan wrappers keep references to the scan objects that HBase hands to them -->
+    <Or>
+      <Class name="org.apache.phoenix.filter.DelegateFilter" />
+    </Or>
+    <Or>
+      <BugPattern name="EI_EXPOSE_REP" />
+      <BugPattern name="EI_EXPOSE_REP2" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- The global index scanner opens its scanners in the constructor -->
+    <Class name="org.apache.phoenix.index.GlobalIndexChecker$GlobalIndexScanner" />
+    <BugPattern name="CT_CONSTRUCTOR_THROW" />
+  </Match>
 </FindBugsFilter>
