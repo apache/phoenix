@@ -182,6 +182,7 @@ limitations under the License.
     <!-- Index scan wrappers keep references to the scan objects that HBase hands to them -->
     <Or>
       <Class name="org.apache.phoenix.filter.DelegateFilter" />
+      <Class name="org.apache.phoenix.coprocessor.UncoveredIndexRegionScanner" />
     </Or>
     <Or>
       <BugPattern name="EI_EXPOSE_REP" />
