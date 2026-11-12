@@ -97,6 +97,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.metrics2.AbstractMetric;
+import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.phoenix.compat.hbase.HbaseCompatCapabilities;
 import org.apache.phoenix.compile.StatementContext;
 import org.apache.phoenix.end2end.NeedsOwnMiniClusterTest;
@@ -109,6 +110,7 @@ import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.util.EnvironmentEdge;
 import org.apache.phoenix.util.EnvironmentEdgeManager;
 import org.apache.phoenix.util.PhoenixRuntime;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.slf4j.Logger;
@@ -169,6 +171,22 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
       long currentTime = this.time;
       this.time += this.delay;
       return currentTime;
+    }
+  }
+
+  @BeforeClass
+  public static void registerTestSink() {
+    // Ensure GlobalClientMetrics static initializer has registered its MetricRegistry
+    PhoenixRuntime.getGlobalPhoenixClientMetrics();
+    // Re-register Phoenix MetricRegistry in case HBase 3.0 MiniCluster restarted DefaultMetricsSystem
+    org.apache.phoenix.monitoring.GlobalMetricRegistriesAdapter.getInstance().reRegisterAll();
+    try {
+      DefaultMetricsSystem.instance().register(
+              "phoenixTestSink",
+              "Phoenix Global Metrics Test Sink",
+              new GlobalPhoenixMetricsTestSink());
+    } catch (Exception e) {
+      LOGGER.warn("Test sink already registered: {}", e.getMessage());
     }
   }
 
@@ -314,7 +332,8 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
 
     for (int i = 0; i < MAX_RETRIES; i++) {
       LOGGER.info("Verifying Global Metrics from Hadoop Sink, Retry: " + (i + 1));
-      if (verifyMetricsFromSinkOnce(expectedMetrics)) {
+      DefaultMetricsSystem.instance().publishMetricsNow();
+      if (verifyMetricsFromSinkOnce(new HashMap<>(expectedMetrics))) {
         LOGGER.info("Values from Hadoop Metrics Sink match actual values");
         return true;
       }
@@ -330,6 +349,10 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
 
   private boolean verifyMetricsFromSinkOnce(Map<String, Long> expectedMetrics) {
     synchronized (GlobalPhoenixMetricsTestSink.lock) {
+      if (GlobalPhoenixMetricsTestSink.metrics == null) {
+        LOGGER.warn("GlobalPhoenixMetricsTestSink.metrics is null, retrying...");
+        return false;
+      }
       for (AbstractMetric metric : GlobalPhoenixMetricsTestSink.metrics) {
         if (expectedMetrics.containsKey(metric.name())) {
           Long value = expectedMetrics.get(metric.name());
@@ -337,7 +360,8 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
             long expectedValue = value;
             long actualValue = metric.value().longValue();
             if (expectedValue != actualValue) {
-              LOGGER.warn("Metric from Hadoop Sink: " + metric.name() + " didn't match expected.");
+              LOGGER.warn("Metric from Hadoop Sink: {} didn't match expected. Expected: {}, Actual: {}",
+                      metric.name(), expectedValue, actualValue);
               return false;
             }
             expectedMetrics.remove(metric.name());

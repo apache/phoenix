@@ -18,8 +18,10 @@
 package org.apache.phoenix.monitoring;
 
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.hbase.metrics.Counter;
 import org.apache.hadoop.hbase.metrics.Gauge;
@@ -50,6 +52,7 @@ public class GlobalMetricRegistriesAdapter {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(GlobalMetricRegistriesAdapter.class);
   private static GlobalMetricRegistriesAdapter INSTANCE = new GlobalMetricRegistriesAdapter();
+  private final List<HBaseMetrics2HadoopMetricsAdapter> adapters = new CopyOnWriteArrayList<>();
 
   private GlobalMetricRegistriesAdapter() {
     if (MetricUtil.isDefaultMetricsInitialized()) {
@@ -74,6 +77,7 @@ public class GlobalMetricRegistriesAdapter {
     }
 
     HBaseMetrics2HadoopMetricsAdapter adapter = new HBaseMetrics2HadoopMetricsAdapter(registry);
+    adapters.add(adapter);
     adapter.registerToDefaultMetricsSystem();
   }
 
@@ -95,8 +99,13 @@ public class GlobalMetricRegistriesAdapter {
       MetricRegistryInfo info = registry.getMetricRegistryInfo();
       LOGGER.info("Registering " + info.getMetricsJmxContext() + " " + info.getMetricsDescription()
         + " into DefaultMetricsSystem");
-      DefaultMetricsSystem.instance().register(info.getMetricsJmxContext(),
-        info.getMetricsDescription(), this);
+      try {
+        DefaultMetricsSystem.instance().register(info.getMetricsJmxContext(),
+                info.getMetricsDescription(), this);
+      } catch (Exception e) {
+        LOGGER.warn("Metrics source " + info.getMetricsJmxContext()
+                + " already registered or failed to register: " + e.getMessage());
+        }
     }
 
     private void snapshotAllMetrics(MetricRegistry metricRegistry, MetricsCollector collector) {
@@ -111,12 +120,18 @@ public class GlobalMetricRegistriesAdapter {
 
     private void snapshotAllMetrics(MetricRegistry metricRegistry, MetricsRecordBuilder builder) {
       Map<String, Metric> metrics = metricRegistry.getMetrics();
-      Iterator iterator = metrics.entrySet().iterator();
+      if (metrics == null || metrics.isEmpty()) {
+        return;
+      }
+      Iterator<Entry<String, Metric>> iterator = metrics.entrySet().iterator();
 
       while (iterator.hasNext()) {
-        Entry<String, Metric> e = (Entry) iterator.next();
+        Entry<String, Metric> e = iterator.next();
         String name = StringUtils.capitalize(e.getKey());
         Metric metric = e.getValue();
+        if (metric == null) {
+          continue;
+        }
         if (metric instanceof Gauge) {
           this.addGauge(name, (Gauge) metric, builder);
         } else if (metric instanceof Counter) {
@@ -177,5 +192,11 @@ public class GlobalMetricRegistriesAdapter {
       this.snapshotAllMetrics(this.registry, metricsCollector);
     }
 
+  }
+
+  public void reRegisterAll() {
+    for (HBaseMetrics2HadoopMetricsAdapter adapter : adapters) {
+      adapter.registerToDefaultMetricsSystem();
+    }
   }
 }
