@@ -205,8 +205,8 @@ public class UCFWithDisabledIndexIT extends BaseTest {
     final String indexName = "IDX_" + tableName;
 
     Connection conn = DriverManager.getConnection(getUrl());
+    final Statement stmt = createIndexAndUpdateCoproc(conn, tableName, indexName, true);
     try {
-      final Statement stmt = createIndexAndUpdateCoproc(conn, tableName, indexName, true);
 
       stmt.execute("UPSERT INTO " + tableName + " (col1, col2, col3, col4) values ('c011', "
         + "'c012', 'c013', 'c014')");
@@ -313,7 +313,7 @@ public class UCFWithDisabledIndexIT extends BaseTest {
 
     stmt.execute(
       "CREATE TABLE " + tableName + " (COL1 CHAR(10) NOT NULL, COL2 CHAR(5) NOT NULL, COL3 VARCHAR,"
-        + " COL4 VARCHAR CONSTRAINT pk PRIMARY KEY(COL1, COL2))" + " UPDATE_CACHE_FREQUENCY=10000");
+        + " COL4 VARCHAR CONSTRAINT pk PRIMARY KEY(COL1, COL2))" + " UPDATE_CACHE_FREQUENCY=30000");
     stmt.execute("CREATE INDEX " + indexName + " ON " + tableName + " (COL3) INCLUDE (COL4)");
 
     if (alterIndexState) {
@@ -337,7 +337,7 @@ public class UCFWithDisabledIndexIT extends BaseTest {
     TestUtil.removeCoprocessor(conn, "SYSTEM.CATALOG", TestMetaDataEndpointImpl.class);
     TestUtil.addCoprocessor(conn, "SYSTEM.CATALOG", MetaDataEndpointImpl.class);
 
-    Thread.sleep(11000);
+    Thread.sleep(31000);
     stmt.execute("UPSERT INTO " + tableName + " (col1, col2, col3, col4) values ('c001', "
       + "'c002', 'c003', 'c004')");
     // expected to call getTable
@@ -363,8 +363,8 @@ public class UCFWithDisabledIndexIT extends BaseTest {
     final String indexName = "IDX_" + tableName;
 
     Connection conn = DriverManager.getConnection(getUrl());
+    final Statement stmt = createIndexAndUpdateCoproc(conn, tableName, indexName, true);
     try {
-      final Statement stmt = createIndexAndUpdateCoproc(conn, tableName, indexName, true);
 
       stmt.execute("SELECT * FROM " + indexName);
       throw new RuntimeException("Should not reach here");
