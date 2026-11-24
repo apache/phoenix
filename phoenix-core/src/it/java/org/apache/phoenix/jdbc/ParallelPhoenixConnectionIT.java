@@ -67,6 +67,7 @@ import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HConstants;
@@ -891,7 +892,12 @@ public class ParallelPhoenixConnectionIT {
     short numberOfConnections = 10;
     List<Connection> connectionList = new ArrayList<>(numberOfConnections);
     for (short i = 0; i < numberOfConnections; i++) {
-      connectionList.add(getParallelConnection());
+      ParallelPhoenixConnection conn = (ParallelPhoenixConnection) getParallelConnection();
+      // The parallel connection returns when one cluster connects. Wait for both clusters, so
+      // that the registry change acts on two open connections.
+      conn.futureConnection1.get(60, TimeUnit.SECONDS);
+      conn.futureConnection2.get(60, TimeUnit.SECONDS);
+      connectionList.add(conn);
     }
     ConnectionQueryServicesImpl cqsi = (ConnectionQueryServicesImpl) PhoenixDriver.INSTANCE
       .getConnectionQueryServices(CLUSTERS.getJdbcUrl1(haGroup), clientProperties);
@@ -929,7 +935,12 @@ public class ParallelPhoenixConnectionIT {
     short numberOfConnections = 10;
     List<Connection> connectionList = new ArrayList<>(numberOfConnections);
     for (short i = 0; i < numberOfConnections; i++) {
-      connectionList.add(getParallelConnection());
+      ParallelPhoenixConnection conn = (ParallelPhoenixConnection) getParallelConnection();
+      // The parallel connection returns when one cluster connects. Wait for both clusters, so
+      // that the registry change acts on two open connections.
+      conn.futureConnection1.get(60, TimeUnit.SECONDS);
+      conn.futureConnection2.get(60, TimeUnit.SECONDS);
+      connectionList.add(conn);
     }
     ConnectionQueryServicesImpl cqsi = (ConnectionQueryServicesImpl) PhoenixDriver.INSTANCE
       .getConnectionQueryServices(CLUSTERS.getJdbcUrl1(haGroup), clientProperties);
