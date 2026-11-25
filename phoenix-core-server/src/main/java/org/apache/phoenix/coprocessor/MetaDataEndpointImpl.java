@@ -2981,7 +2981,16 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
           // used by buildTable does not include 't' due to how SCN is implemented.
           clientTimeStamp += 1;
         }
-        PTable newTable = buildTable(tableKey, cacheKey, region, clientTimeStamp, clientVersion);
+        // The catalog rows are already committed here. If the table read fails, for example
+        // because the region moves, do not report a failure. The client then builds the table
+        // from its own metadata.
+        PTable newTable = null;
+        try {
+          newTable = buildTable(tableKey, cacheKey, region, clientTimeStamp, clientVersion);
+        } catch (IOException | SQLException e) {
+          LOGGER.warn("Could not read {} {} after create, key {}; returning success without it",
+            tableType, fullTableName, Bytes.toStringBinary(tableKey), e);
+        }
         if (newTable != null) {
           builder.setTable(PTableImpl.toProto(newTable, clientVersion));
         }
