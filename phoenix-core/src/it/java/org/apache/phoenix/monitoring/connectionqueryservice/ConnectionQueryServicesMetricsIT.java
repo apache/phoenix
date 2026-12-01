@@ -36,6 +36,7 @@ import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Properties;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.HBaseTestingUtility;
@@ -55,6 +56,7 @@ import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.query.QueryServicesOptions;
 import org.apache.phoenix.util.InstanceResolver;
 import org.apache.phoenix.util.PhoenixRuntime;
+import org.apache.phoenix.util.QueryUtil;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -126,7 +128,7 @@ public class ConnectionQueryServicesMetricsIT extends BaseTest {
     hbaseTestUtil.startMiniCluster();
     // establish url and quorum. Need to use PhoenixDriver and not PhoenixTestDriver
     String zkQuorum = "localhost:" + hbaseTestUtil.getZkCluster().getClientPort();
-    url = PhoenixRuntime.JDBC_PROTOCOL + PhoenixRuntime.JDBC_PROTOCOL_SEPARATOR + zkQuorum;
+    url = QueryUtil.getConnectionUrl(new Properties(), hbaseTestUtil.getConfiguration());
     DriverManager.registerDriver(PhoenixDriver.INSTANCE);
   }
 
