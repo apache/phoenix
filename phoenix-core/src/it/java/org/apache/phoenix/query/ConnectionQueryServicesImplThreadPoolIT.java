@@ -36,6 +36,7 @@ import java.sql.Statement;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Properties;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.HBaseTestingUtility;
@@ -48,6 +49,7 @@ import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.jdbc.PhoenixDriver;
 import org.apache.phoenix.util.InstanceResolver;
 import org.apache.phoenix.util.PhoenixRuntime;
+import org.apache.phoenix.util.QueryUtil;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -110,8 +112,7 @@ public class ConnectionQueryServicesImplThreadPoolIT extends BaseTest {
     hbaseTestUtil = new HBaseTestingUtility(conf);
     setUpConfigForMiniCluster(conf);
     hbaseTestUtil.startMiniCluster();
-    String zkQuorum = "localhost:" + hbaseTestUtil.getZkCluster().getClientPort();
-    url = PhoenixRuntime.JDBC_PROTOCOL + PhoenixRuntime.JDBC_PROTOCOL_SEPARATOR + zkQuorum;
+    url = QueryUtil.getConnectionUrl(new Properties(), hbaseTestUtil.getConfiguration());
     DriverManager.registerDriver(PhoenixDriver.INSTANCE);
   }
 
@@ -149,9 +150,10 @@ public class ConnectionQueryServicesImplThreadPoolIT extends BaseTest {
 
   @Test
   public void checkHConnectionThreadPoolExecutorSame() throws Exception {
-    assumeTrue(VersionInfo.compareVersion(VersionInfo.getVersion(), "3.0.0") >= 0);
+    assumeTrue(VersionInfo.compareVersion(VersionInfo.getVersion(), "3.0.0") < 0);
     // Extract Conn1 instance from CQSI1
-    Connection conn1 = extractConnectionFromCQSI(createCQSI("hello"));
+    org.apache.hadoop.hbase.client.Connection conn1 =
+            extractConnectionFromCQSI(createCQSI("hello"));
     // Extract batchPool from connection in CQSI1
     ThreadPoolExecutor threadPoolExecutor1FromConnection = extractBatchPool(conn1);
     // Create another CQSI2
@@ -159,7 +161,8 @@ public class ConnectionQueryServicesImplThreadPoolIT extends BaseTest {
     // Extract the ThreadPoolExecutor from CQSI2 instance
     ThreadPoolExecutor threadPoolExecutor2 = extractThreadPoolExecutorFromCQSI(connQueryServices2);
     // Extract Conn2 from CQSI2
-    Connection conn2 = extractConnectionFromCQSI(createCQSI("bye"));
+    org.apache.hadoop.hbase.client.Connection conn2 =
+            extractConnectionFromCQSI(createCQSI("bye"));
     // Extract batchPool from connection2 in CQSI2
     ThreadPoolExecutor threadPoolExecutor2FromConnection = extractBatchPool(conn2);
     // Check if ThreadPoolExecutor2 from CQSI and from Connection are Same
@@ -173,7 +176,7 @@ public class ConnectionQueryServicesImplThreadPoolIT extends BaseTest {
     validateThreadPoolExecutor(threadPoolExecutor2);
   }
 
-  private static ThreadPoolExecutor extractBatchPool(Connection conn)
+  private static ThreadPoolExecutor extractBatchPool(org.apache.hadoop.hbase.client.Connection conn)
     throws NoSuchFieldException, IllegalAccessException {
     Field batchPoolField = conn.getClass().getDeclaredField("batchPool");
     batchPoolField.setAccessible(true);
@@ -283,10 +286,10 @@ public class ConnectionQueryServicesImplThreadPoolIT extends BaseTest {
     }
   }
 
-  private Connection extractConnectionFromCQSI(ConnectionQueryServices cqsi)
-    throws NoSuchFieldException, IllegalAccessException {
+  private org.apache.hadoop.hbase.client.Connection extractConnectionFromCQSI(
+          ConnectionQueryServices cqsi) throws NoSuchFieldException, IllegalAccessException {
     Field connectionField1 = cqsi.getClass().getDeclaredField("connection");
     connectionField1.setAccessible(true);
-    return (Connection) connectionField1.get(cqsi);
+    return (org.apache.hadoop.hbase.client.Connection) connectionField1.get(cqsi);
   }
 }
