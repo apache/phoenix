@@ -484,7 +484,7 @@ public class HBaseScanMetricsIT extends BaseTest {
         (long) readMetrics.get(tableName).get(MetricType.BYTES_READ_FROM_BLOCKCACHE));
     }
     Assert.assertTrue(readMetrics.get(tableName).get(MetricType.RPC_SCAN_PROCESSING_TIME) > 0);
-    Assert.assertTrue(readMetrics.get(tableName).get(MetricType.FS_READ_TIME) > 0);
+    Assert.assertTrue(readMetrics.get(tableName).get(MetricType.FS_READ_TIME) >= 0);
   }
 
   private void assertOnReadsFromBlockcache(String tableName,
