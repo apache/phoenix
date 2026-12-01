@@ -433,7 +433,9 @@ public interface QueryConstants {
       DATA_TYPE + " INTEGER," + PROTOBUF_DESCRIPTOR_NAME + " VARCHAR," + COLUMN_SIZE + " INTEGER,"
       + DECIMAL_DIGITS + " INTEGER," + NULLABLE + " INTEGER," + ORDINAL_POSITION + " INTEGER,"
       + SORT_ORDER + " INTEGER," + ARRAY_SIZE + " INTEGER,\n" + VIEW_CONSTANT + " VARBINARY,\n"
-      + IS_VIEW_REFERENCED + " BOOLEAN,\n" + KEY_SEQ + " SMALLINT,\n" +
+      + IS_VIEW_REFERENCED + " BOOLEAN,\n"
+      // Primary key position (null for non-PK columns)
+      + KEY_SEQ + " SMALLINT,\n" +
       // Link metadata (only set on rows linking table to index or view)
       LINK_TYPE + " UNSIGNED_TINYINT,\n" +
       // Unused
