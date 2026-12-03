@@ -144,6 +144,8 @@ public class ScanningResultIterator implements ResultIterator {
             CompatUtil.setMvccReadPoint(scan, mvccReadPoint);
             if (htable != null && mvccReadPoint >= 0) {
               scanner.close();
+              updateMetrics();
+              scanMetricsUpdated = false;
               scanner = htable.getScanner(scan);
             }
           }

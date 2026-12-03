@@ -34,6 +34,8 @@ import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.regionserver.CompactSplit;
 import org.apache.hadoop.hbase.regionserver.HRegion;
+import org.apache.hadoop.hbase.regionserver.HStore;
+import org.apache.hadoop.hbase.util.JVMClusterUtil;
 import org.apache.hadoop.hbase.util.VersionInfo;
 import org.apache.phoenix.end2end.NeedsOwnMiniClusterTest;
 import org.apache.phoenix.hbase.index.IndexRegionObserver;
@@ -63,6 +65,27 @@ public class HBaseScanMetricsIT extends BaseTest {
     setUpTestDriver(new ReadOnlyProps(props));
   }
 
+  private static void flushAndWait(TableName tableName) throws Exception {
+    utility.flush(tableName);
+    utility.waitFor(10000, () -> {
+      for (JVMClusterUtil.RegionServerThread rsThread : utility.getHBaseCluster()
+              .getRegionServerThreads()) {
+        for (HRegion region : rsThread.getRegionServer().getRegions(tableName)) {
+          if (region.getMemStoreDataSize() > 0) {
+            return false;
+          }
+          for (HStore store : region.getStores()) {
+            if (store.getStorefilesCount() == 0) {
+              return false;
+              }
+            }
+          }
+        }
+      return true;
+    });
+  }
+
+
   @Test
   public void testSinglePointLookupQuery() throws Exception {
     String tableName = generateUniqueName();
@@ -72,7 +95,7 @@ public class HBaseScanMetricsIT extends BaseTest {
       Statement stmt = conn.createStatement();
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(tableName, getQueryReadMetrics(rs));
-      TestUtil.flush(utility, TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(tableName));
       rs = stmt.executeQuery(sql);
       // 1 Data Block + 1 Bloom Block
       assertOnReadsFromFs(tableName, getQueryReadMetrics(rs), 2);
@@ -90,7 +113,7 @@ public class HBaseScanMetricsIT extends BaseTest {
       Statement stmt = conn.createStatement();
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(tableName, getQueryReadMetrics(rs));
-      TestUtil.flush(utility, TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(tableName));
       rs = stmt.executeQuery(sql);
       // 1 Data Block
       assertOnReadsFromFs(tableName, getQueryReadMetrics(rs), 1);
@@ -109,7 +132,7 @@ public class HBaseScanMetricsIT extends BaseTest {
       Statement stmt = conn.createStatement();
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(tableName, getQueryReadMetrics(rs));
-      TestUtil.flush(utility, TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(tableName));
       rs = stmt.executeQuery(sql);
       // 1 Data Block + 1 Bloom Block
       assertOnReadsFromFs(tableName, getQueryReadMetrics(rs), 2, true);
@@ -127,7 +150,7 @@ public class HBaseScanMetricsIT extends BaseTest {
       createTable(conn, targetTableName, "");
       assertOnReadsFromMemstore(sourceTableName,
         getMutationReadMetrics(conn, targetTableName, sourceTableName, 1));
-      TestUtil.flush(utility, TableName.valueOf(sourceTableName));
+      flushAndWait(TableName.valueOf(sourceTableName));
       // 1 Data Block from source table
       assertOnReadsFromFs(sourceTableName,
         getMutationReadMetrics(conn, targetTableName, sourceTableName, 2), 1);
@@ -149,7 +172,7 @@ public class HBaseScanMetricsIT extends BaseTest {
       conn.commit();
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(tableName, getQueryReadMetrics(rs));
-      TestUtil.flush(utility, TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(tableName));
       rs = stmt.executeQuery(sql);
       // 1 Data Block from table
       assertOnReadsFromFs(tableName, getQueryReadMetrics(rs), 1);
@@ -173,7 +196,7 @@ public class HBaseScanMetricsIT extends BaseTest {
       conn.commit();
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(tableName, getQueryReadMetrics(rs));
-      TestUtil.flush(utility, TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(tableName));
       rs = stmt.executeQuery(sql);
       // 1 Data Block from table
       assertOnReadsFromFs(tableName, getQueryReadMetrics(rs), 1);
@@ -197,7 +220,7 @@ public class HBaseScanMetricsIT extends BaseTest {
       conn.commit();
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(tableName, getQueryReadMetrics(rs));
-      TestUtil.flush(utility, TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(tableName));
       rs = stmt.executeQuery(sql);
       // 1 Data Block from table
       assertOnReadsFromFs(tableName, getQueryReadMetrics(rs), 1);
@@ -227,8 +250,8 @@ public class HBaseScanMetricsIT extends BaseTest {
       Map<String, Map<MetricType, Long>> readMetrics = getQueryReadMetrics(rs);
       assertOnReadsFromMemstore(tableName1, readMetrics);
       assertOnReadsFromMemstore(tableName2, readMetrics);
-      TestUtil.flush(utility, TableName.valueOf(tableName1));
-      TestUtil.flush(utility, TableName.valueOf(tableName2));
+      flushAndWait(TableName.valueOf(tableName1));
+      flushAndWait(TableName.valueOf(tableName2));
       rs = stmt.executeQuery(sql);
       // 1 Data block per table in UNION ALL
       readMetrics = getQueryReadMetrics(rs);
@@ -261,7 +284,7 @@ public class HBaseScanMetricsIT extends BaseTest {
           + tableName + " WHERE k1 IN (1, 3) AND k2 = 'a') b ON a.k1 = b.k1";
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(tableName, getQueryReadMetrics(rs));
-      TestUtil.flush(utility, TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(tableName));
       rs = stmt.executeQuery(sql);
       // 1 Data Block for left table and data block for right table is read from block cache
       assertOnReadsFromFs(tableName, getQueryReadMetrics(rs), 1, true);
@@ -287,8 +310,8 @@ public class HBaseScanMetricsIT extends BaseTest {
       assertPlan(conn, sql).table(indexName);
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(indexName, getQueryReadMetrics(rs));
-      TestUtil.flush(utility, TableName.valueOf(tableName));
-      TestUtil.flush(utility, TableName.valueOf(indexName));
+      flushAndWait(TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(indexName));
       rs = stmt.executeQuery(sql);
       // 1 Data block from index table and 1 data block from data table as index is uncovered
       assertOnReadsFromFs(indexName, getQueryReadMetrics(rs), 2);
@@ -314,8 +337,8 @@ public class HBaseScanMetricsIT extends BaseTest {
       assertPlan(conn, sql).table(indexName);
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(indexName, getQueryReadMetrics(rs));
-      TestUtil.flush(utility, TableName.valueOf(tableName));
-      TestUtil.flush(utility, TableName.valueOf(indexName));
+      flushAndWait(TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(indexName));
       rs = stmt.executeQuery(sql);
       // 1 Data Block from index table
       assertOnReadsFromFs(indexName, getQueryReadMetrics(rs), 1);
@@ -343,8 +366,8 @@ public class HBaseScanMetricsIT extends BaseTest {
       String sql = "SELECT k1, k2, v1, v2 FROM " + tableName + " WHERE v1 = 'b1'";
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(indexName, getQueryReadMetrics(rs));
-      TestUtil.flush(utility, TableName.valueOf(tableName));
-      TestUtil.flush(utility, TableName.valueOf(indexName));
+      flushAndWait(TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(indexName));
       sql = "SELECT k1, k2, v1, v2 FROM " + tableName + " WHERE v1 = 'c1'";
       rs = stmt.executeQuery(sql);
       // 1 data block of index table from GlobalIndexScanner, 1 bloom block of data table while
@@ -383,7 +406,7 @@ public class HBaseScanMetricsIT extends BaseTest {
         }
       }
       conn.commit();
-      TestUtil.flush(utility, TableName.valueOf(tableName));
+      flushAndWait(TableName.valueOf(tableName));
       AtomicLong scanRpcQueueWaitTime = new AtomicLong(0);
       AtomicLong rpcScanProcessingTime = new AtomicLong(0);
       for (int i = 0; i < threadPoolSize; i++) {

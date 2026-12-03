@@ -171,6 +171,18 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
         ScanUtil.adjustScanFilterForCDC(scan);
       }
     }
+    if (VersionInfo.compareVersion(VersionInfo.getVersion(), "3.0.0") >= 0
+            && CompatUtil.getMvccReadPoint(scan) < 0
+            && scan.getAttribute(
+                    BaseScannerRegionObserverConstants.SCAN_SERVER_RETURN_VALID_ROW_KEY) != null
+            && scan.getAttribute(
+                    BaseScannerRegionObserverConstants.SERVER_PAGE_SIZE_MS) != null) {
+      // Avoid reading or caching store file blocks during openScanner for the initial
+      // MVCC probe scan, as the client will immediately close and reopen the scanner
+      // with the resolved mvccReadPoint.
+      scan.setCacheBlocks(false);
+      scan.setTimeRange(0, 0);
+    }
     if (isRegionObserverFor(scan)) {
       // For local indexes, we need to throw if out of region as we'll get inconsistent
       // results otherwise while in other cases, it may just mean out client-side data
