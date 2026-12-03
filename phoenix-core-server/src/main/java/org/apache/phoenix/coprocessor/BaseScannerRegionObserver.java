@@ -49,6 +49,10 @@ import org.apache.hadoop.hbase.regionserver.compactions.CompactionLifeCycleTrack
 import org.apache.hadoop.hbase.regionserver.compactions.CompactionRequest;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.hbase.util.EnvironmentEdgeManager;
+import org.apache.hadoop.hbase.util.VersionInfo;
+import org.apache.htrace.Span;
+import org.apache.htrace.Trace;
+import org.apache.phoenix.compat.hbase.CompatUtil;
 import org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants;
 import org.apache.phoenix.execute.TupleProjector;
 import org.apache.phoenix.filter.PagingFilter;
@@ -195,6 +199,7 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
     private final Scan scan;
     private final ObserverContext<RegionCoprocessorEnvironment> c;
     private boolean wasOverriden;
+    private boolean sentInitialMvccDummy;
     // tracks the current phoenix scanner context corresponding to the hbase scanner context
     private PhoenixScannerContext phoenixScannerContext;
 
@@ -278,6 +283,28 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
         // An open scanner can process multiple scan rpcs during its lifetime.
         // We need to create a new phoenix scanner context for every new scan rpc request.
         phoenixScannerContext = new PhoenixScannerContext(scannerContext);
+      }
+      // HBase 3.0 AsyncScanSingleRegionRpcRetryingCaller does not propagate mvccReadPoint
+      // across region moves. Send an initial dummy result with the region's mvccReadPoint
+      // so the client records it on the Scan object before any region move occurs.
+      if (!sentInitialMvccDummy
+              && VersionInfo.compareVersion(VersionInfo.getVersion(), "3.0.0") >= 0
+              && CompatUtil.getMvccReadPoint(scan) < 0
+              && scan.getAttribute(
+                      BaseScannerRegionObserverConstants
+                              .SCAN_SERVER_RETURN_VALID_ROW_KEY) != null
+              && scan.getAttribute(
+                      BaseScannerRegionObserverConstants
+                              .SERVER_PAGE_SIZE_MS) != null
+      ) {
+        sentInitialMvccDummy = true;
+        byte[] dummyRowKey = scan.getStartRow();
+        ScanUtil.getDummyResult(dummyRowKey, delegate.getMvccReadPoint(), result);
+        if (!(scannerContext instanceof PhoenixScannerContext)) {
+          phoenixScannerContext.updateHBaseScannerContext(scannerContext, result);
+        }
+        PhoenixScannerContext.setReturnImmediately(scannerContext);
+        return true;
       }
       boolean res = isRaw
         ? super.nextRaw(result, phoenixScannerContext)

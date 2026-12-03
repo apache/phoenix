@@ -163,7 +163,7 @@ public class PagingRegionScanner extends BaseRegionScanner {
 
           if (PhoenixScannerContext.isTimedOut(scannerContext, pageSizeMs)) {
             byte[] rowKey = pointLookupRanges.get(lookupPosition - 1).getLowerRange();
-            ScanUtil.getDummyResult(rowKey, results);
+            ScanUtil.getDummyResult(rowKey, scanner.getMvccReadPoint(), results);
             return true;
           }
 
@@ -282,7 +282,7 @@ public class PagingRegionScanner extends BaseRegionScanner {
           byte[] rowKey = pagingFilter.getCurrentRowKeyToBeExcluded();
           LOGGER.info("{} Paging filter stopped, generating dummy key {} ",
             getRegionInfo().getRegionNameAsString(), Bytes.toStringBinary(rowKey));
-          ScanUtil.getDummyResult(rowKey, results);
+          ScanUtil.getDummyResult(rowKey, delegate.getMvccReadPoint(), results);
         } else {
           // we got a valid result but page filter stopped set return immediately
           PhoenixScannerContext.setReturnImmediately(scannerContext);

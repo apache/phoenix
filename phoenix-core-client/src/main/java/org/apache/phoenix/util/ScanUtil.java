@@ -1673,8 +1673,14 @@ public class ScanUtil {
   }
 
   public static void getDummyResult(byte[] rowKey, List<Cell> result) {
-    Cell keyValue = PhoenixKeyValueUtil.newKeyValue(rowKey, 0, rowKey.length, EMPTY_BYTE_ARRAY,
-      EMPTY_BYTE_ARRAY, 0, EMPTY_BYTE_ARRAY, 0, EMPTY_BYTE_ARRAY.length);
+    getDummyResult(rowKey, -1L, result);
+  }
+
+  public static void getDummyResult(byte[] rowKey, long mvccReadPoint, List<Cell> result) {
+    int rowKeyLength = rowKey == null ? 0 : rowKey.length;
+    byte[] value = mvccReadPoint >= 0 ? Bytes.toBytes(mvccReadPoint) : EMPTY_BYTE_ARRAY;
+    Cell keyValue = PhoenixKeyValueUtil.newKeyValue(rowKey, 0, rowKeyLength, EMPTY_BYTE_ARRAY,
+            EMPTY_BYTE_ARRAY, 0, value, 0, value.length);
     result.add(keyValue);
   }
 

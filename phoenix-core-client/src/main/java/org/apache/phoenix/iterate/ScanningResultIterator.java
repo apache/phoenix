@@ -24,12 +24,16 @@ import java.io.IOException;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
+import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.ResultScanner;
 import org.apache.hadoop.hbase.client.Scan;
+import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.client.metrics.ScanMetrics;
+import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.util.ReflectionUtils;
 import org.apache.phoenix.compat.hbase.CompatScanMetrics;
+import org.apache.phoenix.compat.hbase.CompatUtil;
 import org.apache.phoenix.compile.ExplainPlanAttributes.ExplainPlanAttributesBuilder;
 import org.apache.phoenix.compile.StatementContext;
 import org.apache.phoenix.exception.SQLExceptionCode;
@@ -50,7 +54,9 @@ import org.apache.phoenix.thirdparty.com.google.common.annotations.VisibleForTes
 public class ScanningResultIterator implements ResultIterator {
 
   private static final Logger LOG = LoggerFactory.getLogger(ScanningResultIterator.class);
-  private final ResultScanner scanner;
+  private ResultScanner scanner;
+  private final Table htable;
+  private final Scan scan;
   private final ScanMetricsHolder scanMetricsHolder;
   boolean scanMetricsUpdated;
   boolean scanMetricsEnabled;
@@ -68,7 +74,15 @@ public class ScanningResultIterator implements ResultIterator {
   public ScanningResultIterator(ResultScanner scanner, Scan scan,
     ScanMetricsHolder scanMetricsHolder, StatementContext context, boolean isMapReduceContext,
     long maxQueryEndTime) {
+    this(scanner, null, scan, scanMetricsHolder, context, isMapReduceContext, maxQueryEndTime);
+  }
+
+  public ScanningResultIterator(ResultScanner scanner, Table htable, Scan scan,
+                                ScanMetricsHolder scanMetricsHolder, StatementContext context, boolean isMapReduceContext,
+                                long maxQueryEndTime) {
     this.scanner = scanner;
+    this.htable = htable;
+    this.scan = scan;
     this.scanMetricsHolder = scanMetricsHolder;
     this.context = context;
     scanMetricsUpdated = false;
@@ -122,6 +136,18 @@ public class ScanningResultIterator implements ResultIterator {
     try {
       Result result = scanner.next();
       while (result != null && (result.isEmpty() || isDummy(result))) {
+        if (isDummy(result) && CompatUtil.getMvccReadPoint(scan) < 0) {
+          Cell cell = result.rawCells()[0];
+          if (cell.getValueLength() == Bytes.SIZEOF_LONG) {
+            long mvccReadPoint =
+                    Bytes.toLong(cell.getValueArray(), cell.getValueOffset(), cell.getValueLength());
+            CompatUtil.setMvccReadPoint(scan, mvccReadPoint);
+            if (htable != null && mvccReadPoint >= 0) {
+              scanner.close();
+              scanner = htable.getScanner(scan);
+            }
+          }
+        }
         dummyRowCounter += 1;
         long timeOutForScan = maxQueryEndTime - EnvironmentEdgeManager.currentTimeMillis();
         if (!context.getHasFirstValidResult() && timeOutForScan < 0) {
