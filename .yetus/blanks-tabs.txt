@@ -16,4 +16,5 @@
 # under the License.
 #
 # The Yetus blanks plugin ignores tabs only in tab separated data files.
+^[^:]*\.golden:
 ^[^:]*\.tsv:

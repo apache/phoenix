@@ -100,4 +100,118 @@ limitations under the License.
     <Class name="org.apache.phoenix.schema.types.PProtobuf" />
     <BugPattern name="HE_INHERITS_EQUALS_USE_HASHCODE" />
   </Match>
+  <Match>
+    <!-- Gson writes these report beans by reflection. Gson skips static fields, so the constant
+         fields stay instance fields, and Gson reads the fields that the code never reads. -->
+    <Or>
+      <Class name="org.apache.phoenix.pherf.analysis.Analysis$MetricReport" />
+      <Class name="org.apache.phoenix.pherf.analysis.Analysis$Report" />
+      <Class name="org.apache.phoenix.pherf.analysis.Analysis$Settings" />
+      <Class name="org.apache.phoenix.pherf.analysis.Analysis$Unpaired" />
+      <Class name="org.apache.phoenix.pherf.analysis.Analysis$Verdict" />
+      <Class name="org.apache.phoenix.pherf.latency.LatencyReport$RecorderConfig" />
+      <Class name="org.apache.phoenix.pherf.latency.LatencyReport$Report" />
+      <Class name="org.apache.phoenix.pherf.validation.ValidationReport$Json" />
+    </Or>
+    <Or>
+      <BugPattern name="URF_UNREAD_FIELD" />
+      <BugPattern name="SS_SHOULD_BE_STATIC" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- JAXB configuration and result beans. JAXB and the scenario parser use the live
+         collections and child beans through these accessors. -->
+    <Or>
+      <Class name="org.apache.phoenix.pherf.configuration.OpenLoop" />
+      <Class name="org.apache.phoenix.pherf.configuration.QuerySet" />
+      <Class name="org.apache.phoenix.pherf.configuration.Scenario" />
+      <Class name="org.apache.phoenix.pherf.configuration.WorkloadProfile" />
+      <Class name="org.apache.phoenix.pherf.result.DataModelResult" />
+    </Or>
+    <Field name="~(stage|mix|openLoop|phoenixProperties|coGeneration|sections)" />
+    <Or>
+      <BugPattern name="EI_EXPOSE_REP" />
+      <BugPattern name="EI_EXPOSE_REP2" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- These classes share their collaborators by design: the data rules, the scenario, the row
+         cursor and the thread pool. -->
+    <Or>
+      <And>
+        <Class name="org.apache.phoenix.pherf.workload.cogen.IndexDecoder" />
+        <Field name="~(rules|scenario)" />
+      </And>
+      <And>
+        <Class name="org.apache.phoenix.pherf.rules.IndexedRule" />
+        <Field name="rule" />
+      </And>
+      <And>
+        <Class name="org.apache.phoenix.pherf.workload.cogen.CoGenerator" />
+        <Field name="cursor" />
+      </And>
+      <And>
+        <Class name="org.apache.phoenix.pherf.workload.WorkloadExecutor" />
+        <Field name="pool" />
+      </And>
+    </Or>
+    <Or>
+      <BugPattern name="EI_EXPOSE_REP" />
+      <BugPattern name="EI_EXPOSE_REP2" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- These findings are on unchanged code. They show as new because Pherf changed the
+         signatures of the methods that contain them. -->
+    <Or>
+      <And>
+        <Class name="org.apache.phoenix.pherf.rules.RulesApplier" />
+        <Method name="getDataValue" />
+        <BugPattern name="SBSC_USE_STRINGBUFFER_CONCATENATION" />
+      </And>
+      <And>
+        <Class name="org.apache.phoenix.pherf.util.PhoenixUtil" />
+        <Method name="bindRow" />
+        <BugPattern name="DM_DEFAULT_ENCODING" />
+      </And>
+      <And>
+        <Class name="org.apache.phoenix.pherf.workload.MultiThreadedRunner" />
+        <Method name="timedQuery" />
+        <BugPattern name="OBL_UNSATISFIED_OBLIGATION_EXCEPTION_EDGE" />
+      </And>
+      <And>
+        <Class name="org.apache.phoenix.pherf.workload.MultiThreadedRunner" />
+        <Method name="call" />
+        <Or>
+          <BugPattern name="SSD_DO_NOT_USE_INSTANCE_LOCK_ON_SHARED_STATIC_DATA" />
+          <BugPattern name="ST_WRITE_TO_STATIC_FROM_INSTANCE_METHOD" />
+        </Or>
+      </And>
+      <And>
+        <Class name="org.apache.phoenix.pherf.workload.mt.operations.TenantOperationFactory" />
+        <Method name="executePreRunOpsForTenant" />
+        <BugPattern name="BC_IMPOSSIBLE_CAST" />
+      </And>
+    </Or>
+  </Match>
+  <Match>
+    <!-- The constructor rejects an unsupported scenario before it holds any resource -->
+    <Class name="org.apache.phoenix.pherf.workload.mt.operations.TenantOperationFactory" />
+    <BugPattern name="CT_CONSTRUCTOR_THROW" />
+  </Match>
+  <Match>
+    <!-- The clock waits once by contract. The scheduler reads the clock again and loops. -->
+    <Class name="~org\.apache\.phoenix\.pherf\.workload\.openloop\.OpenLoopScheduler\$Clock\$.*" />
+    <Method name="await" />
+    <Or>
+      <BugPattern name="WA_AWAIT_NOT_IN_LOOP" />
+      <BugPattern name="RV_RETURN_VALUE_IGNORED_BAD_PRACTICE" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- The literal uses the default charset because the row writer binds bytes the same way -->
+    <Class name="org.apache.phoenix.pherf.workload.cogen.IndexDecoder" />
+    <Method name="literal" />
+    <BugPattern name="DM_DEFAULT_ENCODING" />
+  </Match>
 </FindBugsFilter>

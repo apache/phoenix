@@ -17,22 +17,37 @@
  */
 package org.apache.phoenix.pherf;
 
+import java.io.File;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import org.apache.phoenix.pherf.PherfConstants.CompareType;
 import org.apache.phoenix.pherf.PherfConstants.GeneratePhoenixStats;
+import org.apache.phoenix.pherf.analysis.Analysis;
 import org.apache.phoenix.pherf.configuration.DataModel;
+import org.apache.phoenix.pherf.configuration.RunOverrides;
 import org.apache.phoenix.pherf.configuration.Scenario;
 import org.apache.phoenix.pherf.configuration.XMLConfigParser;
+import org.apache.phoenix.pherf.exception.AnalysisException;
+import org.apache.phoenix.pherf.exception.ValidationException;
 import org.apache.phoenix.pherf.jmx.MonitorManager;
+import org.apache.phoenix.pherf.latency.LatencyRecorders;
 import org.apache.phoenix.pherf.result.ResultUtil;
 import org.apache.phoenix.pherf.schema.SchemaReader;
+import org.apache.phoenix.pherf.spi.ConnectionCache;
 import org.apache.phoenix.pherf.util.GoogleChartGenerator;
 import org.apache.phoenix.pherf.util.PhoenixUtil;
 import org.apache.phoenix.pherf.util.ResourceList;
+import org.apache.phoenix.pherf.validation.ScenarioValidator;
+import org.apache.phoenix.pherf.validation.ValidationReport;
+import org.apache.phoenix.pherf.validation.ValidationReport.Finding;
+import org.apache.phoenix.pherf.verdict.HealthVerdict;
+import org.apache.phoenix.pherf.verdict.VerdictSettings;
 import org.apache.phoenix.pherf.workload.QueryExecutor;
 import org.apache.phoenix.pherf.workload.Workload;
 import org.apache.phoenix.pherf.workload.WorkloadExecutor;
@@ -47,6 +62,7 @@ import org.apache.phoenix.thirdparty.org.apache.commons.cli.CommandLine;
 import org.apache.phoenix.thirdparty.org.apache.commons.cli.CommandLineParser;
 import org.apache.phoenix.thirdparty.org.apache.commons.cli.DefaultParser;
 import org.apache.phoenix.thirdparty.org.apache.commons.cli.HelpFormatter;
+import org.apache.phoenix.thirdparty.org.apache.commons.cli.Option;
 import org.apache.phoenix.thirdparty.org.apache.commons.cli.Options;
 import org.apache.phoenix.thirdparty.org.apache.commons.cli.ParseException;
 
@@ -105,6 +121,33 @@ public class Pherf {
     options.addOption("t", "thin", false, "Use the Phoenix Thin Driver");
     options.addOption("s", "server", true, "The URL for the Phoenix QueryServer");
     options.addOption("b", "batchApi", false, "Use JDBC Batch API for writes");
+    options.addOption("connectionCache", "connectionCache", false,
+      "Reuse connections through a cache of at most pherf.default.threadpool idle connections");
+    options.addOption("runDurationMs", "runDurationMs", true,
+      "Override the run duration of every query set, in ms: the open loop stages keep their shape."
+        + " Needs -q.");
+    options.addOption("threadCount", "threadCount", true,
+      "Override the concurrency of every query set. Needs -q.");
+    options.addOption("targetRate", "targetRate", true,
+      "Override the peak rate of every open loop query set, in operations per second: the other"
+        + " rates scale with it. Needs -q.");
+    options.addOption("validate", "validate", false,
+      "Validate the -scenarioFile files and their DDL offline, with no database connection: print"
+        + " each finding, write VALIDATION_<label>.json to the results directory, and exit with "
+        + ScenarioValidator.EXIT_CODE + " when a rule fails. Uses -label, -schemaFile,"
+        + " -disableSchemaApply and -rowCountOverride.");
+    options.addOption("allowUnknownTags", "allowUnknownTags", false,
+      "Let the scenario validation pass XML elements and attributes that this Pherf does not know,"
+        + " as in a scenario for a newer Pherf. Each one goes to the log. Every other rule still"
+        + " fails.");
+    options.addOption(Option.builder("analyze").longOpt("analyze").hasArgs().argName("DIR")
+      .desc("Analyze replicate run bundles offline, with no database connection: one DIR of"
+        + " replicates, or a baseline DIR and a candidate DIR. Each subdirectory of a DIR is one"
+        + " replicate: a harness run bundle or a Pherf results_HDR directory. Writes"
+        + " ANALYSIS_<label>.json to the results directory and exits with 0, 1 for unusable"
+        + " input, " + Analysis.EXIT_CLASS_MISMATCH + " when the run classes differ (no report),"
+        + " or " + Analysis.EXIT_FAIL + " when a check fails. Uses -label. See ANALYSIS.md.")
+      .build());
   }
 
   private final String zookeeper;
@@ -129,6 +172,12 @@ public class Pherf {
   private final CompareType compareType;
   private final boolean thinDriver;
   private final String queryServerUrl;
+  private final boolean connectionCache;
+  private final RunOverrides overrides;
+  private final boolean validate;
+  private final boolean allowUnknownTags;
+  private final String[] analyze;
+  private final VerdictSettings verdictSettings;
   private Properties properties = new Properties();
 
   @VisibleForTesting
@@ -197,6 +246,11 @@ public class Pherf {
       queryServerUrl = null;
     }
 
+    connectionCache = command.hasOption("connectionCache");
+    validate = command.hasOption("validate");
+    allowUnknownTags = command.hasOption("allowUnknownTags");
+    analyze = command.getOptionValues("analyze");
+
     if (command.hasOption('b')) {
       // If the '-b' option was provided, set the system property for WriteWorkload to pick up.
       System.setProperty(WriteWorkload.USE_BATCH_API_PROPERTY, Boolean.TRUE.toString());
@@ -209,6 +263,9 @@ public class Pherf {
       hf.printHelp("Pherf", options);
       System.exit(1);
     }
+    overrides = RunOverrides.of(command.getOptionValue("runDurationMs"),
+      command.getOptionValue("threadCount"), command.getOptionValue("targetRate"),
+      executeQuerySets);
     PhoenixUtil.setRowCountOverride(rowCountOverride);
     if (!thinDriver) {
       LOGGER.info("Using thick driver with ZooKeepers '{}'", zookeeper);
@@ -220,6 +277,9 @@ public class Pherf {
     }
     ResultUtil.setFileSuffix(label);
     this.properties.putAll(globalProperties);
+    // Validate pherf.verdict.* properties eagerly so an invalid value aborts the run before any
+    // database connection is opened.
+    verdictSettings = VerdictSettings.of(properties);
   }
 
   private String getLogPerNRow(CommandLine command) {
@@ -245,6 +305,12 @@ public class Pherf {
   public static void main(String[] args) {
     try {
       new Pherf(args).run();
+    } catch (ValidationException e) {
+      LOGGER.error(e.getMessage());
+      System.exit(ScenarioValidator.EXIT_CODE);
+    } catch (AnalysisException e) {
+      LOGGER.error(e.getMessage());
+      System.exit(e.getExitCode());
     } catch (Exception e) {
       e.printStackTrace();
       LOGGER.error("Something went wrong.", e);
@@ -252,10 +318,46 @@ public class Pherf {
     }
   }
 
+  /**
+   * Validates the configured scenario files and the DDL statements for the run without opening a
+   * database connection. A standard run invokes this check before executing any phase that can
+   * establish a connection. When -allowUnknownTags is specified, unrecognized XML elements and
+   * attributes are logged rather than reported as errors. Under -validate, the validation report is
+   * written to the results directory and printed to stdout; during a standard run, the report is
+   * emitted only when a validation rule fails.
+   * @param schema the schema reader for the run, or null when the run applies no schema
+   * @return the parsed data model for each scenario file, to be reused by the runtime parser
+   * @throws ValidationException if any validation rule fails
+   */
+  private Map<Path, DataModel> validateScenarios(SchemaReader schema) throws Exception {
+    Map<Path, DataModel> models = new LinkedHashMap<>();
+    ValidationReport report = ScenarioValidator.validate(scenarioFile, schema, models);
+    if (allowUnknownTags) {
+      for (Finding finding : report.waiveUnknownNames()) {
+        LOGGER.warn("-allowUnknownTags lets this pass: " + finding);
+      }
+    }
+    if (validate || report.getErrors() > 0) {
+      ResultUtil util = new ResultUtil();
+      util.ensureBaseResultDirExists();
+      File dir = new File(PherfConstants.create().getProperty("pherf.default.results.dir"));
+      Path json = report.write(dir, util.getSuffix().substring(1));
+      report.print(System.out, json);
+      if (report.getErrors() > 0) {
+        throw new ValidationException(
+          "Validation failed with " + report.getErrors() + " error(s); see " + json);
+      }
+    }
+    LOGGER.info("The scenario files pass the validation: " + report.getFiles());
+    return models;
+  }
+
   public void run() throws Exception {
     MonitorManager monitorManager = null;
     List<Workload> workloads = new ArrayList<>();
     workloadExecutor = new WorkloadExecutor(properties, workloads, !isFunctional);
+    HealthVerdict verdict = null;
+    boolean completed = false;
     try {
       if (listFiles) {
         ResourceList list = new ResourceList(PherfConstants.RESOURCE_DATAMODEL);
@@ -275,11 +377,40 @@ public class Pherf {
         return;
       }
 
+      // Offline analysis reads completed runs without opening a database connection.
+      if (analyze != null) {
+        ResultUtil util = new ResultUtil();
+        util.ensureBaseResultDirExists();
+        File dir = new File(PherfConstants.create().getProperty("pherf.default.results.dir"));
+        Analysis.run(analyze, dir, util.getSuffix().substring(1), System.out);
+        return;
+      }
+
       // Compare results and exit
       if (null != compareResults) {
         LOGGER.info("\nStarting to compare results and exiting for " + compareResults);
         new GoogleChartGenerator(compareResults, compareType).readAndRender();
         return;
+      }
+
+      // Execute scenario validation as a pre-run gate before any phase that can open a database
+      // connection; when -validate is specified, exit immediately after validation completes.
+      if (validate && scenarioFile == null) {
+        throw new IllegalArgumentException("-validate needs -scenarioFile");
+      }
+      SchemaReader schema = applySchema
+        ? new SchemaReader(phoenixUtil, schemaFile == null ? ".*.sql" : schemaFile)
+        : null;
+      Map<Path, DataModel> models = scenarioFile == null ? null : validateScenarios(schema);
+      if (validate) {
+        return;
+      }
+      XMLConfigParser parser = null;
+      if (models != null) {
+        parser = new XMLConfigParser(scenarioFile, models);
+        // Apply launch overrides to the parsed query sets before data load; the query executor
+        // validates the effective query set configurations.
+        overrides.apply(parser.getDataModels());
       }
 
       // Drop tables with PHERF schema and regex comparison
@@ -289,25 +420,33 @@ public class Pherf {
         phoenixUtil.deleteTables(dropPherfTablesRegEx);
       }
 
-      if (applySchema) {
+      if (schema != null) {
         LOGGER.info("\nStarting to apply schema...");
-        SchemaReader reader =
-          (schemaFile == null) ? new SchemaReader(".*.sql") : new SchemaReader(schemaFile);
-        reader.applySchema();
+        schema.applySchema();
       }
 
       // If no scenario file specified then we are done.
-      if (scenarioFile == null) {
+      if (parser == null) {
         return;
       }
 
-      XMLConfigParser parser = new XMLConfigParser(scenarioFile);
+      LatencyRecorders.begin(properties);
+      verdict = HealthVerdict.begin(verdictSettings);
+      if (connectionCache) {
+        // The closed-loop workload executes at most this many concurrent operations at a time.
+        ConnectionCache.begin(workloadExecutor.getPoolSize());
+      }
       if (monitor) {
         monitorManager = new MonitorManager(
           Integer.parseInt(globalProperties.getProperty("pherf.default.monitorFrequency")));
         workloadExecutor.add(monitorManager);
       }
 
+      // Bound the verdict read-sampling window to the measured workload so that it captures a -mt
+      // workload while excluding a -l data load.
+      if (multiTenantWorkload) {
+        verdict.startReads();
+      }
       // Schema and Data Load
       if (preLoadData || multiTenantWorkload) {
         LOGGER.info("\nStarting Data Load...");
@@ -348,6 +487,9 @@ public class Pherf {
       } else {
         LOGGER.info("\nSKIPPED: Data Load and schema creation as -l argument not specified");
       }
+      if (!multiTenantWorkload) {
+        verdict.startReads();
+      }
 
       // Execute multi-threaded query sets
       if (executeQuerySets) {
@@ -368,11 +510,28 @@ public class Pherf {
 
       // Collect any final jobs
       workloadExecutor.get();
-
+      completed = true;
     } finally {
       if (workloadExecutor != null) {
         LOGGER.info("Run completed. Shutting down thread pool.");
         workloadExecutor.shutdown();
+      }
+      // Close all remaining idle connections, logging any close errors without rethrowing them.
+      ConnectionCache.finish();
+      try {
+        LatencyRecorders.Recording recording = LatencyRecorders.finish();
+        // HealthVerdict logs any write failure internally so that verdict generation never alters
+        // the outcome of the run.
+        if (verdict != null && recording != null) {
+          verdict.finish(recording, workloadExecutor);
+        }
+      } catch (IOException e) {
+        if (completed) {
+          throw e;
+        }
+        // The run failed before this error occurred, so log this failure without rethrowing it to
+        // ensure that the caller receives the original exception.
+        LOGGER.error("Cannot write the latency report", e);
       }
     }
   }
