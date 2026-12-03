@@ -64,13 +64,25 @@ public final class PProtobuf extends PVarbinary {
   }
 
   @Override
+  public Object toObject(Object object, @SuppressWarnings("rawtypes") PDataType actualType) {
+    if (object instanceof String) {
+      throw fromStringNotAllowed();
+    }
+    return super.toObject(object, actualType);
+  }
+
+  @Override
   public Object toObject(String value) {
     if (value == null || value.length() == 0) {
       return null;
     }
+    throw fromStringNotAllowed();
+  }
+
+  private static IllegalDataException fromStringNotAllowed() {
     SQLException cause =
       new SQLExceptionInfo.Builder(SQLExceptionCode.PROTOBUF_FROM_STRING_NOT_ALLOWED).build()
         .buildException();
-    throw new IllegalDataException(cause);
+    return new IllegalDataException(cause);
   }
 }
