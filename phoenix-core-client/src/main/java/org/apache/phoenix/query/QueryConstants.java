@@ -627,7 +627,7 @@ public interface QueryConstants {
     "CREATE TABLE " + SYSTEM_CATALOG_SCHEMA + ".\"" + SYSTEM_PROTO_DESCRIPTORS_TABLE + "\"(\n"
       + PROTOBUF_NAME + " VARCHAR NOT NULL,\n" + FILE_DESCRIPTOR_SET + " VARBINARY,\n"
       + "CONSTRAINT " + SYSTEM_TABLE_PK_NAME + " PRIMARY KEY (" + PROTOBUF_NAME + "))\n"
-      + HConstants.VERSIONS + "=5,\n" + ColumnFamilyDescriptorBuilder.KEEP_DELETED_CELLS + "=%s,\n"
+      + HConstants.VERSIONS + "=%s,\n" + ColumnFamilyDescriptorBuilder.KEEP_DELETED_CELLS + "=%s,\n"
       + TableDescriptorBuilder.SPLIT_POLICY + "='" + SYSTEM_PROTO_DESCRIPTORS_SPLIT_POLICY_CLASSNAME
       + "',\n" + TRANSACTIONAL + "=" + Boolean.FALSE;
 

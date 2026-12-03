@@ -1637,11 +1637,6 @@ public class ConnectionQueryServicesImpl extends DelegateQueryServices
             .setPriority(priority).setProperties(Collections.emptyMap()).build());
         }
       } else if (SchemaUtil.isProtoDescriptorsTable(tableName)) {
-        // Attach ProtobufDescriptorEndpointImpl to
-        // SYSTEM.PROTO_DESCRIPTORS so its region serves the ProtobufDescriptorService RPCs
-        // (CREATE / ALTER / DROP PROTOBUF DESCRIPTOR and CREATE PROTOBUF BUNDLE). The endpoint
-        // also reads SYSTEM.PROTO_DESC_LINK cross-region during DROP's in-use check via
-        // ServerUtil.getHTableForCoprocessorScan, so the link table needs no dedicated endpoint.
         if (!newDesc.hasCoprocessor(QueryConstants.PROTOBUF_DESCRIPTOR_ENDPOINT_CLASSNAME)) {
           builder.setCoprocessor(CoprocessorDescriptorBuilder
             .newBuilder(QueryConstants.PROTOBUF_DESCRIPTOR_ENDPOINT_CLASSNAME).setPriority(priority)
@@ -4211,17 +4206,10 @@ public class ConnectionQueryServicesImpl extends DelegateQueryServices
     return setSystemDDLProperties(QueryConstants.CREATE_IDX_CDC_TRACKER_METADATA);
   }
 
-  // SYSTEM.PROTO_DESCRIPTORS hardcodes VERSIONS=5 so its
-  // DDL template carries only one %s for KEEP_DELETED_CELLS rather than the standard two.
   protected String getProtoDescriptorsDDL() {
-    return String.format(QueryConstants.CREATE_PROTO_DESCRIPTORS_METADATA,
-      props.getBoolean(DEFAULT_SYSTEM_KEEP_DELETED_CELLS_ATTRIB,
-        QueryServicesOptions.DEFAULT_SYSTEM_KEEP_DELETED_CELLS));
+    return setSystemDDLProperties(QueryConstants.CREATE_PROTO_DESCRIPTORS_METADATA);
   }
 
-  // SYSTEM.PROTO_DESC_LINK uses the standard two %s template (VERSIONS + KEEP_DELETED_CELLS)
-  // because the link table doesn't need cell-versioning for history — it's a pure
-  // book-keeping table (one row per descriptor↔column reference).
   protected String getProtoDescLinkDDL() {
     return setSystemDDLProperties(QueryConstants.CREATE_PROTO_DESC_LINK_METADATA);
   }
@@ -5495,11 +5483,6 @@ public class ConnectionQueryServicesImpl extends DelegateQueryServices
     return metaConnection;
   }
 
-  // Bootstrap SYSTEM.PROTO_DESCRIPTORS on existing clusters during upgrade. The table is
-  // brand new in this Phoenix release (PROTOBUF data type), so there is no pre-existing
-  // version to migrate from and no data to back-fill. Modeled after the simplest
-  // "create-if-not-exists" upgrade hooks above (e.g. upgradeSystemIdxCdcTracker).
-  // See the upgrade-path placement in this class's SYSTEM-table create sequence.
   private PhoenixConnection upgradeSystemProtoDescriptors(PhoenixConnection metaConnection)
     throws SQLException {
     try {
@@ -5509,9 +5492,6 @@ public class ConnectionQueryServicesImpl extends DelegateQueryServices
     return metaConnection;
   }
 
-  // Bootstrap SYSTEM.PROTO_DESC_LINK on existing clusters during upgrade. Same shape as
-  // upgradeSystemProtoDescriptors and upgradeSystemChildLink — both reference tables that
-  // are book-keeping aids and have no pre-existing data to migrate.
   private PhoenixConnection upgradeSystemProtoDescLink(PhoenixConnection metaConnection)
     throws SQLException {
     try {
