@@ -112,30 +112,231 @@ regionserver  2      ready  24418
 The dry-run preview ends with `result ok 0 default`, matching the exit code returned by the
 subsequent bring-up.
 
+The Distributed Pherf controller and agents run in a second local container image defined in
+`docker/pherf`, built on the `PX_IMAGE_BASE_JRE17` JRE base image and pinned by digest under the
+same policy (`PX_IMAGE_BASE_JRE17_SHA256_<ARCH>`). Setting `PX_PHERF=1` enables the tier: running
+`px-cluster -e PX_PHERF=1 build` also compiles `phoenix-pherf-distributed` and builds the
+`PX_PHERF_IMAGE_TAG` image, while rendering with that setting adds the tier to the deployment as
+the on-demand `pherf` role group. The `px-pherf` command starts the tier and runs a suite against
+it, and the `pherf-distributed` driver executes a workload plan on it:
+
+```sh
+px-cluster -e PX_PHERF=1 build             # also phoenix-pherf-distributed and the pherf image
+px-pherf --class validation run fleet.suite -- --only r1   # up, start, the suite, then down
+px-cluster --class validation -e PX_PHERF=1 up && px-pherf --class validation start
+px-pherf status                            # the group and the agents; px-pherf stop stops them
+```
+
+```text
+...
+... INFO  px-cluster: built the image px-harness:hbase-2.6.7-hadoop-3.4.3-profile-2.6
+...
+... INFO  px-cluster: built the image px-pherf:hbase-2.6.7-profile-2.6
+...
+1	r1	ADVISORY	0	110551	the verdicts of this test reach ADVISORY	.../runs/20261127T095847Z-lc1h
+result	ADVISORY	0	.../phoenix-harness/sessions/20261127T095846Z-c41v
+... INFO  px-suite: session 20261127T095846Z-c41v ends at ADVISORY: 0 pass, 0 skip, 1 advisory,
+0 fail, 0 error (exit 0, ok)
+... INFO  px-pherf: run ends, so the cluster that it brought up comes down
+... INFO  px-cluster: cluster default is down
+plan	render	.../dev/harness/docker/compose.gen.sh --class validation --cluster default
+... INFO  compose.gen.sh: rendered 11 services for cluster default, class validation: 12800 MiB
+of container limits, 4096 MiB of them on demand, into .../phoenix-harness/plan/...
+...
+memory:pherf-controller	ok	1 x 1024 MiB = 1024 MiB, group pherf starts on demand
+memory:pherf-agent	ok	2 x 1536 MiB = 3072 MiB, group pherf starts on demand
+memory_fit	ok	the limits 12800 MiB (12.50 GiB) fit the budget with 7105 MiB (6.94 GiB) to
+spare; the budget 19905 MiB (19.44 GiB) is the engine 24001 MiB (23.44 GiB) less the headroom
+4096 MiB (4.00 GiB)
+...
+result	ok	0	default
+plan	start	px-cluster group start pherf
+plan	wait	GET /v1/agents
+... INFO  compose.gen.sh: rendered 11 services for cluster default, class validation: 12800 MiB
+of container limits, 4096 MiB of them on demand, into .../phoenix-harness/deploy/default
+...
+role              index  ready    elapsed_ms
+...
+pherf-agent       0      stopped  31617
+pherf-agent       1      stopped  31617
+pherf-controller  0      stopped  31617
+...
+role              index  ready  elapsed_ms
+pherf-agent       0      ready  6401
+pherf-agent       1      ready  6392
+pherf-controller  0      ready  6407
+... INFO  px-pherf: the tier runs: one controller and 2 IDLE agents
+pherf-agent-0	IDLE	148ca4e9-0af4-4613-b032-e1109ca85e53
+pherf-agent-1	IDLE	86d54f82-e288-4939-8def-c3dbda197a9e
+pherf	3	3	up
+pherf-agent-0	IDLE	148ca4e9-0af4-4613-b032-e1109ca85e53
+pherf-agent-1	IDLE	86d54f82-e288-4939-8def-c3dbda197a9e
+... INFO  compose.gen.sh: rendered 14 services for cluster default, class validation: 17152 MiB of
+container limits, 2560 MiB of them on demand, into .../phoenix-harness/deploy/default
+...
+memory_fit	ok	the limits 17152 MiB (16.75 GiB) fit the budget with 2753 MiB (2.69 GiB) to spare; the
+budget 19905 MiB (19.44 GiB) is the engine 24001 MiB (23.44 GiB) less the headroom 4096 MiB (4.00
+GiB)
+...
+... INFO  px-pherf: the tier runs: one controller and 1 IDLE agents
+pherf-agent-0	IDLE	148ca4e9-0af4-4613-b032-e1109ca85e53
+... INFO  px-cluster: cluster default is down
+... INFO  manifests.gen.sh: rendered 14 instances for cluster default in namespace px-default, class
+validation: 17152 MiB of container limits, 2560 MiB of them on demand, into
+.../phoenix-harness/deploy-k8s/default
+...
+1	rules	ADVISORY	0	271306	the verdicts of this test reach ADVISORY	.../runs/20261127T183738Z-3r1g
+result	ADVISORY	0	.../phoenix-harness/sessions/20261127T183736Z-eo1d
+... INFO  px-suite: session 20261127T183736Z-eo1d ends at ADVISORY: 0 pass, 0 skip, 1 advisory, 0
+fail, 0 error (exit 0, ok)
+... INFO  px-pherf: run ends, so the cluster that it brought up comes down
+... INFO  px-cluster: cluster default is down
+```
+
+Every command exits with status 0. The fleet sessions end in `ADVISORY` because a validation run
+co-locates the agents, controller, and cluster on one host, making timing verdicts advisory while
+producing no `FAIL` rows. These commands pass `docker/env/override-groups-24g.env` because adding
+the tier (one 1024 MiB controller and two 1536 MiB agents) to the default cluster totals 21248 MiB,
+exceeding the 19905 MiB small-tier budget. The overlay trims the three RegionServers to 2048 MiB
+(1280 MiB heap) and the workload client to 1024 MiB (512 MiB heap), so the tier fits on Compose
+with 1217 MiB to spare, while px-k3d fits one agent (17152 of 17601 MiB). No overlay is needed on
+the large tier; see "The host memory check" for the full capacity table and
+[the fleet tier](docs/howto/harness-tools-and-bundles.md#the-fleet-tier) for details. During
+`start`, cluster bring-up leaves the tier stopped (since the `pherf` role group starts on demand),
+then `px-pherf` starts the group and waits until every agent reaches `IDLE`. In `status` output,
+the group summary row reports group, running, desired, and state, and each agent row reports id,
+state, and incarnation.
+
+By default, the tier targets the harness cluster. Setting `PX_PHERF_TARGET=external` with
+`PX_PHERF_ZOOKEEPER` pointing to an external cluster's ZooKeeper quorum renders a deployment with
+only the tier, which `px-pherf start` provisions. Both the quorum endpoints and the hostnames
+registered by the external HBase cluster must resolve and be reachable from the tier containers:
+
+```sh
+px-pherf start --class validation -e PX_PHERF_TARGET=external \
+  -e PX_PHERF_ZOOKEEPER=zk1.example.invalid:2181
+px-pherf stop                              # takes the external deployment down
+```
+
+```text
+... INFO  compose.gen.sh: rendered 3 services for cluster default, class validation: 4096 MiB of
+container limits, 4096 MiB of them on demand, into .../phoenix-harness/deploy/default
+...
+memory:pherf-controller	ok	1 x 1024 MiB = 1024 MiB, group pherf starts on demand
+memory:pherf-agent	ok	2 x 1536 MiB = 3072 MiB, group pherf starts on demand
+memory_fit	ok	the limits 4096 MiB (4.00 GiB) fit the budget with 15809 MiB (15.44 GiB) to
+spare; the budget 19905 MiB (19.44 GiB) is the engine 24001 MiB (23.44 GiB) less the headroom
+4096 MiB (4.00 GiB)
+...
+... INFO  px-pherf: the tier runs: one controller and 2 IDLE agents
+pherf-agent-0	IDLE	ae837264-61bc-42a9-8448-4f810cd9b155
+pherf-agent-1	IDLE	79468357-3e1a-4da2-a8e4-544f570a79ba
+... INFO  px-cluster: cluster default is down
+```
+
+Agents reach `IDLE` without contacting the quorum; the quorum connection happens when the first
+workload plan runs.
+
+Outside the harness, `docker/pherf/compose.yaml` runs the same container image standalone against
+any cluster; see the `phoenix-pherf-distributed` README for image details.
+
 When called without a directory argument, `px-cluster up` renders the deployment for the active run
 class into `$PX_OUT/deploy/<cluster>`. Calling it without a directory, `PX_DEPLOYMENT_DIR`, or a
 run class is a usage error and exits with code 2. Before creating any resources, `px-cluster up`
 runs `scripts/preflight.sh` against the deployment directory to check the container engine,
 credentials, and required loopback ports, and compares the sum of container memory limits against
 total engine memory minus 4 GiB. Any deployment exceeding this budget is rejected with exit code 3
-and a diagnostic message showing the calculation.
+and a diagnostic message showing the calculation. Running `px-cluster up -n` performs a read-only
+preflight check: it renders the deployment into a scratch directory, prints the plan rows alongside
+check rows for the cluster record, host environment, container image, engine memory, and ports, and
+returns the exit status that an actual bring-up would produce.
 
-`px-cluster scale ROLE COUNT` adjusts the instance count of a DataNode, NodeManager, or
-RegionServer role in a running cluster. It re-renders the deployment with the updated count, runs
-the memory check against it, and starts or stops only the instances added or removed by the count
-change. Pass the `--class`, `--config`, and `-e` values used during bring-up; the command rejects
-any render that alters another instance.
+`px-cluster scale ROLE COUNT` adjusts the instance count of a DataNode, NodeManager, RegionServer,
+or Distributed Pherf agent role in a running cluster. It re-renders the deployment from the stored
+cluster record with the updated count, runs the memory check against it, starts or stops only the
+instances added or removed by the count change, and updates the count in the cluster record. If any
+command-line setting differs from the cluster record in a way that would alter another instance,
+the command rejects the render.
 
-When `px-cluster up` succeeds, it records the active cluster scope so later commands from any shell
-session can find it automatically (see "Scope resolution" below). All generated artifacts go under
-`$PX_OUT`, which defaults to `$HOME/phoenix-harness`. Use the run directory path printed by each
-command; nothing is written into the source tree.
+When `px-cluster up` succeeds, it saves the cluster record so later commands from any shell session
+can find the active cluster and its configuration automatically (see "Scope resolution" below). All
+generated artifacts go under `$PX_OUT`, which defaults to `$HOME/phoenix-harness`. Use the run
+directory path printed by each command; nothing is written into the source tree.
+
+### Kubernetes (local k3d)
+
+The same workflow runs against the local k3d cluster created by `px-k3d`. Create the k3d cluster
+before running the build so the build step can import the container images directly into the
+cluster; `--backend k8s` is needed only until cluster bring-up writes the cluster record:
+
+```sh
+px-k3d check                               # k3d, the helper pins and the engine memory
+px-k3d create --class validation           # one server and two agents
+px-cluster build --backend k8s             # build, then import the images into the cluster
+px-cluster up --backend k8s --class validation
+px-suite smoke
+px-cluster down --label k3d.cluster=px     # the harness namespace, then the k3d cluster
+```
+
+```text
+k3d_binary	ok	/opt/homebrew/bin/k3d
+k3d_version	ok	k3d v5.9.0, floor 5.0
+k3d_helpers	ok	the tag 5.9.0 of both helper pins is the version of k3d
+engine_memory	ok	25167863808 bytes reported by the engine
+result	ok	0	host
+...
+INFO[0016] Cluster 'px' created successfully!
+...
+... INFO  px-k3d: created the validation cluster px, context k3d-px, with 2 agents
+...
+... INFO  px-cluster: built the image px-harness:hbase-2.6.7-hadoop-3.4.3-profile-2.6
+INFO[0000] Importing image(s) into cluster 'px'
+...
+INFO[0061] Successfully imported 1 image(s) into 1 cluster(s)
+... INFO  px-cluster: imported the images into the px-k3d cluster of k3d-px
+... INFO  manifests.gen.sh: rendered 12 instances for cluster default in namespace px-default, class
+validation: 17152 MiB of container limits, 0 MiB of them on demand, into
+.../phoenix-harness/deploy-k8s/default
+...
+k3d_memory_fit	ok	17152 MiB (16.75 GiB) against 17601 MiB (17.19 GiB): the memory requests and the
+budget, the engine 24001 MiB (23.44 GiB) less the headroom 4096 MiB (4.00 GiB) less the k3s
+allowance 2304 MiB of PX_K3S_ALLOWANCE_MIB
+...
+... INFO  px-cluster: provisioning cluster default in scope k3d-px/px-default from
+.../phoenix-harness/deploy-k8s/default
+...
+role          index  ready  elapsed_ms
+...
+regionserver  0      ready  86412
+regionserver  1      ready  86437
+regionserver  2      ready  86455
+...
+1	sql	SKIP	0	121630	the verdicts of this test reach SKIP	.../runs/20261127T181443Z-061d
+2	client	SKIP	0	84790	the verdicts of this test reach SKIP	.../runs/20261127T181645Z-061c
+result	SKIP	0	.../phoenix-harness/sessions/20261127T181441Z-dh14
+...
+namespace "px-default" deleted
+... INFO  px-cluster: cluster default is down
+INFO[0000] Deleting cluster 'px'
+...
+INFO[0004] Successfully deleted cluster px!
+... INFO  px-k3d: deleted the cluster px of context k3d-px
+```
+
+Every command exits with status 0, and no k3d cluster remains after the final command. Because the
+default topology fits within the px-k3d budget with only 449 MiB of headroom, close other
+memory-heavy applications before bring-up (the host health monitor tears the cluster down if free
+host memory drops below `PX_MONITOR_HOST_FREE_MIB`, default 1024 MiB).
+
+Without `--label`, `px-cluster down` deletes only the harness namespace and leaves the k3d cluster
+running for later runs. See "Kubernetes backend" in `docs/backends.md` for resource mapping, target
+files for external clusters, and image promotion.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `px-cluster` | Runs cluster lifecycle: image build, provision, scale, faults, teardown, matrix. |
+| `px-cluster` | Manages the cluster lifecycle: build, up, scale, faults, down, matrix, and push. |
 | `px-suite` | Executes a declarative suite file: dependencies, boundaries, filters, and dry run. |
 | `px-run` | Executes one test: one run directory, one driver, snapshots, disruptions, exit code. |
 | `px-tool` | Runs host safeguards: the health monitor and the quiet-host check. |
@@ -145,7 +346,7 @@ command; nothing is written into the source tree.
 | `px-trace-count` | Reads Phoenix trace counters of every RegionServer before and after a run. |
 | `px-bundle` | Writes and validates the result bundle produced by a run. |
 | `px-report` | Merges verdict streams into a single run verdict and exit code. |
-| `px-pherf` | Manages the Pherf controller and its agents on either backend (not yet implemented). |
+| `px-pherf` | Manages the Distributed Pherf tier: start, stop, status, and running a suite on it. |
 | `px-k3d` | Manages the local k3d cluster used to test the Kubernetes backend (not yet implemented). |
 
 Every command answers `--help` with exit code 0 and rejects any unrecognized flag with exit code 2.
@@ -610,12 +811,111 @@ host.
 ## The host memory check
 
 Starting another role group commits its container resource limits against the container engine, so
-both `px-cluster group start` and `requires` handling in `px-suite` run
+`px-cluster group start`, `px-pherf start`, and `requires` handling in `px-suite` run
 `scripts/preflight.sh --phase memory` through `px_memory_recheck` in `lib/common.sh` before
 starting each group. `px_memory_recheck` defines the invocation contract and exit codes; any
 non-zero status blocks the group from starting. This check evaluates only the `engine_memory` and
 `engine_cpus` rows from the backend preflight, because the full preflight's host port checks fail
 while a cluster is already running.
+
+### The sizing table
+
+Host preflight counts every rendered service, including on-demand role groups. Both run classes use
+one table of per-role container memory limits and JVM heap sizes. Every daemon heap in the table is
+fixed (`-Xms` equals `-Xmx`), while the Pherf controller and agents set only a container memory
+limit and let their JVMs derive the heap as a fraction of that limit. The small host tier is
+defined identically in `docker/env/class-measurement.env` and `docker/env/class-validation.env`.
+The large host tier lives in `docker/env/host-48g.env` and is applied at configuration stage 2 via
+`--config dev/harness/docker/env/host-48g.env` or by copying its settings to `docker/env/local.env`
+on that host. Supporting roles run with a 512 MiB heap on the small tier (1 GiB for the NameNode)
+and a 1 GiB heap on the large tier, leaving the RegionServers and workload client to split the
+remaining budget (values below are heap / container limit in MiB):
+
+| Role | Count | Small tier (24 GiB engine) | Large tier (48 GiB engine) |
+|---|---|---|---|
+| ZooKeeper | 1 | 512 / 768 | 1024 / 1536 |
+| NameNode | 1 | 1024 / 1536 | 1024 / 1536 |
+| DataNode | 3 | 512 / 1024 | 1024 / 1536 |
+| HBase Master | 1 | 512 / 1024 | 1024 / 1536 |
+| RegionServer | 3 | 1792 / 2560 | 4352 / 6400 |
+| Workload client | 1 | 1536 / 2048 | 3072 / 4096 |
+| Tooling, setup | 1 each | 256 / 512 | 256 / 512 |
+| ResourceManager, JobHistory (`PX_YARN=1`) | 1 each | 512 / 768 | 1024 / 1536 |
+| NodeManager (`PX_YARN=1`) | 1 | 512 / 2560, 1536 schedulable | 1024 / 4608, 3072 schedulable |
+| Pherf controller (`PX_PHERF=1`) | 1 | container 1024 | container 1024 |
+| Pherf agent (`PX_PHERF=1`) | 2 | container 1536 | container 2048 |
+
+Supporting roles total 7424 MiB on the small tier and 10240 MiB on the large tier, bringing the
+default topology to 17152 MiB and 33536 MiB of total container limits. No Secondary NameNode is
+rendered by default (`PX_SNN=0`). All 48 GiB numbers assume a container engine reporting 48001 MiB,
+which remains an estimate until measured on that host. Run the harness directly on the large host
+(connecting over SSH to build and run locally, then copying result bundles back) rather than
+pointing a local harness run at a remote container engine; see
+[Running on the large host](docs/howto/harness-tools-and-bundles.md#running-on-the-large-host).
+
+### Overlays
+
+Committed sizing overlays load at configuration stage 2 with `--config`; when multiple files are
+passed, earlier files take precedence over later ones, and `-e` overrides all of them:
+
+- `docker/env/override-groups-24g.env` (small tier only): trims each RegionServer to 1280 / 2048
+  MiB and the workload client to 512 / 1024 MiB so one on-demand role group (either the Distributed
+  Pherf tier or the YARN tier, not both at once) fits alongside the core cluster. On px-k3d, the
+  YARN tier exceeds the budget, and the Pherf tier fits only with a single agent
+  (`-e PX_PHERF_AGENT_COUNT=1`).
+- `docker/env/override-micro.env`: shrinks the topology to one DataNode, one RegionServer, and an
+  HDFS replication factor of 1. Because it sets no memory sizes, it composes cleanly with either
+  host tier (for example, `--config dev/harness/docker/env/override-micro.env` followed by
+  `--config dev/harness/docker/env/host-48g.env`).
+  The rendered `hbase-site.xml` binds both `hbase.regionserver.hlog.replication` and
+  `hbase.regionserver.hlog.tolerable.lowreplication` to the HDFS replication factor so the WAL
+  writes to a single-DataNode pipeline without rolling logs on under-replication. Use this overlay
+  only for isolated microbenchmarks of a single code path or setting, never for stability, SLA, or
+  scalability evaluations.
+- `docker/env/override-rs5.env`: sets uniform per-instance sizing (matching
+  `docker/env/override-groups-24g.env`) for a RegionServer scale-out curve at `-e PX_RS_COUNT=N`
+  for N = 1, 3, 5 across three DataNodes. On the small tier, N = 5 fits only on Compose. On the
+  large tier, place this overlay ahead of `docker/env/host-48g.env` so every point on the curve
+  keeps the same RegionServer sizing.
+
+Applying an overlay is recorded in the result bundle as a sizing departure (`PX_SIZING_OVERRIDES`
+and the sizing digest) rather than a run contamination. Because `px-bundle analyze` compares timing
+results only across runs with the same sizing digest, both sides of a comparison must use the same
+overlays.
+
+### What fits
+
+The totals below are the summed container limits from offline renders, and each spare column shows
+the remaining headroom below the budget (19905 MiB for Compose and 17601 MiB for px-k3d on the
+small tier; estimated 43905 MiB and 41601 MiB on the large tier):
+
+| Configuration | Limits (MiB) | Compose spare | px-k3d spare |
+|---|---|---|---|
+| default, either class | 17152 | 2753 | 449 |
+| default + `PX_PHERF=1` or `PX_YARN=1` | 21248 | over | over |
+| override-groups-24g | 14592 | 5313 | 3009 |
+| override-groups-24g + `PX_PHERF=1` (2 agents) or `PX_YARN=1` | 18688 | 1217 | over |
+| override-groups-24g + `PX_PHERF=1` + `PX_PHERF_AGENT_COUNT=1` | 17152 | 2753 | 449 |
+| override-groups-24g + `PX_PHERF=1`, 3 agents (measurement) | 20224 | over | over |
+| override-micro | 9984 | 9921 | 7617 |
+| override-rs5, N = 1 / 3 / 5 | 10496 / 14592 / 18688 | 9409 / 5313 / 1217 | 7105 / 3009 / over |
+| host-48g (estimate) | 33536 | 10369 | 8065 |
+| host-48g + `PX_PHERF=1` | 38656 | 5249 | 2945 |
+| host-48g + `PX_PHERF=1`, 3 agents (measurement) | 40704 | 3201 | 897 |
+| host-48g + `PX_YARN=1` | 41216 | 2689 | 385 |
+| host-48g + `PX_PHERF=1` + `PX_YARN=1` | 46336 | over | over |
+| override-micro + host-48g | 17664 | 26241 | 23937 |
+
+The YARN group (ResourceManager, one NodeManager, and JobHistory) is rendered only when `-e
+PX_YARN=1` is passed at bring-up, and its containers stay stopped until started (`px-cluster group
+start yarn` or a suite test with `requires: yarn`). Running a `requires: yarn` test against a
+cluster rendered without YARN fails instead of re-rendering the cluster (see
+[YARN on demand](docs/howto/harness-tools-and-bundles.md#yarn-on-demand)). The validation run class
+allows one or two Pherf agents (rendering rejects `PX_PHERF_AGENT_COUNT=3` under validation with
+exit code 2); a three-agent topology is a measurement-class configuration and fits only on the
+large host tier. These capacity totals are also noted in the header comments of
+`docker/env/class-measurement.env`, `docker/env/host-48g.env`, `docker/env/override-groups-24g.env`,
+and `docker/env/override-rs5.env`.
 
 ## Verdict severity
 

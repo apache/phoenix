@@ -31,7 +31,7 @@ version.
 Each driver is a single executable file: `drivers/<name>/driver.sh` for a built-in driver, or the
 path named by `PX_PLUGIN_DRIVER` for a plug-in driver. The driver name matches its directory name
 or its plug-in id, and a suite selects it with `driver: <name>`. The built-in drivers are `psql`,
-`pherf`, and `java-main`, with `pherf-distributed` planned for distributed Pherf runs.
+`pherf`, `pherf-distributed`, and `java-main`.
 
 The command line takes the lifecycle verb followed by the test arguments:
 
@@ -344,6 +344,13 @@ role's `jvm.opts` gives the client JVM the configured heap budget for the client
 client programs inside daemon containers, where an extra JVM can push a tightly sized daemon past
 its memory limit.
 
+One built-in driver talks to a second role. Because `pherf-distributed` launches no client JVM, it
+calls the Distributed Pherf controller's REST API through `sb_exec` inside `pherf-controller`
+instance 0, where the pherf image's `curl` queries `127.0.0.1:$PHERF_REST_PORT` just like the
+image's 5 s health probe. This request helper lives in `lib/fleet.sh`. No driver connects to a
+host-published port, since the `127.0.0.1` endpoint on the host is for operator access. The
+self-test scans `lib/fleet.sh` and `drivers/lib/` alongside the drivers.
+
 A driver stages input and output files in `/tmp/px/<run-id>` inside `client` 0. It creates that
 directory with `sb_exec ... -- mkdir -p`, uploads inputs with `sb_copy_in`, and copies outputs
 back to `$PX_DRIVER_DIR` with `sb_copy_out`. `restore` removes `/tmp/px/<run-id>`.
@@ -359,7 +366,10 @@ rows on standard input must redirect the call's input from `/dev/null`.
 ## The driver kit
 
 `drivers/lib/driver.sh` provides shared helpers used by the built-in drivers and available to
-plug-in drivers. Every helper exits with code 2 if called with invalid arguments.
+plug-in drivers. Every helper exits with code 2 if called with invalid arguments. In addition,
+`drivers/lib/pherf.sh` provides the Pherf output parsers shared by `pherf` and `pherf-distributed`
+(scenario profile resolution, the JSON latency report and its metrics, the verdict stream copy, and
+the latency summary record), operating only on local bundle copies with no substrate calls.
 
 * `dv_main "$@"` validates the verb and dispatches to `verb_<verb>` with the remaining arguments.
   It disables the shell failure trap so a non-zero return from the verb becomes the driver's exit
@@ -420,6 +430,14 @@ classpath, the driver prepends the remote staging directory to the classpath and
 output directory into the remote working directory instead of Pherf's default relative path
 `RESULTS`. Its steady anchor is `steady@pherf`. The schemas for the Pherf output files it reads are
 documented in `phoenix-pherf/LATENCY.md` and `phoenix-pherf/VERDICT.md`.
+
+**The profiles.** Pherf resolves a `querySet`'s `profile="PATH"` attribute relative to the scenario
+file. The driver extracts each referenced profile path from the scenario, skipping any `querySet`
+inside an XML comment, and stages the file alongside the scenario at the same relative path so test
+definitions do not need to declare profile files separately. Because an absolute path or a `..`
+segment would escape the staging directory, every verb rejects it with exit code 2. `validate`
+emits a `FAIL` verdict row under `pherf.profile` for any referenced profile that is not a readable
+file.
 
 **The command line.** `prepare` runs Pherf with `-l` and `-label load`, while `run` runs it with
 `-q` and `-label run`. Separate labels keep the two verbs' files distinct: Pherf's pre-run gate
@@ -533,6 +551,98 @@ declares `query_errors` unsupported because the Pherf report does not count fail
 operations (failed open-loop operations are counted under `aborted`). Finally,
 `driver.storage_scans` and `driver.rpc_calls` are declared unsupported because the driver does not
 enable request-level metrics.
+
+### pherf-distributed
+
+```text
+--scenario FILE [--schema FILE] [--properties FILE] [--agents N] [--weights W,...] [--seed N]
+[--rows N] [--rate N] [--duration-ms N] [--threads N] [-- PHERF_OPTION...]
+```
+
+Runs a Pherf scenario across the Distributed Pherf agents through the controller's REST API and
+copies the resulting controller run bundle into the harness bundle. The plan format, REST API, and
+controller bundle layout are documented in `phoenix-pherf-distributed/README.md`, and `bin/px-pherf`
+manages the tier lifecycle. Its steady anchor is `steady@pherf`.
+
+**The plan.** Each data-load or measurement verb submits one execution plan as a single controller
+test with one step. The step documents are the scenario file, every profile referenced by a
+`querySet` in the scenario, and the schema file, each registered under its base filename. Because
+the controller accepts only flat document names, any profile path containing `/`, any document name
+with characters outside `[A-Za-z0-9._-]` or a leading dot, or any two documents with the same
+filename exits with code 2. The agent count comes from `--agents` or defaults to
+`PX_PHERF_AGENT_COUNT` from `cluster/topology.env`, and the random seed comes from `--seed` or
+defaults to 8070. Run-level properties combine `--properties` followed by `pherf.verdict.noisyHost`
+(`true` when `PX_CONTAMINATION` is non-empty); appending that key last prevents the properties file
+from overriding it. Because each agent overlays run-level properties onto its own defaults, the
+test's properties file only needs to set the keys it customizes, matching the `pherf` driver. The
+plan's `runClass` comes from `PX_RUN_CLASS`. Because the driver manages `-l`, `-q`, `-label`,
+`-scenarioFile`, `-schemaFile`, `-disableSchemaApply`, `-runDurationMs`, `-threadCount`,
+`-targetRate`, and `-rowCountOverride`, passing any of them in `PHERF_OPTION` in any form exits
+with code 2. The controller's plan validator is the final authority: an HTTP 400 response emits a
+`FAIL` verdict row under `pherf.plan` naming the rejected JSON path and exits with code 1.
+
+**prepare** waits until every agent needed by the plan reports `IDLE` and saves the final polled
+agent list to `agents.json`. Seeing a `FAULTED` agent aborts the wait immediately because a faulted
+state requires an explicit reset. Inside `setup@load`, the verb submits `plan-load.json` with step
+options `-schemaFile slice/<schema> -l` (or `-disableSchemaApply -l` when no schema file is given),
+plus `rows` and `weights` when supplied by the test. Because each agent runs Pherf in its working
+directory with staged documents under `slice/`, the agents apply the schema during load, and at
+most one `--schema` argument is allowed. The verb polls run status every `PX_POLL_INTERVAL_S` until
+the state leaves `RUNNING`, copies the controller bundle into `load/`, ends the test on the
+controller, and appends a row to `tests.tsv`. An `ABORTED` run (agent-side validation rejected the
+plan before launching the workload) writes a `FAIL` verdict row under `pherf.gate`, while any other
+terminal state besides `COMPLETE` writes `FAIL` under `pherf.load`; both exit with code 1. Against
+a harness cluster, `client` 0 then queries and records the effective `UPDATE_CACHE_FREQUENCY` for
+every table defined in the schema file.
+
+**run** waits for the required agents to return to `IDLE` and submits `plan-run.json` with
+`-disableSchemaApply -q` plus `rate`, `durationMs`, `threads`, and `rows`. Inside `steady@pherf`,
+it starts the controller run, polls until the state leaves `RUNNING`, and writes `run.tsv`. It then
+fetches the run report into `report.json`, retrieves the controller bundle listing, and downloads
+each listed artifact into `controller/<path>` through a temporary `.part` file whose byte count
+must match the declared size. Every listed path must be relative, use only characters in
+`[A-Za-z0-9._/-]`, and contain no empty, `.`, or `..` segments, and `report.json` must match
+`controller/drivers/pherf/results_HDR/LATENCY_run.json`. The verb then ends the test. Verdict rows:
+`pherf.agents` lists the idle agents, `pherf.bundle` records `PASS` or `FAIL` with any failure
+cause, and `pherf.execution` records `FAIL` and exits with code 1 unless the run ended in
+`COMPLETE`. The controller bundle is copied for every terminal state so failed runs keep their
+diagnostic evidence. An HTTP 409 response when starting the run (for example from a faulted agent),
+an unresponsive controller, or a missing, busy, or `FAULTED` agent writes an `ERROR` verdict row
+under `pherf.agents` and exits with code 3, because the driver never resets an agent automatically.
+On TERM, the verb cancels any active controller run and stops any Java process in `client` 0 just
+like the other drivers. During `run`, after cancelling the active controller run, the handler
+copies the resulting `CANCELLED` bundle into `controller/` and appends its record to `tests.tsv`.
+Cancellation and bundle copy share an 8 s time budget that ends before `px-run` escalates to `KILL`
+10 s after TERM: each call is bounded to finish `PX_TIMEOUT_GRACE_S` before the budget expires, and
+the status polling loop sleeps inside a `wait` built-in so the signal handler runs immediately on
+TERM. A complete copy records a `PASS` row for `pherf.bundle`; a copy cut short by the budget keeps
+every file that transferred completely, leaves the in-flight file at `<path>.part`, and records a
+`FAIL` row for `pherf.bundle` with the file count and failure cause. If TERM arrives after the verb
+has already written its own `pherf.bundle` row, both the existing copy and that verdict row are
+preserved.
+
+**restore** ends every test listed in `tests.tsv`, where an already ended test idempotently returns
+HTTP 200. Against a harness cluster, it then drops the tables from the schema file through `client`
+0 just as the `pherf` driver does. An unresponsive controller or `client` 0 exits with code 3.
+Against an external cluster, there is no `client` 0, so `pherf.tables` is recorded as `SKIP` and
+the tables stay in place.
+
+**report** reads only the downloaded bundle copies. It appends the eight rows of the fleet verdict
+file, `controller/drivers/pherf/results_HDR/VERDICT_run.tsv`, to `verdicts.tsv` unchanged (five
+`pherf.health.*` rows and three `pherf.fleet.*` rows), using the same validation rules as `pherf`.
+It parses the merged latency report `LATENCY_run.json` to emit the same metrics as `pherf` and
+checks the header of the merged run histogram log. Because each open-loop schedule in the report
+belongs to one execution slot, its metrics bind to `schedule@<scenario>.<querySet>.<step>.<slot>`.
+From the report's `fleet` object, it emits per-slot metrics under `slot@<step>.<slot>`:
+`pherf.slot.{rate,threads,rows,samples}` (`count`) and `pherf.slot.start_lag_ms` (`duration`). It
+also emits fleet-wide metrics under `steady@pherf`: `pherf.fleet.agents` (`count`, the slot count
+of the largest step) and `pherf.fleet.start_skew_ms` (`duration`, the maximum start-skew bound
+across all steps). `achieved_qps` is total steady-state operations divided by the fleet report's
+time window. Because timestamps in the fleet report use the controller's clock, every emitted
+metric window is clamped to the host's steady window bounds.
+
+**Unsupported.** Matching `pherf`, `pherf-distributed` declares `offered_rate`, `query_errors`,
+`driver.storage_scans`, and `driver.rpc_calls` unsupported.
 
 ### java-main
 

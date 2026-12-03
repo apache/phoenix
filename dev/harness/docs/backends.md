@@ -476,7 +476,10 @@ the client RPC port of `MRClientService`, the task umbilical port of `TaskAttemp
 the AM web application port. Hadoop has no configuration property to pin these ports. Because they
 bind across all interfaces of the NodeManager container, they stay on the private harness network
 and are never published on the host. The MapReduce shuffle handler likewise binds all container
-interfaces on the `shuffle` port defined in the port map.
+interfaces on the `shuffle` port defined in the port map. Similarly, the Distributed Pherf
+controller binds its agent channel on port 8790 across all interfaces of `pherf-controller-0`;
+because only the agents connect to `http://pherf-controller-0:8790`, it is not published on the
+host.
 
 No HTTPS endpoints are bound because no configuration template sets an HTTPS policy, leaving all
 policies at `HTTP_ONLY`. The self-test suite verifies that every published port conforms to
@@ -493,6 +496,43 @@ fatal: without it, `sb_endpoint` returns exit code 6 and `sb_preflight` emits a 
 `sb_restart_drain` also looks up the instance's `rpc` port via `PX_PORT_<ROLE>_RPC_<INDEX>` when
 the region-mover command template includes `{port}`.
 
+### The Distributed Pherf tier
+
+Setting `PX_PHERF=1` renders the Distributed Pherf tier (1 controller and `PX_PHERF_AGENT_COUNT`
+agents: 1 to 9 in general, 1 to 2 in the validation class) as the on-demand `pherf` role group,
+defining the roles `pherf-controller` and `pherf-agent` with group label `pherf` and start label
+`on-demand`. Because `pherf-agent` is a scaled role, `px-cluster scale pherf-agent N` changes the
+agent count. Both services run the `PX_PHERF_IMAGE_TAG` image built from `docker/pherf`, read no
+harness environment file, and receive the `PHERF_*` variables described in
+`phoenix-pherf-distributed/README.md`: `command` set to `["controller", "start"]` or
+`["agent", "start"]`, `PHERF_JAVA_OPTS` with `-XX:MaxRAMPercentage` set to 50 for the controller
+and 35 for an agent, the health probe `/opt/pherf/healthcheck.sh <role>`, and the memory limits
+`PX_PHERF_CONTROLLER_MEM_MIB` and `PX_PHERF_AGENT_MEM_MIB` with swap limits equal to memory limits.
+The controller declares the `rest` port family, `PX_PORT_PHERF_CONTROLLER_REST` (8780), passed as
+`PHERF_REST_PORT` and published on `127.0.0.1` for operator access, and mounts the volume
+`pherf-controller-0-data` at `/var/lib/pherf/run`. Each agent connects to the controller at
+`http://pherf-controller-0:8790` and to the cluster through `PHERF_ZOOKEEPER`. Harness code reaches
+the REST API only through `sb_exec` inside `pherf-controller` instance 0 (`lib/fleet.sh`) and never
+through a host-published port. The preflight memory check includes this group alongside the other
+on-demand groups, and `px-cluster group start pherf` re-runs the memory check before starting it.
+
+`PX_PHERF_TARGET` selects which cluster the agents target:
+
+* `harness` (the default): the tier joins the main cluster deployment and its network, setting
+  `PHERF_ZOOKEEPER` to `zookeeper-0:<PX_PORT_ZOOKEEPER_CLIENT>`. Setting `PX_PHERF_ZOOKEEPER` in
+  this mode fails with exit code 2.
+* `external`: the deployment provisions only the tier in its own scope and network against an
+  external cluster. `PHERF_ZOOKEEPER` comes from `PX_PHERF_ZOOKEEPER`, which the operator must set;
+  any character outside `[A-Za-z0-9._:,/-]` fails with exit code 2, and no file in the repository
+  hardcodes a ZooKeeper quorum. In this mode, the topology record captures the run parameters, tier
+  settings, and version set from the pherf image staging record while omitting all harness cluster
+  roles.
+
+Because the tier is the load generator rather than a cluster daemon, the cluster log check keeps
+the logs of the `pherf` group without counting their lines, and the `all` collector target omits
+the group (just as it omits the setup role) across all collectors except `container`. The restart,
+OOM, and container checks and the continuous anomaly monitor in `px-run` still monitor the tier.
+
 ### The topology record
 
 The deployment generator writes `topology.env` at the root of the deployment directory.
@@ -507,10 +547,36 @@ image staging record, `$PX_OUT/images/<context>.staged.tsv`, and default to `uns
 staging. If a staging record belongs to a different profile or release, rendering fails with exit
 code 2 so `topology.env` never records a version absent from the image. See "Versions and the HBase
 profile" in the README for details on this version set. In addition, `PX_RUN_CLASS` records the run
-class used during rendering, and `PX_SIZING_OVERRIDES` lists each sizing variable
-(`PX_<KEY>_MEM_MIB`, `PX_<KEY>_HEAP_MIB`, or `PX_<KEY>_DIRECT_MIB`) that differs from that class's
-configuration file. `px-run` reads both fields from the bundle copy and marks any measurement run
-executed on a cluster of a different class or with sizing overrides as contaminated.
+class used during rendering, and `PX_SIZING_OVERRIDES` lists each sizing variable from that class's
+configuration file whose effective value differs from the class default: a role memory size
+(`PX_<KEY>_MEM_MIB`, `PX_<KEY>_HEAP_MIB`, `PX_<KEY>_DIRECT_MIB`) or JDK selection (`PX_<KEY>_JDK`),
+an instance count, the SNN or YARN switch, the replication factor, the Pherf agent count, the HBase
+memory fractions, or a YARN resource allocation. Both fields are informational and never mark a run
+as contaminated: the manifest's `sizing` member exposes them, while a measurement run receives the
+`sizing` contamination cause only when its own outputs show a resource shortfall or lack required
+resource evidence. `PX_PHERF_CONTROLLER_MEM_MIB` and `PX_PHERF_AGENT_MEM_MIB` are tracked as role
+sizing variables as well.
+
+Alongside `topology.env`, both deployment generators write `sizing.tsv`, and `topology.env` records
+its digest under `PX_SIZING_DIGEST` as the first 16 hex digits of its SHA-512 hash. `sizing.tsv`
+holds sorted, tab-separated rows: `backend compose|k8s`; one `role NAME COUNT MEM HEAP DIRECT
+CPU_MILLI` row per rendered role (including the Distributed Pherf tier), with `-` for values
+derived by the generator (the heap and direct memory of a tier role) and `CPU_MILLI` set to the CPU
+request from the requests table on Kubernetes or `-` on Compose; `hdfs_replication` (the effective
+replication factor), `hbase_blockcache_size`, and `hbase_memstore_size`; `yarn NM_RESOURCE
+NM_VCORES MIN MAX MR_AM MR_TASK` whenever YARN is rendered; and `cluster external` for the external
+tier, which omits all cluster role rows and records no quorum. Runtime JDKs and component versions
+are excluded because a JDK or version A/B comparison is the experiment itself; telemetry
+collectors, the quiet-host gate, and preflight capacity floors are excluded because they govern run
+execution rather than cluster shape. Two renders of the same cluster shape share one digest, while
+`px-cluster scale` re-renders the deployment so a resized cluster gets a new digest. `px-run`
+copies `sizing.tsv` into the result bundle, and `px-bundle analyze` treats timing comparisons as
+authoritative only within one digest (`docs/bundle-format.md`).
+
+When `PX_PHERF=1` is set, `topology.env` also records `PX_PHERF`, `PX_PHERF_TARGET`,
+`PX_PHERF_AGENT_COUNT`, `PX_PHERF_IMAGE_TAG`, `PX_GROUP_PHERF`, and `PX_GROUP_PHERF_MEM_MIB`, and
+appends `pherf` to `PX_GROUPS`, while `PX_TOPOLOGY_MEM_EAGER_MIB` excludes the on-demand tier.
+Rendering without `PX_PHERF=1` leaves the generated files unchanged.
 
 ## The functions
 
@@ -546,6 +612,18 @@ values if called without the configuration loader:
 When `PX_DRY_RUN=1` is set, functions that create, remove, stop, start, signal, or copy artifacts
 log the intended action and return exit code 0 without emitting data rows, except that
 `sb_scope_create` still prints the scope identifier it would have created.
+
+**Signals.** `sb_signal scope_id role index name` delivers `KILL` and `TERM` directly to the
+instance so they terminate it just as a kill or stop operation does. Every other signal goes to the
+daemon JVM (the oldest `java` process in the instance) because the container's initial process is
+`tini`: `tini` forwards catchable signals to its child, while `STOP` would halt only `tini` itself.
+After sending `STOP` or `TSTP`, the function polls the JVM process state for up to 5 s and returns
+exit code 1 unless the JVM is stopped; after sending `CONT`, it returns 1 unless the JVM is
+running. A pause that does not take effect is reported as a failure rather than a success, and the
+error message distinguishes a signal that could not be delivered from a process state that did not
+appear within 5 s. Targeting an instance with no JVM returns exit code 6. Because a paused JVM
+cannot respond, the instance's health probe (which queries its management server with a bounded
+wait) also reflects the paused state.
 
 **Scaling.** `sb_scale scope_id role count [timeout_s]` reads the target role's instance
 definitions from `services.tsv` in the recorded deployment directory after `px-cluster scale`

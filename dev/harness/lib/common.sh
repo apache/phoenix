@@ -1815,33 +1815,54 @@ EOF
 }
 
 # Lists the role keys of the sizing table in table order. Each sizing variable is named
-# PX_<KEY>_MEM_MIB, PX_<KEY>_HEAP_MIB, or PX_<KEY>_DIRECT_MIB.
+# PX_<KEY>_MEM_MIB, PX_<KEY>_HEAP_MIB, PX_<KEY>_DIRECT_MIB, or PX_<KEY>_JDK for its role key.
 PX_SIZING_KEYS="ZK NN SNN DN RM NM JHS MASTER RS CLIENT TOOLING SETUP"
 
-## @description  Reports each sizing variable whose loaded value differs from the run-class file for
-##               PX_RUN_CLASS, identifying overrides of the sizing defined by the class.
-## @return       Writes the space-separated variable names in table order to stdout and exits 0.
+# Enumerates the cluster-wide sizing variables defined in a run-class file outside the per-role
+# memory sizes: role instance counts, the SNN and YARN switches, HDFS replication, the Pherf agent
+# count, HBase memory fractions, and YARN container allocations.
+PX_SIZING_NAMES="PX_YARN PX_SNN PX_DN_COUNT PX_NM_COUNT PX_RS_COUNT PX_HDFS_REPLICATION
+PX_PHERF_AGENT_COUNT PX_HBASE_BLOCKCACHE_SIZE PX_HBASE_MEMSTORE_SIZE PX_NM_RESOURCE_MIB
+PX_NM_VCORES PX_YARN_MIN_ALLOC_MIB PX_YARN_MAX_ALLOC_MIB PX_MR_AM_MIB PX_MR_TASK_MIB"
+
+# Compares the active configuration against the PX_RUN_CLASS run-class file, checking the
+# cluster-wide sizing names in PX_SIZING_NAMES followed by each role's memory sizes and JDK.
+## @description  Identifies every sizing variable from the PX_RUN_CLASS run-class file whose loaded
+##               value differs from its class-defined default.
+## @return       Writes the space-separated variable names to stdout and exits 0.
 px_sizing_overrides() {
-  local file table key part name value out=""
+  local file table key name value names=$PX_SIZING_NAMES out=""
   file="${PX_CLASS_ENV:-${PX_ENV_DIR:-$PX_HOME/$PX_DEPLOY_SUBDIR/env}/class-${PX_RUN_CLASS:-}.env}"
   if [ -z "${PX_RUN_CLASS:-}" ] || [ ! -f "$file" ]; then
     printf '\n'
     return 0
   fi
-  # Because the run-class file is plain text, a single pass extracts every sizing assignment in it.
+  # Because the run-class file uses plain-text key-value syntax, a single pass extracts all of its
+  # variable assignments.
   table="$(awk '{ sub(/\r$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
-    /^PX_[A-Z]+_(MEM|HEAP|DIRECT)_MIB[ \t]*=/ {
+    /^PX_[A-Z0-9_]+[ \t]*=/ {
       k = $0; sub(/[ \t]*=.*/, "", k); v = $0; sub(/^[^=]*=[ \t]*/, "", v)
       gsub(/^["\047]|["\047]$/, "", v); print k "\t" v }' "$file")"
-  for key in $PX_SIZING_KEYS; do
-    for part in MEM HEAP DIRECT; do
-      name="PX_${key}_${part}_MIB"
-      value="$(px_tsv_get "$name" "$table" || true)"
-      [ -n "$value" ] || continue
-      [ "${!name:-}" = "$value" ] || out="${out:+$out }$name"
-    done
+  # Because the run-class file defines only a container memory limit for each Pherf tier role, the
+  # remaining per-role variable names are absent from the table and skipped automatically.
+  for key in $PX_SIZING_KEYS PHERF_CONTROLLER PHERF_AGENT; do
+    names="$names PX_${key}_MEM_MIB PX_${key}_HEAP_MIB PX_${key}_DIRECT_MIB PX_${key}_JDK"
+  done
+  for name in $names; do
+    value="$(px_tsv_get "$name" "$table" || true)"
+    [ -n "$value" ] || continue
+    [ "${!name:-}" = "$value" ] || out="${out:+$out }$name"
   done
   printf '%s\n' "$out"
+}
+
+## @description  Computes the sizing digest for a sizing record file (file) as the leading 16
+##               hexadecimal digits of its SHA-512 hash.
+## @return       Writes the digest to stdout and exits 0, or returns 1 or 5 from px_sha512.
+px_sizing_digest() {
+  local sum
+  sum="$(px_sha512 "$1")" || return "$?"
+  printf '%s\n' "${sum:0:16}"
 }
 
 # ---------------------------------------------------------------------------
@@ -1916,6 +1937,14 @@ px_versions_resolve() {
   if [ -z "${PX_IMAGE_TAG:-}" ] && [ -n "${PX_DIST_HBASE_VERSION:-}" ] &&
     [ -n "${PX_DIST_HADOOP_VERSION:-}" ] && [ -n "${PX_PHOENIX_HBASE_PROFILE:-}" ]; then
     px_config_set PX_IMAGE_TAG "$tag" derived
+  fi
+  # Because the Distributed Pherf image packages the client JARs of the selected HBase release
+  # without bundling a Hadoop distribution or selectable JDKs, its derived image tag encodes only
+  # the HBase release and the Phoenix HBase profile.
+  tag="px-pherf:hbase-${PX_DIST_HBASE_VERSION:-}-profile-${PX_PHOENIX_HBASE_PROFILE:-}"
+  if [ -z "${PX_PHERF_IMAGE_TAG:-}" ] && [ -n "${PX_DIST_HBASE_VERSION:-}" ] &&
+    [ -n "${PX_PHOENIX_HBASE_PROFILE:-}" ]; then
+    px_config_set PX_PHERF_IMAGE_TAG "$tag" derived
   fi
 }
 
