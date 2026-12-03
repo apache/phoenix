@@ -395,25 +395,30 @@ public class ProtoValueTypeCoverageIT extends ParallelStatsDisabledIT {
   }
 
   @Test
-  public void upsertingStringLiteralIntoProtobufColumnIsRejected() throws Exception {
+  public void upsertingNonBinaryValueIntoProtobufColumnIsRejected() throws Exception {
     try (Connection conn = DriverManager.getConnection(getUrl(), testProps())) {
       String table = createRegisteredTable(conn);
-      try {
-        conn.createStatement()
-          .execute("UPSERT INTO " + table + " (ID, C1, PAYLOAD) VALUES (1, 'c1', 'not-protobuf')");
-        fail("expected a string literal to be rejected for a PROTOBUF column");
-      } catch (SQLException e) {
-        assertEquals(SQLExceptionCode.TYPE_MISMATCH.getErrorCode(), e.getErrorCode());
+      for (String literal : new String[] { "'not-protobuf'", "5", "1.5" }) {
+        try {
+          conn.createStatement().execute(
+            "UPSERT INTO " + table + " (ID, C1, PAYLOAD) VALUES (1, 'c1', " + literal + ")");
+          fail("expected literal " + literal + " to be rejected for a PROTOBUF column");
+        } catch (SQLException e) {
+          assertEquals(literal, SQLExceptionCode.TYPE_MISMATCH.getErrorCode(), e.getErrorCode());
+        }
       }
-      try (PreparedStatement ps =
-        conn.prepareStatement("UPSERT INTO " + table + " (ID, C1, PAYLOAD) VALUES (?, ?, ?)")) {
-        ps.setLong(1, 2L);
-        ps.setString(2, "c1");
-        ps.setString(3, "not-protobuf");
-        ps.executeUpdate();
-        fail("expected a bound string to be rejected for a PROTOBUF column");
-      } catch (SQLException e) {
-        assertEquals(SQLExceptionCode.TYPE_MISMATCH.getErrorCode(), e.getErrorCode());
+      for (Object value : new Object[] { "not-protobuf", 5, 1.5d }) {
+        try (PreparedStatement ps =
+          conn.prepareStatement("UPSERT INTO " + table + " (ID, C1, PAYLOAD) VALUES (?, ?, ?)")) {
+          ps.setLong(1, 2L);
+          ps.setString(2, "c1");
+          ps.setObject(3, value);
+          ps.executeUpdate();
+          fail("expected bound " + value + " to be rejected for a PROTOBUF column");
+        } catch (SQLException e) {
+          assertEquals(String.valueOf(value), SQLExceptionCode.TYPE_MISMATCH.getErrorCode(),
+            e.getErrorCode());
+        }
       }
     }
   }

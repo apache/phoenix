@@ -65,8 +65,8 @@ public final class PProtobuf extends PVarbinary {
 
   @Override
   public Object toObject(Object object, @SuppressWarnings("rawtypes") PDataType actualType) {
-    if (object instanceof String) {
-      throw fromStringNotAllowed();
+    if (object != null && !(object instanceof byte[])) {
+      throw nonBinaryValueNotAllowed();
     }
     return super.toObject(object, actualType);
   }
@@ -76,12 +76,12 @@ public final class PProtobuf extends PVarbinary {
     if (value == null || value.length() == 0) {
       return null;
     }
-    throw fromStringNotAllowed();
+    throw nonBinaryValueNotAllowed();
   }
 
-  private static IllegalDataException fromStringNotAllowed() {
+  private static IllegalDataException nonBinaryValueNotAllowed() {
     SQLException cause =
-      new SQLExceptionInfo.Builder(SQLExceptionCode.PROTOBUF_FROM_STRING_NOT_ALLOWED).build()
+      new SQLExceptionInfo.Builder(SQLExceptionCode.PROTOBUF_NON_BINARY_VALUE_NOT_ALLOWED).build()
         .buildException();
     return new IllegalDataException(cause);
   }
