@@ -1,0 +1,870 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one or more
+contributor license agreements.  See the NOTICE file distributed with
+this work for additional information regarding copyright ownership.
+The ASF licenses this file to You under the Apache License, Version 2.0
+(the "License"); you may not use this file except in compliance with
+the License.  You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+# The result bundle
+
+A result bundle is the directory created for a single run at `$PX_OUT/runs/<run-id>`. During a
+run, `px-run` creates the directory, the workload driver and checks write evidence into it,
+`px-report` merges the verdicts, and `px-bundle` writes the manifest and validates the layout. Each
+run writes only to its own bundle and shares no files with other runs, so every bundle is
+self-contained. This document specifies every file path, column, and key in the bundle format.
+`lib/bundle.sh` holds the path lists and the writer and reader functions, and the self-test checks
+that the required paths in code match this document.
+
+The format version is set by `PB_FORMAT_VERSION` in `lib/bundle.sh` (currently 1) and stored in
+`manifest.json` under `bundle_format_version`. Any change to a path, column, or key bumps this
+version, and `px-bundle validate` rejects any unrecognized format version.
+
+Excerpts in this document that do not require an active cluster come from direct runs; live cluster
+excerpts are synthesized from earlier runs on the 24 GiB reference host and rescaled to the
+three-node topology.
+
+## The run id
+
+Each run identifier pairs a sortable UTC timestamp with a hyphen and a four-character suffix in the
+form `<YYYYMMDDTHHMMSSZ>-<xxxx>`, such as `20261120T171109Z-co61`. The four suffix characters form
+a base-36 value of digits and lowercase letters encoding the millisecond within the second, a
+per-process counter, and one random digit. Identifiers sort lexicographically in creation order:
+first by second, then by millisecond, and within the same millisecond of a single process by the
+counter. Only when two separate processes generate an identifier in the same millisecond does order
+depend on the random digit. On hosts whose clock does not report milliseconds, the millisecond
+field is 0 and the counter keeps creation order within one process. `px_run_dir` creates the target
+directory atomically and retries with a fresh identifier if the directory already exists, so two
+runs started in the same second (within one process or across two) never share a directory. The
+grammar is `^[0-9]{8}T[0-9]{6}Z-[0-9a-z]{4}$`.
+
+## Layout
+
+```text
+runs/<run-id>/
+  manifest.json                 the run manifest
+  run-record.tsv                the execution record and the runtime diagnostics
+  stages.tsv                    the stage anchors
+  verdicts.tsv                  the verdict stream
+  tables.tsv                    UPDATE_CACHE_FREQUENCY of each table               optional
+  breach.tsv                    the sample that made the health monitor tear down  optional
+  thresholds.properties         the cluster-check thresholds in force              optional
+  metrics/timeline.tsv          the timeline metric export
+  metrics/aggregate.tsv         the aggregate metric export
+  metrics/index.tsv             the collector index                                optional
+  metrics/host.tsv              the host samples of px-collect                     optional
+  metrics/container/<role>-<index>.tsv  the samples of one instance               optional
+  metrics/hiccup/<role>-<index>.hlog    the jHiccup log of one target JVM         optional
+  metrics/hiccup/control.hlog   the jHiccup log of the idle control JVM            optional
+  cluster/images.tsv            the image of each instance
+  cluster/topology.env          the topology and version record of the deployment
+  cluster/services.tsv          the services, sizing and JDK of the deployment
+  cluster/sizing.tsv            the sizing record of the deployment                optional
+  cluster/plugins/<id>/         the render-time hook records of each plug-in         optional
+  collect/started.tsv           the collectors that px-collect start started       optional
+  drivers/<name>/describe.json  the describe document of the driver
+  drivers/<name>/...            the private files of the driver
+  logs/<verb>.log               the output of each verb that ran
+  logs/hook-<hook>.log          the output of each run hook of the plug-ins         optional
+  logs/check-cluster.log        the output of suites/check-cluster.sh               optional
+  logs/px-report.log            the output of px-report                            optional
+  logs/px-bundle.log            the output of px-bundle write and validate         optional
+  logs/px-collect.log           the stderr of px-collect start and stop under px-run  optional
+  logs/px-run.log               the log lines of px-run until the finalization     optional
+  logs/collect.log              the remote tool output and the sampler log         optional
+  logs/instance/<role>-<index>.log  the daemon log of each instance
+  logs/gc/<role>-<index>.log    the garbage-collection log of each JVM instance     optional
+  plugins/<id>/                 the output of each plug-in, its hooks.tsv           optional
+  plugins/<id>/manifest.tsv     the output manifest of a plug-in                    optional
+  report/verdicts.tsv           the effective verdict rows
+  report/run-summary.tsv        the run summary table
+  report/cluster-summary.tsv    the cluster summary table
+  profiles/<role>-<index>.jfr   the async-profiler recording of one target JVM     optional
+  jfr/<role>-<index>.jfr        the Java Flight Recorder recording of one target   optional
+  traces/start.tsv stop.tsv     the Phoenix trace counters before and after run    optional
+  traces/counters.tsv           the change of each trace counter over the run      optional
+  oplog/                        sampled operation logs                             optional
+  meta/                         run metadata of any shape, read by no gate         optional
+```
+
+Tabular files in the bundle fall into two groups with one shared field-encoding rule. Stream files
+have no header line because the first column or column count identifies each row: `run-record.tsv`,
+`stages.tsv`, `verdicts.tsv`, `metrics/index.tsv`, `collect/started.tsv`, and
+`plugins/<id>/hooks.tsv`. Export files begin with a single header line naming the columns: the
+metric exports, `cluster/images.tsv`, `tables.tsv`, `plugins/<id>/manifest.tsv`, the report tables,
+the collector sample files, and the `traces/` files. No field contains a tab or newline; writers
+either reject such values or replace them with spaces, and empty fields stay in their column
+position.
+
+## Reading a bundle
+
+Readers query effective verdicts and aggregate metrics through the two `px-bundle` subcommands,
+which match shell glob patterns against check names, stage anchors, and metric keys while resolving
+either a run id or a directory path; all other bundle files are read directly. Scripts typically
+capture `RUN="$(px-run ...)"` and pass it to each reader.
+
+| Path | What it answers | How to read it |
+|---|---|---|
+| `report/verdicts.tsv` | which checks held, after the authority rule demoted time verdicts | `px-bundle verdicts BUNDLE [CHECK...]` |
+| `metrics/aggregate.tsv` | the measured numbers per anchor and key | `px-bundle metrics BUNDLE [ANCHOR [KEY...]]` |
+| `manifest.json` | identity, result, versions, sizing digest, steady windows, disruptions, `anomaly` | open it; `px-bundle validate BUNDLE` checks it |
+| `report/run-summary.tsv` | the result, severity counts, contamination and sizing digest in one row | open it |
+| `report/cluster-summary.tsv` | each instance: image, states, restarts, change, OOM | open it |
+| `stages.tsv` | when each verb, steady, setup and collector window began and ended | open it |
+| `run-record.tsv` | what `px-run` did: verbs, snapshots, quiet host, disruptions, recovery, result | open it |
+| `metrics/index.tsv` | which collector files exist, and why one is missing | open it |
+| `traces/counters.tsv` | the server-side work of each RegionServer over the run | open it |
+| `profiles/`, `jfr/` | CPU and allocation samples; GC, lock, park and I/O events of each JVM | the `jfr` tool of the build JDK |
+| `metrics/hiccup/` | stalls of each JVM and of the host | `org.HdrHistogram.HistogramLogProcessor` in the Pherf jar |
+| `metrics/host.tsv`, `metrics/container/` | host load and memory; CPU and memory of each instance | open it; summaries via `px-bundle metrics BUNDLE 'container@*' 'container.*'` |
+| `logs/instance/`, `logs/gc/` | daemon logs and GC logs of each instance | open it |
+| `drivers/<name>/` | the driver's own output, such as `results_HDR/` of Pherf or `out/run-<n>.out` of psql | per driver, in `driver-contract.md` |
+
+The build record `$PX_OUT/build/phoenix/build.tsv` lists both the build JDK (`java_home`, whose
+`bin/jfr` inspects JFR recordings) and the Pherf jar (`pherf_jar`, which provides
+`HistogramLogProcessor`); see
+[Find hot code with flamegraphs](howto/find-hot-code-with-flamegraphs.md) and
+[Root-cause a missed SLA or a latency regression](howto/root-cause-a-latency-miss.md) for examples.
+
+## Required paths
+
+`px-bundle validate` reports every missing required path and exits with code 1. `PB_REQUIRED` and
+`PB_REQUIRED_CLUSTER` in `lib/bundle.sh` hold these path lists.
+
+| Path | Producer | Required |
+|---|---|---|
+| `manifest.json` | `px-bundle write` | always |
+| `run-record.tsv` | `px-run` | always |
+| `stages.tsv` | `px-run` and the workload driver | always |
+| `verdicts.tsv` | `px-run`, the driver, the checks, and the plug-ins | always |
+| `metrics/timeline.tsv` | `pb_sample` writers, after `px-run` writes the header | always |
+| `metrics/aggregate.tsv` | `pb_metric` writers, after `px-run` writes the header | always |
+| `cluster/images.tsv` | `px-run`, containing only the header when run without a cluster | always |
+| `report/verdicts.tsv` | `px-report` | always |
+| `report/run-summary.tsv` | `px-report` | always |
+| `report/cluster-summary.tsv` | `px-report` | always |
+| `cluster/topology.env` | `px-run`, copied from the deployment directory | runs with a cluster |
+| `cluster/services.tsv` | `px-run`, copied from the deployment directory | runs with a cluster |
+| `logs/instance/` | `suites/checks/cluster.sh`, saving one log per instance | instance after run |
+| `drivers/<name>/describe.json` | `px-run`, capturing `describe` stdout | runs with a driver |
+| `logs/<verb>.log` | `px-run`, capturing the verb stderr and stdout | every verb that ran |
+
+A run has a cluster when the `run` row of `run-record.tsv` includes a scope, and has an instance
+after the run when `run-record.tsv` contains an `instance` row for the `post` phase (a vanished
+instance leaves no log to read). `PB_REQUIRED_DAEMON` defines the daemon log requirement. The six
+artifact classes map to these paths: timeline and aggregate metrics live in `metrics/`; container
+inspection snapshots and runtime diagnostics live in `run-record.tsv` and `cluster/`; daemon logs
+live in `logs/instance/` as one file per surviving instance (written by the cluster log check,
+including for instances covered by a planned action); execution logs live in `logs/`; and the run
+and cluster summary tables live in `report/`.
+
+## Optional paths
+
+A missing optional path never fails bundle validation: `px-bundle validate` reports it as `skip`,
+and the manifest inventory records its status as `skipped`. `PB_OPTIONAL` lists the fixed optional
+paths of the standard layout. A driver declares its own optional paths in `artifacts` inside its
+`describe` document and lists optional paths it never produces in `unsupported.artifacts`, which
+the manifest marks as `unavailable` with the stated reason. Each enabled plug-in writes under
+`plugins/<id>/` and lists its generated files in `plugins/<id>/manifest.tsv`. For every plug-in
+named in the `plugins` context row of `run-record.tsv`, the inventory includes
+`plugins/<id>/manifest.tsv` (marked `skipped` if absent), followed by each path after the manifest
+header resolved relative to `plugins/<id>/` and marked `present` or `skipped`. The harness inspects
+no other plug-in files. Every missing declared driver or plug-in artifact (`skipped` or
+`unavailable`) also gets a `SKIP` verdict row under `artifact.<path>` in the report so validation
+and reporting stay consistent.
+
+## run-record.tsv
+
+The execution record of `px-run` is a headerless TSV stream. Column 1 identifies the row type, and
+rows appear in chronological order. Where a row type allows superseding entries, readers keep the
+final row of that type.
+
+| Type | Fields after the type | Writer and meaning |
+|---|---|---|
+| `run` | run_id run_class backend scope driver_path | records the core identity of the run |
+| `context` | key value | records `driver`, `suite`, `test`, `session`, and `plugins` of the run |
+| `stage` | name ts_ms | marks a `px-run` milestone that a disruption trigger can reference |
+| `verb` | verb exit_code elapsed_ms timed_out | one row per verb call, with timed_out 0 or 1 |
+| `version` | phase component version | substrate tooling versions from `sb_version_info` |
+| `instance` | phase role index instance_id state ready image_ref node | state of each instance |
+| `restart` | phase role index count | records the container restart count per snapshot |
+| `sample` | phase ts_ms role index cpu_pct mem_bytes mem_limit_bytes ... | resource usage sample |
+| `diff` | role index before after verdict pre_state post_state | state transition of an instance |
+| `term` | role index reason exit_code signal finished_at | evidence of an unplanned state change |
+| `oom` | role index oom evidence | out-of-memory evidence of an unplanned instance change |
+| `quiet` | kind, followed by the fields for that kind below | results of the quiet-host check |
+| `contamination` | cause detail | `quiet-host` or `sizing`, marking time evidence as not valid |
+| `monitor` | phase dir | records the run directory of the background health monitor |
+| `disrupt` | ordinal kind when action role index argument state | the final row for each counts |
+| `action` | ts_ms action role index argument state exit_code | one injected disruption action |
+| `phase` | role index phase status elapsed_ms | records the sub-phases of a drain-aware restart |
+| `recover` | ordinal injected_ms recovered_ms state | the recovery gate outcome of a disruption |
+| `abort` | ts_ms role index change | records the unplanned instance change that aborted the run |
+| `breach` | path | records the bundle copy of the breach sample from the health monitor |
+| `skip` | phase subject reason | a skipped step and its reason, including a missed disruption |
+| `result` | exit_code name anomaly | the final row; a record lacking this row was interrupted |
+
+A `quiet` row is either `sample ts_ms load_pct threshold_pct` or
+`result state samples waited_s load_pct`. A `diff` verdict is `unchanged`, `planned`, `unplanned`,
+`vanished`, or `unknown`. A `quiet` result state is `quiet`, `contaminated`, `refused`,
+`unmeasured`, or `off`. A `disrupt` kind is `offset` (with `when` in seconds after `run` starts) or
+`phase` (naming a lifecycle milestone). A `disrupt` state is `pending`, `ok`, `skip`, `fail`, or
+`missed`; `missed` means an anchor opened and closed before `px-run` saw it open, so the
+disruption never fired (a matching `skip` row also records it). A `recover` state is `ok`,
+`timeout`, or `fail`, with `recovered_ms` empty unless the state is `ok`. A `sample` phase is `pre`
+or `post` for boundary snapshots, or `monitor` for continuous health-monitor samples from run start
+onward. The `plugins` context row lists enabled plug-in ids separated by spaces. The `instance`,
+`sample`, `term`, `oom`, and `phase` fields follow "Schemas" in `docs/backends.md`.
+
+## stages.tsv
+
+`stages.tsv` has one row per stage boundary: `ts_ms event anchor source detail`. `event` is `begin`
+or `end`, and `anchor` has the form `<kind>@<name>` matching `^[a-z]+@[A-Za-z0-9_.-]+$`. `pb_stage`
+writes a single boundary row, and `pb_stage_pairs` pairs each `begin` row with the first later
+`end` row for the same anchor.
+
+| Anchor | Writer | Window |
+|---|---|---|
+| `verb@<verb>` | `px-run` | one verb invocation of the driver |
+| `collector@<name>` | the collector | the active collection window of a single collector |
+| `steady@<name>` | the driver, during `run` | the steady-state measurement window |
+| any other `<kind>@<name>` | the driver | a phase declared in the describe document |
+
+Only `steady` carries special meaning to the harness. A `steady@<name>` window is the half-open
+interval from `begin` to `end` during which configuration is fixed, warm-up is done, and the driver
+runs its measured workload. Every complete bundle has at least one closed steady window. Whenever
+`px-run` stops a verb, it closes any open anchors with source `px-run` so a finished bundle never
+leaves an anchor open.
+
+**Steady anchors of the built-in drivers:**
+
+| Driver | Steady anchor | Setup anchor in `prepare` | The steady window spans |
+|---|---|---|---|
+| `psql` | `steady@script` | `setup@schema` (with `--prepare`) | sequential run script execution |
+| `pherf` | `steady@pherf` | `setup@load` | Pherf JVM in client 0 (`-q`): start, warmup, queries |
+| `pherf-distributed` | `steady@pherf` | `setup@load` | measured fleet plan from start to finish |
+| `java-main` | `steady@main` | `setup@schema` | Execution of the configured Java main class. |
+
+In the `pherf` driver, `steady@pherf` begins just before starting the Pherf JVM and ends when that
+JVM exits, so the window covers JVM startup and any configured `warmupExecutions`. Warmup
+executions emit no metrics (only `steady` histogram keys produce metrics) and every emitted metric
+window is clamped to the steady window (see "pherf" in `driver-contract.md`), so the steady window
+bounds all measured metrics even though continuous profiling and resource samples across the run
+also cover startup and warmup.
+
+`px-run` starts configured collectors in the order `profile`, `jfr`, `hiccup`, `host`, `container`,
+and `trace` before opening `verb@run`, and stops them after `verb@run` closes. Each
+`collector@<name>` window therefore encloses `verb@run`, which encloses the steady window. Because
+session-based collectors attach to target instances sequentially and write their `begin` row only
+after attaching to the last target, `profile` and `jfr` open several seconds before `verb@run`
+(about 13 s and 9 s in the example below), and each target's recording starts slightly before the
+`begin` timestamp:
+
+```text
+1795638986828	begin	collector@profile	collector:profile	async-profiler cpu and alloc
+...
+1795639000341	begin	collector@trace	collector:trace	Phoenix counters of every RegionServer
+1795639000356	begin	verb@run	px-run
+1795639001502	begin	steady@pherf	driver:pherf
+1795639004210	end	steady@pherf	driver:pherf
+1795639006566	end	verb@run	px-run
+1795639009010	end	collector@trace	collector:trace
+```
+
+The detail column of the last five rows is empty, so those rows end at the source column. In this
+run, `steady@pherf` opened about 1.1 s after `verb@run` began because the driver first staged files
+into `client` 0, and Pherf JVM startup falls inside the steady window.
+
+An offset disruption (`+SECONDS`) is measured from the start of `run`, which precedes the steady
+window by the driver's setup time (such as staging files into `client` 0 for Pherf). A
+`phase:steady@<name>` disruption triggers when `px-run` sees the steady `begin` row; for Pherf,
+that row precedes JVM launch, so the fault can land during startup or warmup. To inject a fault
+during measured query sets, use a `+SECONDS` offset large enough to clear staging, JVM startup, and
+warmup, and verify timing by comparing `disruptions[].injected_ms` in `manifest.json` against the
+steady `begin` row.
+
+Metric records also use finer-grained subject anchors: `op@<operation>`,
+`schedule@<scenario>.<querySet>`, and `group@<group>` for `pherf`; `script@<file>` and
+`statement@<file>.<statement>` for `psql`; `slot@<step>.<slot>` for `pherf-distributed`; and
+`container@<role>-<index>` for collector summaries. These anchors identify a metric's subject and
+observation window, never appear in `stages.tsv`, and are not graded (`driver-contract.md`).
+
+## verdicts.tsv
+
+The verdict stream has one row per verdict: `check severity class source detail`.
+
+* `check`: check identifier, such as `driver.run`, `cluster.restart`, or `plugin.example.marker`.
+  Never contains a tab.
+* `severity`: a keyword from the severity ordering below. Because severity is always column 2, a
+  reader checking only the worst severity needs no other column.
+* `class`: evidence class (`count`, `share`, `duration`, or `none`). `none` marks a functional or
+  structural check. Only `duration` verdicts are ever demoted.
+* `source`: emitting component from `PX_RECORD_SOURCE` (`px-run`, `driver:<name>`, `check:cluster`,
+  `plugin:<id>`, or `collector:<name>`), or `action` if unset.
+* `detail`: operator-readable explanation. Every `SKIP` row states why the check did not run.
+
+`sx_verdict_row check severity class detail...` in `suites/lib/common.sh` is the single writer for
+the verdict stream and rejects unknown severities or classes with exit code 2.
+`sx_verdict check severity detail...` delegates to it with class `none`. Readers reject any verdict
+row with an unknown severity or class and count it as `ERROR`.
+
+## Metric exports
+
+Both `metrics/aggregate.tsv` and `metrics/timeline.tsv` share one header and column layout:
+
+```text
+start_ms end_ms source anchor key class value unit run_class contamination
+```
+
+* `start_ms`, `end_ms`: epoch milliseconds covered by the metric. Point-in-time timeline samples
+  set `start_ms` equal to `end_ms`.
+* `source`: writer identity from `PX_RECORD_SOURCE`.
+* `anchor`: stage anchor (`<kind>@<name>`) or `run` for the entire execution.
+* `key`: metric identifier matching `^[A-Za-z0-9_][A-Za-z0-9_.:@-]*$`.
+* `class`: metric evidence class (`count`, `share`, or `duration`; see `docs/driver-contract.md`).
+* `value`: JSON number, paired with `unit` (a single token such as `rows`, `ms`, `ops/s`, or
+  `ratio`).
+* `run_class`: `validation` or `measurement`, captured from `PX_RUN_CLASS` at write time.
+* `contamination`: active contamination causes from `PX_CONTAMINATION` at write time, or `none`
+  when clean. When `px-run` adds the `sizing` cause after the workload finishes,
+  `pb_restamp_contamination` updates the `contamination` column across every file under `metrics/`
+  that has that column (both metric exports, `host.tsv`, and `container/*.tsv`), replacing each
+  file atomically via a temporary file and rename. Any failed restamp writes a
+  `metrics.contamination ERROR` verdict so the bundle never disagrees with its manifest.
+  Driver-local files (such as the Pherf controller's verdict file and manifest) keep the causes
+  known at run start; the harness report and manifest are authoritative.
+
+`pb_metric key class value unit [anchor [start_ms end_ms]]` appends to the aggregate export, with
+one effective value per `(source, anchor, key)` where a later row replaces an earlier one.
+`pb_sample key class value unit [anchor [ts_ms]]` appends a point-in-time row to the timeline
+export. Both reject writes when no valid run class is set so no metric loses its run-class tag. Any
+metric written under `validation`, or with contamination other than `none`, is never authoritative
+time evidence regardless of which tool reads it.
+
+**Reading metrics.** `px-bundle metrics [BUNDLE] [ANCHOR [KEY...]]` reads `metrics/aggregate.tsv`
+and prints every row whose anchor matches `ANCHOR` and whose key matches at least one `KEY` (shell
+glob patterns `*`, `?`, `[...]`, defaulting to `*`; `KEY` may be repeated) as
+`anchor key value unit`, exiting with code 6 if the table is empty or nothing matches. When
+multiple rows share `(source, anchor, key)`, the last row wins while keeping the initial output
+order. A first operand matching the run-id grammar or containing `/` selects `BUNDLE`; otherwise
+the newest finished bundle is used (so a relative path must be written `./NAME`). For example,
+`px-bundle metrics 'op@*' 'pherf.latency.*_us' pherf.rows` prints latency and row-count metrics
+across all operations.
+
+**Reading verdicts.** `px-bundle verdicts [BUNDLE] [CHECK...]` reads `report/verdicts.tsv` written
+by `px-report` and prints every row matching at least one `CHECK` shell glob (defaulting to `*`) in
+file order as `check severity class detail`. The severity column shows the effective severity after
+`px-report` applies run-class and contamination demotion rather than the raw severity in
+`verdicts.tsv`. `BUNDLE` resolves the same way as in `px-bundle metrics`. The command exits with
+code 6 if the report is missing (run `px-report` first) or no row matches; under `-n`, it prints
+`plan read <bundle>/report/verdicts.tsv`.
+
+**Analyzing replicate sets.** `px-bundle analyze SET [SET]` runs the Pherf offline analyzer
+(`phoenix-pherf/ANALYSIS.md`) on either a single replicate set or a baseline set and a candidate
+set. Each `SET` must be a directory under `PX_OUT` whose immediate subdirectories are replicate
+bundles; a slash-free `SET` matching the run-id grammar or two sets with the same base name fails
+with exit code 2. Using `java_home` and `pherf_classpath` from `$PX_OUT/build/phoenix/build.tsv`
+(exiting 6 if missing), the command creates a fresh working directory at `$PX_OUT/analysis/<id>`.
+Inside `sets/<name>/`, it stages each replicate in lexicographical order as a symlink to the
+replicate directory, or for a distributed fleet bundle as a staging directory linking the outer
+harness `manifest.json` alongside the `drivers` directory of `drivers/pherf-distributed/controller`
+(where merged results live under `drivers/pherf/results_HDR`). That lets the analyzer read the
+outer run result, contamination causes, and cluster sizing from `px-run`, and reject any fleet
+replicate whose harness result is `ERROR`. Timing comparisons are authoritative only within one
+cluster sizing: if any replicate has a `sizing` member, all replicates must share the same sizing
+digest, or the regression verdict is demoted to `ADVISORY` with the observed sizings listed in the
+detail column. When no replicate carries a sizing record (older bundles or bare result
+directories), this rule does not apply; operation-count parity never depends on cluster sizing. The
+analyzer runs with `-label <id>`, writing `RESULTS/ANALYSIS_<id>.json`, `analyze.out`, and
+`analyze.log`. Stdout streams `pherf.analysis.*` verdict rows followed by
+`result SEVERITY CODE REPORT` (where `SEVERITY` is the report's top-level `result`, or `ERROR` with
+`REPORT` set to the analysis directory if no report was written). Analyzer exit codes map as: 0 to
+0, 67 (`FAIL` verdict) to 1, 1 and 66 (rejected replicate set or mixed run classes) to 2, and any
+other non-zero code to 1; on non-zero exit, any `ERROR` lines from `analyze.log` are echoed to
+stderr.
+
+## The other exports
+
+* `cluster/images.tsv`: columns `role index image_ref image_id`, one row per instance in the
+  pre-run snapshot. `px-run` reads `image_ref` from `sb_list` and `image_id` from `sb_image_ref`
+  (local image ID on Compose, image digest on Kubernetes).
+* `tables.tsv`: columns `schema table update_cache_frequency`, one row per table created or altered
+  by `prepare`, read back from `SYSTEM.CATALOG`. `pb_table` writes this file and encodes an empty
+  schema or attribute value as `default`.
+* `cluster/topology.env` and `cluster/services.tsv`: copies from the deployment directory (see
+  `docs/backends.md`), recording the HBase profile, HBase and Hadoop releases, ZooKeeper and Hadoop
+  client versions bundled with HBase, and each service's JDK version.
+* `cluster/sizing.tsv`: copy of the deployment's sizing record, whose digest is stored in
+  `topology.env` as `PX_SIZING_DIGEST` (see "The topology record" in `docs/backends.md`). It
+  captures the rendered cluster shape for timing comparisons without runtime JDKs or component
+  versions. Runs without a cluster and deployments rendered before sizing records existed omit it.
+* `breach.tsv`: copy of the health monitor's breach sample whenever a host-memory breach stopped
+  the run.
+* `thresholds.properties`: effective thresholds used by cluster checks after merging
+  `PX_THRESHOLD_<KEY>` overrides and plug-in `thresholds` hooks in the precedence order under "The
+  cluster checks" below. `px-run` resolves this set once before the first verb (including in `-n`
+  dry runs) and exits 2 before doing any work if an override names an unknown key or a line does
+  not match `key=number`.
+* `plugins/<id>/hooks.tsv`: columns `ts_ms hook status elapsed_ms`, one row per hook call plus one
+  row with hook name `check` per check script run by `suites/check-cluster.sh`.
+  `plugins/<id>/manifest.tsv` uses columns `path description` to list files written by the plug-in
+  relative to `plugins/<id>/`.
+
+## The collectors
+
+`px-run` starts the telemetry collectors configured in `PX_COLLECTORS` (`none` or a comma-separated
+list) immediately before `run` and stops them immediately after `run` finishes. Passing
+`px-run --collect NAME` (repeatable) overrides that setting for a single run. `PB_COLLECTORS` in
+`lib/bundle.sh` defines the six collectors in startup order:
+
+| Collector | Tool | Files |
+|---|---|---|
+| `profile` | `px-profile`: async-profiler, CPU and alloc, 7919 us, all frames | `profiles/*.jfr` |
+| `jfr` | `px-jfr`: Java Flight Recorder via `jcmd` using the `profile` settings | `jfr/*.jfr` |
+| `hiccup` | `px-collect`: jHiccup in each target and an idle JVM in tooling 0 | `metrics/hiccup/` |
+| `host` | `px-collect`: host load and memory utilization samples | `metrics/host.csv` |
+| `container` | `px-collect`: instance samples in the sample schema | `metrics/container/*.csv` |
+| `trace` | `px-trace-count`: Phoenix trace counters from every RegionServer | `traces/*.tsv` |
+
+By default, the measurement run class enables all six collectors while the validation class enables
+none. Driver HDR histogram logs are not managed as collectors, so `px-run` never disables them.
+Target instances for `profile`, `jfr`, and `hiccup` are the instances in `cluster/services.tsv`
+whose roles match `PX_COLLECT_TARGETS` (default `all`). Collectors reach the cluster only through
+`sb_exec` and copy remote files by streaming `cat`. Each sample row records one sampling pass at
+interval `PX_COLLECT_INTERVAL_S`, ending with `run_class` and `contamination`; because the first
+pass runs before `run` starts and the final pass runs after it finishes, the sample series spans
+the workload. A counter delta in `traces/counters.tsv` is valid only for a RegionServer that kept
+the same JVM throughout the run, because a restarted JVM resets its counters to 0 and the
+instance's `diff` row in `run-record.tsv` records the restart.
+
+**The index.** `metrics/index.tsv` is a headerless stream with one row per collection target:
+`collector target status file detail`. Status is `ok`, `skip` (target not running, not running a
+JVM, or missing the tool needed by `jfr` or `trace`), or `fail` (any other fault, including a
+missing async-profiler or jHiccup binary). The path named by an `ok` row becomes a required path in
+the artifact inventory, so a missing file from a successful collection fails `px-bundle validate`.
+For any other status, the file is optional: if stopping a `profile` or `jfr` session fails, the
+collector still copies any partial recording it can retrieve and logs it under a `fail` row.
+
+**The verdict.** Each collector writes one verdict row under `collector.<name>` with evidence class
+`none` and source `collector:<name>`: `ADVISORY` if any target row failed, `PASS` if none failed
+and at least one succeeded with `ok`, or `SKIP` otherwise. A sampler that fails to start or stop
+within its timeout bound also writes `ADVISORY`, and `px-run` writes `ADVISORY` for each configured
+collector if `px-collect start` or `stop` exits with a code other than 0 or 1. Collectors never
+emit `FAIL` or `ERROR` verdicts, so lost telemetry never fails a workload run.
+
+**The bounds.** Each `px-collect` call made by `px-run` budgets one `PX_TIMEOUT_VERB` interval per
+synchronous step: one each for `profile`, `jfr`, and `trace`, plus one shared interval for the
+background sampler process. Every collector is also bounded by `--duration` (at least 1 second,
+default `PX_TIMEOUT_RUN`); `px-run` sets `--duration` to expire one verb bound after the `run`
+deadline so every remote session (asprof timeout, JFR duration, jHiccup duration) and the local
+sampler process terminate on their own. Collectors stop in reverse startup order (`trace`,
+background samplers, `jfr`, then `profile`), and `px-run`'s exit trap runs this shutdown on any
+early exit after the active driver verb stops and before releasing the host sleep inhibitor;
+stopping an already-stopped collection is a no-op that writes no rows. During shutdown,
+`px-collect stop` sends TERM to the sampler process and escalates to KILL across its process tree
+if it has not exited within half of `PX_TIMEOUT_VERB` (at least 1 s); `px-collect start` waits up
+to that same half-bound for sampler stage windows to open, keeping forced shutdown and closing rows
+within the overall call timeout. Each collector brackets its active window with `collector@<name>`;
+if `px-run` stops the driver on an interrupt, it closes open driver stage windows before the
+closing collector stage rows are written.
+
+## manifest.json
+
+After `px-report` completes, `px-bundle write` builds `manifest.json` from the bundle files above.
+Because it is never edited by hand, `px-bundle write` can regenerate it at any time. Every member
+below is required; unknown strings are `""` and unknown numbers are `null`.
+
+```json
+{
+  "bundle_format_version": 1,
+  "run": {
+    "id": "20261120T171109Z-co61", "class": "validation", "backend": "compose",
+    "scope": "px-default", "driver": "psql", "suite": "smoke", "test": "create",
+    "session": "20261120T171100Z-ab12", "started_ms": 1795194669000,
+    "ended_ms": 1795194690000, "result": "PASS"
+  },
+  "versions": {
+    "phoenix_hbase_profile": "2.6", "hbase": "2.6.7", "hadoop": "3.4.3",
+    "zookeeper": "3.8.6", "hbase_hadoop_client": "3.4.3",
+    "jdk": { "regionserver": "17", "client": "17" }
+  },
+  "images": [
+    { "role": "regionserver", "index": 0, "image_ref": "phoenix-harness:local",
+      "image_id": "sha256:..." }
+  ],
+  "tables": [ { "schema": "default", "table": "T1", "update_cache_frequency": "default" } ],
+  "quiet_host": { "state": "off", "tags": ["quiet-host"] },
+  "sizing": { "table": "validation", "backend": "compose", "mem_mib": 17152,
+              "overrides": [], "digest": "9bf9ca846a5e3513" },
+  "breach": null,
+  "anomaly": null,
+  "stages": [
+    { "anchor": "steady@script", "source": "driver:psql", "start_ms": 1795194680000,
+      "end_ms": 1795194685000 }
+  ],
+  "steady": [
+    {
+      "anchor": "steady@script", "start_ms": 1795194680000, "end_ms": 1795194685000,
+      "metrics": {
+        "query_latency.p50_ms": null,
+        "query_latency.p99_ms": null,
+        "query_errors": { "value": 0, "start_ms": 1795194685000, "end_ms": 1795194685000 },
+        "offered_rate": null,
+        "achieved_qps": null
+      }
+    }
+  ],
+  "disruptions": [
+    { "ordinal": 1, "action": "kill", "role": "regionserver", "index": 1, "argument": "hard",
+      "when": "phase:steady@script", "state": "ok", "recovery": "ok",
+      "injected_ms": 1795194681000, "recovered_ms": 1795194721450, "mttr_seconds": 40.450 }
+  ],
+  "artifacts": [
+    { "path": "run-record.tsv", "status": "present", "required": true, "reason": "" }
+  ]
+}
+```
+
+| Member | Source | Meaning |
+|---|---|---|
+| `bundle_format_version` | `PB_FORMAT_VERSION` | the schema version of this bundle |
+| `run` | `run` and `context` rows, `report/run-summary.tsv` | the run identity and final result |
+| `versions` | `cluster/topology.env`, `cluster/services.tsv` | the complete cluster version set |
+| `images` | `cluster/images.tsv` | the container image metadata of each instance |
+| `tables` | `tables.tsv` | the effective `UPDATE_CACHE_FREQUENCY` of each table |
+| `quiet_host` | the `quiet` result and `contamination` rows | host quiescence state and tags |
+| `sizing` | `cluster/topology.env`, `cluster/sizing.tsv` | the cluster sizing metadata, or null |
+| `breach` | `breach.tsv` | the relative path of the breach sample, or null |
+| `anomaly` | `abort`, `diff`, `term`, `oom` rows | every unplanned change and its evidence |
+| `stages` | `stages.tsv` | every closed stage anchor and its time window |
+| `steady` | `stages.tsv`, `metrics/aggregate.tsv` | each steady-state window and its metrics |
+| `disruptions` | `disrupt` and `recover` rows | each disruption and its recovery outcome |
+| `artifacts` | `pb_artifact_rows` | the complete file inventory of the bundle |
+
+`run.started_ms` is the timestamp of the first `px-run` milestone, `run.ended_ms` is when the
+manifest is written, and `run.result` is the merged outcome from `px-report`. `quiet_host.state`
+comes from the `quiet` result row (defaulting to `unknown`), and `quiet_host.tags` lists all
+contamination causes (an empty array means time evidence is clean). Each entry in `artifacts` has a
+status of `present`, `missing`, `skipped`, or `unavailable`.
+
+**The sizing member.** Set to `null` when the bundle has no `cluster/sizing.tsv`. Otherwise:
+`table` is `PX_RUN_CLASS` from `topology.env` (so a measurement run on a validation cluster reports
+`validation`); `backend` is the `backend` entry from `sizing.tsv`; `mem_mib` is
+`PX_TOPOLOGY_MEM_MIB`; `overrides` lists the variable names in `PX_SIZING_OVERRIDES`; and `digest`
+is `PX_SIZING_DIGEST`. Two runs share the same cluster sizing if and only if their digests match.
+Because both run classes render from the same base sizing table, a validation cluster and a
+measurement cluster rendered with identical settings share the same digest and differ only in
+`table`. Applying a sizing overlay such as `docker/env/override-micro.env` or
+`docker/env/override-groups-24g.env` produces a new digest and lists the changed variables under
+`overrides` (`PX_DN_COUNT`, `PX_RS_COUNT`, and `PX_HDFS_REPLICATION` for the micro overlay), so
+both sides of a timing comparison must use the same overlays.
+
+**The anomaly member.** Set to `null` when no instance changed state without a planned action
+(matching anomaly flag `no` in the `result` row of `run-record.tsv`). Otherwise it has the shape:
+
+```json
+"anomaly": {
+  "aborted": true, "abort_ms": 1795194683000,
+  "instances": [
+    { "role": "regionserver", "index": 0, "change": "went from running to exited",
+      "restarts_before": 0, "restarts_after": 0, "termination_reason": "oom",
+      "exit_code": 137, "oom": true }
+  ]
+}
+```
+
+`aborted` is `true` if an `abort` row stopped `prepare` or `run`, and `abort_ms` is the timestamp
+of the first `abort` row (or `null` if none). `instances` has one entry per instance named in an
+`abort` row or in an `unplanned` or `vanished` `diff` row, carrying the change text from the
+`abort` row (or `diff` row), before/after restart counts from `diff`, termination reason and exit
+code from `term`, and out-of-memory flag from `oom`. Missing attributes default to `""` or `null`.
+The `cluster.restart` check reports the same fields in its verdict detail.
+
+**The steady window.** `steady` has one entry per `steady@` anchor. Its `metrics` object always
+lists the five steady-state metric keys (`query_latency.p50_ms`, `query_latency.p99_ms`,
+`query_errors`, `offered_rate`, and `achieved_qps`), each set to `null` or to the final aggregate
+record for that key and anchor with its value and observation window. The sixth steady-state metric
+is recorded in `disruptions[].mttr_seconds`.
+
+**Recovery time.** For each disruption, `mttr_seconds` is `(recovered_ms - injected_ms) / 1000`
+formatted to three decimal places, or `null` if the recovery gate did not pass. `injected_ms` is
+recorded immediately before the substrate disruption call. Before injecting a disruption, `px-run`
+reads the baseline online region count by summing `regionCount` across RegionServers via
+`px-region-count` inside `client` 0; if that read fails, no disruption is injected and the state is
+`fail`. `recovered_ms` is recorded when `px-run`'s recovery gate passes three checks in order: any
+killed RegionServer is restarted via drain-aware restart, every configured instance reports ready,
+and the summed online region count returns to the pre-disruption baseline. Because the region-count
+wait shares the remainder of the post-restart `PX_TIMEOUT_READY` budget, one disruption takes at
+most one `PX_TIMEOUT_DRAIN` and two `PX_TIMEOUT_READY` intervals. If restart or readiness times
+out, recovery state is `timeout`; if the online region count has not returned to baseline when the
+bound expires, recovery state is `fail` with both counts in the diagnostic message. A disruption
+firing while a verb runs shares that verb's deadline (the combined `prepare` and `run` budget), so
+each recovery step gets at most the time left in the verb budget; any step cut short by that
+deadline enters `timeout`, ends the verb at its deadline with exit code 4, and makes `px-run` exit
+4. `mttr_seconds` therefore measures the full time until the server is back and every region is
+online. The recovery gate does not read `ritCount` (which can lag by up to a minute) and excludes
+rebalancing because a rejoined server can serve traffic before regions rebalance. A kill action
+must target a RegionServer (the role with drain label `regionmover`) with mode `hard`, because only
+drain-aware restart brings a killed instance back and a deleted instance cannot be restarted;
+`px-run` rejects any other kill configuration with exit code 2 before any verb runs.
+`cluster.recovery` compares `mttr_seconds` against `recovery.seconds.max`.
+
+## Validation
+
+`px-bundle validate [BUNDLE]` validates a result bundle offline without a driver or cluster.
+`BUNDLE` is a directory path or a run id under `$PX_OUT/runs`, defaulting to the newest finished
+bundle, and must resolve inside `PX_OUT`. Output is one TSV row per check (`check status detail`,
+where status is `ok`, `fail`, or `skip`) followed by `result ok|fail CODE BUNDLE`. Exit codes: 0 if
+all checks pass, 1 if any check fails, 2 on usage error or a path outside `PX_OUT`, and 6 if the
+bundle does not exist or no finished bundle exists. Validation checks:
+
+1. `manifest.json` exists and is a single valid JSON document.
+2. `bundle_format_version` is present and equals `PB_FORMAT_VERSION`.
+3. `run.id` matches the bundle directory name and conforms to the run-id grammar.
+4. `run.class` is `validation` or `measurement`, and `run.backend` is non-empty.
+5. `versions`, `images`, `tables`, and `quiet_host.tags` exist with the right types; each `images`
+   entry has `image_id`; each `tables` entry has `update_cache_frequency`; and `anomaly` is `null`
+   or an object with `aborted`, `abort_ms`, and at least one `instances` entry containing all
+   fields shown above.
+6. `steady` has at least one `steady@` entry with a closed window. Each entry has a name and
+   integer `start_ms` and `end_ms` with `end_ms >= start_ms` (naming the specific defect when
+   invalid). Each entry has all five steady-state metric keys, and every non-`null` metric lies
+   within its enclosing anchor window (`start_ms` at or after anchor start, `end_ms` at or before
+   anchor end).
+7. `disruptions` is present and every entry has `mttr_seconds`.
+8. No entry in `stages` is left open.
+9. Every required path is present, and every absent optional path is reported as a `skip` row.
+10. The saved driver `describe.json` passes `pb_describe_load`.
+11. Every metric export row has ten fields, a valid metric class, a numeric value, a `run_class`
+    matching the manifest, and `contamination` set to `none` on a clean run. Every row in
+    `verdicts.tsv` has a valid severity and evidence class.
+12. Every row in `metrics/index.tsv` has five fields, a collector name from `PB_COLLECTORS`, a
+    status of `ok`, `skip`, or `fail`, and (when status is `ok`) a valid relative path inside the
+    bundle. Rule 9 fails validation if the file named by an `ok` row is missing; an absent index
+    file is reported as a `skip` row.
+
+`px-bundle write BUNDLE` writes `manifest.json` via `pb_manifest_write`. It exits 0 on success, 1
+if the write fails, 2 on usage error or a path outside `PX_OUT`, and 6 if the bundle directory is
+missing. `write` requires an explicit bundle operand, and no subcommand reads `PX_RUN_DIR`.
+
+## Verdict severity
+
+Every verdict carries one severity from the ordered scale in `suites/lib/common.sh`:
+
+```text
+PASS  <  SKIP  <  ADVISORY  <  FAIL  <  ERROR
+```
+
+| Severity | Meaning | Fails the run |
+|---|---|---|
+| `PASS` | the check invariant held | no |
+| `SKIP` | the check could not run for a stated reason, or an item was unavailable | no |
+| `ADVISORY` | the check did not hold, but its timing evidence is not authoritative | no |
+| `FAIL` | the check did not hold, and its evidence is authoritative | yes |
+| `ERROR` | the harness or the infrastructure failed, so the run result cannot be trusted | yes |
+
+`ERROR` is reserved for harness or infrastructure faults: an unplanned restart, an unexpected
+container exit or OOM kill, a driver returning exit code 2 or 3, or a check script that failed to
+run. This keeps cluster and harness anomalies separate from workload failures and aligns with exit
+code 3. Because `SKIP` sits below `ADVISORY`, a missing optional artifact never hides an advisory
+verdict.
+
+`px-report [BUNDLE]` merges a run's verdict rows in four steps. `BUNDLE` is a directory path or run
+id under `$PX_OUT/runs` resolving inside `PX_OUT`; when omitted, `px-report` reads the newest
+finished bundle unless `--verdict` gives explicit verdict files to merge, in which case only those
+streams are evaluated. When reading a bundle, `px-report` regenerates `report/` from all merged
+streams (including any extra `--verdict` files), while `manifest.json` keeps the original run
+result.
+
+1. **Collect.** Read the bundle's `verdicts.tsv` and every `--verdict FILE`. Any row with an
+   unknown severity or evidence class becomes `ERROR` with an explanation.
+2. **Demote.** Demote any `duration`-class `FAIL` row to `ADVISORY` unless time evidence is
+   authoritative (`run_class` is `measurement` and the run has no `contamination` row). Count,
+   share, and functional checks do not change, and no rule raises a severity.
+   `pb_effective_severity` implements this step.
+3. **Join.** The run result is the highest effective severity across all rows. A run with no
+   verdict rows, or with only `SKIP` rows, gets `INCONCLUSIVE` (a run result, never a row
+   severity).
+4. **Write.** When reading a bundle, write the three report tables below. Print the effective
+   verdict rows to stdout followed by `result <result> <exit code> <bundle>` (using `-` when no
+   bundle was read).
+
+`px-report` exits 0 for `PASS`, `SKIP`, and `ADVISORY`; 1 for `FAIL` and `INCONCLUSIVE`; 3 for
+`ERROR`; 2 for usage errors, a path outside `PX_OUT`, or an unreadable record; and 6 if the bundle
+is absent, no finished bundle exists, or `run-record.tsv` is missing. When merging standalone
+verdict streams without a bundle, it reads run class and contamination from `PX_RUN_CLASS` and
+`PX_CONTAMINATION`.
+
+### The report files
+
+* `report/verdicts.tsv`: columns `check severity class source detail written`, with effective
+  severity in column 2 and original written severity in the last column. `px-suite` reads the worst
+  severity from this file for driver tests.
+* `report/run-summary.tsv`: one summary row under header `run_id class backend driver suite test
+  result rows pass skip advisory fail error contamination sizing`, where `sizing` is
+  `PX_SIZING_DIGEST` (or `-` if absent), so multi-sizing suites can show each run's digest.
+* `report/cluster-summary.tsv`: one row per pre-run snapshot instance under header `role index
+  image_id state_pre state_post restarts_pre restarts_post change oom`, built from `instance`,
+  `restart`, `diff`, and `oom` rows plus `cluster/images.tsv`. Contains only the header when there
+  are no cluster instances.
+
+## The cluster checks
+
+`suites/check-cluster.sh` runs after the `report` verb while the cluster is still up. It loads the
+threshold set merged by `px-run`, runs the built-in subjects in `suites/checks/cluster.sh` and the
+steady-state checks in `suites/checks/steady.sh`, and then runs the check scripts of each enabled
+plug-in, appending verdict rows to the bundle. `px-run` invokes it automatically for any cluster
+run. Each plug-in check script has a timeout of `PX_TIMEOUT_VERB`, while `px-run` bounds all of
+`suites/check-cluster.sh` to twice `PX_TIMEOUT_VERB` (one combined budget covering the eight
+built-in cluster subjects, the two steady-state checks, and all plug-in check scripts). If that
+budget expires, remaining checks are skipped and `px-run` writes a `cluster.checks ERROR` verdict
+with `exit 124`.
+
+**Thresholds.** Baseline thresholds live in `suites/thresholds.properties` as `key=value` lines; no
+check script hardcodes a threshold literal. An enabled plug-in's `thresholds` hook may emit
+`key=value` lines that override existing keys or add new ones without altering other keys. Run
+configuration can also override keys via `PX_THRESHOLD_<KEY>` (the key uppercased with dots
+replaced by underscores, such as `PX_THRESHOLD_LOG_WARNINGS_MAX=5`). Precedence runs from lowest to
+highest: the base properties file, run-class or `--config` files, plug-in `thresholds` hooks in
+`PX_PLUGINS` order, and explicit operator values from the environment or `px-run -e`. A plug-in
+thus overrides run-class defaults (matching the config loader), while explicit operator values win
+over everything. Any `PX_THRESHOLD_<KEY>` matching no key in the base file or enabled plug-ins is
+rejected as a usage error so typos never silently fall back to defaults. `px-run` resolves the
+threshold set once before the first verb (including in `-n` dry runs): an unknown variable or a
+line not matching `key=number` exits 2 before doing any work, and a failing `thresholds` hook exits
+1. The merged thresholds are written to `thresholds.properties` in the bundle, and
+`PX_THRESHOLDS_FILE` points `suites/check-cluster.sh` and each check script to that file; only when
+`suites/check-cluster.sh` is run directly with `PX_THRESHOLDS_FILE` unset does it merge thresholds
+itself. Because the log check archives daemon logs before reading thresholds, a missing log
+threshold leaves the log archive intact. `sx_threshold key` looks up one threshold and exits 6 if
+missing, causing the calling check to record an `ERROR` verdict.
+
+| Key | Default | Subject |
+|---|---|---|
+| `wrapper.terminations.max` | 0 | verbs terminated by `px-run` at a time limit or by a signal |
+| `restart.unplanned.max` | 0 | unplanned restarts, unexpected exits, and vanished instances |
+| `oom.kills.max` | 0 | out-of-memory container kills |
+| `oom.peak_pct.max` | 95 | peak memory usage of an instance as a percentage of its limit |
+| `log.errors.max` | 0 | `ERROR` and `FATAL` lines in the daemon instance logs |
+| `log.warnings.max` | 100 | `WARN` lines in the daemon instance logs |
+| `gc.pause_ms.max` | 1000 | longest garbage-collection pause of any JVM instance, in milliseconds |
+| `gc.full.max` | 0 | G1 full collections and evacuation failures during the timed windows |
+| `cpu.saturation_pct.max` | 90 | minimum CPU share, in %, for a `cluster.resources` shortfall |
+| `recovery.seconds.max` | 120 | recovery time (mttr) of each injected disruption, in seconds |
+| `post_recovery.faults.max` | 0 | readiness or probe faults remaining after the final recovery |
+| `steady.p99_ms.max` | 1000 | highest `query_latency.p99_ms` of any steady window, in ms |
+| `steady.attainment_pct.min` | 90 | lowest `achieved_qps` of a window, as a % of `offered_rate` |
+
+**The eight subjects.** Each built-in cluster subject writes one or more verdict rows with source
+`check:cluster`:
+
+| Check | Evidence | Over the threshold | Class |
+|---|---|---|---|
+| `cluster.wrapper` | `verb` rows with timed_out set or an exit code above 128 | `FAIL` | none |
+| `cluster.restart` | `diff` rows `unplanned` or `vanished`, plus `abort` rows | `ERROR` | count |
+| `cluster.oom` | `oom`, `sb_oom_killed`, and `sample` peaks | kill `ERROR`, peak `FAIL` | count |
+| `cluster.log` | `sb_logs` output since run start | errors `FAIL`, warnings `ADVISORY` | count |
+| `cluster.gc` | the GC log of each JVM instance retrieved via `sb_copy_out` | `FAIL` | duration |
+| `cluster.resources` | `cluster.oom`, the GC logs, and container samples | `ADVISORY` | none |
+| `cluster.recovery` | `disrupt`, `action`, `recover` rows | `FAIL`, and `fail` or `missed` | none |
+| `cluster.post_recovery` | readiness and bootstrap probe checks after recovery | `FAIL` | count |
+
+Any subject lacking applicable evidence writes `SKIP` with the reason (no cluster, no disruption,
+no GC log, etc.). `cluster.recovery` emits `FAIL` for any `fail` (failed injection) or `missed`
+disruption or when recovery time exceeds the threshold; it emits `SKIP` only when no disruption is
+`ok`, `fail`, or `missed` (`skip` or unfired entries give no recovery evidence). `cluster.log`
+saves each daemon log in `logs/instance/`, and `cluster.gc` saves each GC log in `logs/gc/`. When a
+planned action covered an instance, `cluster.log` still archives its log but excludes its lines
+from error and warning counts. It also excludes any line logged by any instance during a
+disruption's recovery window (from the injection timestamp to the `recover` row's recovery
+timestamp, with 2 s of slack at each end), because an intentional fault causes peer instances to
+log expected errors such as a DataNode whose write pipeline from a killed RegionServer breaks. Each
+line's timestamp comes from its leading UTC date and time. Lines logged after the recovery window
+are counted as usual, and `cluster.post_recovery` checks for any remaining faults. For each
+affected instance, `cluster.restart` reports the state change, restart counts, termination reason,
+exit code, and OOM flag matching `manifest.json`'s `anomaly` member.
+
+`cluster.oom` evaluates peak memory per role against its limit across both `pre`/`post` snapshots
+and continuous health-monitor samples copied by `px-run` as `monitor`-phase `sample` rows. If no
+monitor samples exist, the verdict detail notes that the peak came from boundary snapshots alone.
+`cluster.gc` parses pause times from `$PX_LOG_DIR/gc-<role>-<index>.log`. Because all roles in the
+image share one `PX_LOG_DIR` `ENV` value, `cluster.gc` reads that path once from `client` 0 via
+`sb_exec` and copies each JVM's GC log with `sb_copy_out`; every backend must keep one shared
+`PX_LOG_DIR` across roles. Only lines inside the run window (from the first `stage` row to
+`snapshot_post`) are counted. The container image prefixes each GC log line with a UTC timestamp
+(`-Xlog:...:time,uptime,level,tags`); lines without that prefix are retained because their
+timestamp cannot be determined.
+
+**The resources subject.** `cluster.resources` checks whether the run's own evidence shows a
+resource shortfall during its timed windows (each closed `steady@` window, or `verb@run` when there
+are no steady windows). Under `validation`, whose timing is never authoritative, it writes `SKIP`.
+Under `measurement`, it evaluates three signals:
+
+| Signal | Evidence | Shortfall |
+|---|---|---|
+| S1 memory | same run's `cluster.oom` row, with a peak from a limited sample | `FAIL` or `ERROR` |
+| S2 heap | `Pause Full`, `To-space exhausted`, and `Evacuation Failure` lines in `logs/gc/` | above `gc.full.max` |
+| S3a engine CPU | total `cpu_pct` in `metrics/container/` | at or above `cpu.saturation_pct.max` |
+| S3b CPU limit | `cpu_pct` vs `cluster/sizing.tsv` limit | at or above `cpu.saturation_pct.max` |
+
+S3a computes the mean across sampling passes of summed `cpu_pct` in `metrics/container/` as a share
+of engine processors x 100 (`engine_cpus` from preflight on Compose, or `node_cpus` of the largest
+node on px-k3d where nodes share one engine) and applies on local-host runs (Compose and local
+px-k3d) rather than remote targets. On Kubernetes, S3b computes the mean `cpu_pct` x 10 of each
+non-RegionServer container as a share of its `cluster/sizing.tsv` millicores. Evaluating S3
+requires a container sample for every instance in `cluster/services.tsv` outside an inactive
+on-demand group, so runs that restrict collectors with `--targets` have a coverage gap; on
+Kubernetes, S3b also needs a sample in each window for every evaluated container with a CPU limit.
+Because RegionServers are the system under test, their CPU usage is the measured workload rather
+than a shortfall, and GC pause duration is checked by `cluster.gc`. The verdict is `ADVISORY`
+(naming the signal, instance, value, window, and threshold) if any signal trips, `SKIP` (naming the
+missing evidence) if a signal cannot be evaluated, and `PASS` with observed values otherwise. On a
+measurement run, `px-run` turns any outcome other than `PASS` (including a missing row) into the
+`sizing` contamination cause, so only `PASS` leaves time evidence authoritative. S1 hides nothing
+because a `cluster.oom` `FAIL` or `ERROR` still fails the run, while S2 and S3 can demote a
+performance regression they trigger (such as a heap leak) while naming the resource shortfall in
+the verdict detail. Because the Pherf tier writes no harness GC log, it is checked under S1 and S3.
+
+`cluster.post_recovery` runs only when a disruption was injected: it verifies that every configured
+instance outside an intentionally stopped group is running and ready, and runs `px-bootstrap-probe`
+inside `client` 0 via `sb_exec` (passing `--yarn` when the `yarn` group is active).
+
+No check ever launches a JVM inside a daemon container (for example, running `hbase hbck` inside
+the master container can push a tightly sized daemon past its memory limit). Any check that needs a
+client tool runs it inside `client` 0.
+
+**Steady-state checks.** `suites/checks/steady.sh` writes two `duration`-class verdict rows with
+source `check:steady`, so `px-report` demotes a `FAIL` on either row to `ADVISORY` unless time
+evidence is authoritative. Each check evaluates the final aggregate metric for its key within each
+`steady@` anchor:
+
+| Check | Evidence | Over the threshold |
+|---|---|---|
+| `steady.query_latency.p99_ms` | `query_latency.p99_ms` per window | above `steady.p99_ms.max` |
+| `steady.attainment` | `achieved_qps` as % of `offered_rate` | below `steady.attainment_pct.min` |
+
+Either check writes `SKIP` with a reason when no steady window records its keys (for example, when
+a driver declares them unsupported). A bundle whose only threshold failures are these two rows
+still passes under `validation` and on a contaminated host.
+
+By contrast, `cluster.recovery` has class `none` and is never demoted. Its two-minute upper bound
+acts as a structural liveness gate across both run classes and on any host, leaving a wide margin
+above the typical 40 to 70 second recovery time rather than acting as a tight timing benchmark.
+
+**Plug-in checks.** See "Check scripts" in `docs/PLUGINS.md`. A plug-in check writes verdict rows
+with `sx_verdict_row` and may record aggregate metrics with `pb_metric`. Any plug-in check that
+exits non-zero causes the runner to append an `ERROR` row under `plugin.<id>.<name>`.
+
+`suites/check-cluster.sh` exits 0 when every check script ran, 1 when any check script failed to
+run, 2 on usage errors (such as an unset `PX_RUN_DIR` or a malformed threshold line), and 6 when a
+`--config` file passed by `px-run` is absent. Because `px-run` passes its `--config` files to the
+script, each threshold resolves with its expected configuration origin.

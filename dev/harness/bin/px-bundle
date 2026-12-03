@@ -1,0 +1,749 @@
+#!/usr/bin/env bash
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Result-bundle utility that assembles, validates, and queries run bundles. The write subcommand
+# constructs manifest.json from the bundle's files, validate checks a bundle against
+# docs/bundle-format.md (section "Validation"), metrics queries aggregate metrics by anchor and
+# key, and verdicts reports the effective verdicts recorded by px-report. Because all four
+# subcommands operate only on files within the bundle directory, they require neither a workload
+# driver nor an active cluster and can examine a bundle copied from another host once placed under
+# PX_OUT. Each BUNDLE operand is resolved through the shared policy in lib/bundle.sh (accepting
+# either a directory path or a run id under PX_OUT), and validate, metrics, and verdicts default to
+# the most recent completed bundle. By contrast, the analyze subcommand operates on replicate sets
+# of bundles rather than a single bundle, running the Pherf analyzer from the local build inside a
+# newly allocated working directory under $PX_OUT/analysis.
+#
+# The validate subcommand evaluates and reports every check rather than halting at the first
+# failure. Each check emits a single row containing check, status, and detail fields, where status
+# is ok, fail, or skip. An absent optional path is always recorded as skip and never as fail. Shared
+# definitions in lib/bundle.sh provide the path lists, JSON reader, and describe checks so that
+# px-run, px-report, and this tool apply one definition.
+
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=SCRIPTDIR/../lib/common.sh
+. "$SELF/../lib/common.sh"
+# shellcheck source=SCRIPTDIR/../lib/bundle.sh
+. "$SELF/../lib/bundle.sh"
+
+set -euo pipefail
+px_trap_enable
+
+BUNDLE_RUN=""
+
+# Validation state tracks the parsed manifest as pb_json_flat rows and maintains a running count of
+# failed checks across the validate pass.
+MANIFEST=""
+FAILED=0
+
+px_cli_spec <<'EOF'
+about Writes, validates and reads one result bundle, and analyzes replicate sets.
+about BUNDLE is a path or a run id under $PX_OUT/runs. validate, metrics and
++ verdicts default to the newest finished bundle: the newest run whose directory
++ holds manifest.json. The bundle must lie under PX_OUT.
+exits 1 also means that a check failed; 6 also no finished bundle, or no metric
++ or verdict matches.
+example px-bundle validate
+example px-bundle metrics op@query_slo_closed_get 'pherf.latency.*_us'
+example px-bundle verdicts 'pherf.*'
+sub write BUNDLE
+about write manifest.json of the bundle from its parts
+sub validate [BUNDLE]
+about check the bundle against docs/bundle-format.md
+output one row per check (check, ok|fail|skip, detail), then result, ok or
++ fail, the code and the bundle.
+sub metrics [BUNDLE] [ANCHOR [KEY...]]
+about print the aggregate metrics of ANCHOR and KEY
+about ANCHOR and KEY are shell globs, default *; a row matches when its anchor
++ matches ANCHOR and its key matches one KEY. A first operand that is a run id or
++ holds a / is the BUNDLE; give a relative path as ./NAME. Of the records of one
++ source, anchor and key, the last one counts.
+output one row per metric in the order of their first records: anchor, key,
++ value and unit.
+sub verdicts [BUNDLE] [CHECK...]
+about print the effective verdicts of report/verdicts.tsv
+about Each CHECK is a shell glob on the check name, default *. The severity is the
++ effective one, after the run-class and contamination rules of px-report. A
++ first operand that is a run id or holds a / is the BUNDLE; give a relative path
++ as ./NAME.
+output one row per verdict in file order: check, severity, class and detail.
+sub analyze SET [SET]
+about analyze a set, or a baseline and a candidate set
+about Each SET is a directory under PX_OUT whose subdirectories are the replicate
++ bundles; give a relative one as ./NAME. analyze stages the sets in a new
++ $PX_OUT/analysis/<id> and runs Pherf -analyze there with the JDK and the class
++ path of the build record of px-cluster build. A fleet bundle stands for its
++ controller bundle. The report is RESULTS/ANALYSIS_<id>.json; the analyzer's
++ summary goes to analyze.out and its log to analyze.log.
+output the verdict rows of the analyzer, then result, the severity of the
++ report or ERROR, the code and the report or the directory.
+exits 1 also means that a verdict is FAIL or the analyzer failed; 2 also a set
++ that the analyzer refused, or mixed run classes; 6 also no build record.
+example px-bundle analyze "$H/baseline" "$H/candidate"
+EOF
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+## @description  Emits a formatted check row (check, status, detail...) and increments the failure
+##               counter when a check fails.
+## @return       Writes the check row to stdout and returns exit code 0.
+v_row() {
+  [ "$2" != fail ] || FAILED=$((FAILED + 1))
+  px_tsv_row "$1" "$2" "$(px_tsv_clean "${*:3}")"
+}
+
+## @description  Verifies whether a parsed manifest entry at the given path matches the expected
+##               JSON type (path, type).
+## @return       Returns exit code 0 when the path holds that type, or 1 otherwise.
+v_is() { [ "$(pb_json_type "$1" "$MANIFEST" || true)" = "$2" ]; }
+
+## @description  Retrieves the scalar value at a manifest path (path), or outputs nothing when the
+##               path is absent.
+## @return       Writes the value to stdout and returns exit code 0.
+v_get() { pb_json_get "$1" "$MANIFEST" || true; }
+
+## @description  Verifies that manifest.json exists as a single valid JSON document and caches its
+##               flattened rows in MANIFEST.
+## @return       Returns exit code 0 when the manifest is readable, or 1 otherwise.
+v_manifest() {
+  local file="$BUNDLE_RUN/manifest.json" status=0 why
+  if [ ! -f "$file" ]; then
+    v_row manifest fail "manifest.json is absent"
+    return 1
+  fi
+  MANIFEST="$(pb_json_flat "$file" 2>/dev/null || exit "$?")" || status=$?
+  if [ "$status" != 0 ]; then
+    MANIFEST=""
+    why="$(pb_json_flat "$file" 2>&1 >/dev/null || true)"
+    v_row manifest fail "manifest.json is not one JSON document: ${why:-unreadable}"
+    return 1
+  fi
+  v_row manifest ok "manifest.json is one JSON document"
+}
+
+## @description  Validates the bundle format version, the run id against the directory name and
+##               grammar, the run class, and the execution backend.
+## @return       Returns exit code 0.
+v_identity() {
+  local version id name=${BUNDLE_RUN##*/} class backend
+  version="$(v_get /bundle_format_version)"
+  if ! v_is /bundle_format_version number; then
+    v_row format fail "bundle_format_version is absent or not a number"
+  elif [ "$version" != "$PB_FORMAT_VERSION" ]; then
+    v_row format fail "bundle_format_version $version is unknown, this tool reads" \
+      "$PB_FORMAT_VERSION"
+  else
+    v_row format ok "bundle_format_version $version"
+  fi
+  id="$(v_get /run/id)"
+  if [ "$id" != "$name" ]; then
+    v_row id fail "run.id '$id' is not the directory name '$name'"
+  elif ! [[ $id =~ $PB_RUN_ID_RE ]]; then
+    v_row id fail "run.id '$id' does not follow the run id grammar"
+  else
+    v_row id ok "run.id $id"
+  fi
+  class="$(v_get /run/class)"
+  case "$class" in
+  validation | measurement) v_row class ok "run.class $class" ;;
+  *) v_row class fail "run.class is '$class', not validation or measurement" ;;
+  esac
+  backend="$(v_get /run/backend)"
+  if v_is /run/backend string && [ -n "$backend" ]; then
+    v_row backend ok "run.backend $backend"
+  else
+    v_row backend fail "run.backend is absent or empty"
+  fi
+}
+
+## @description  Verifies that each entry of a manifest array (array path, check, member, type)
+##               contains the named member and matches the required type when type is not empty.
+## @return       Returns exit code 0.
+v_members() {
+  local path=$1 check=$2 member=$3 type=${4:-} count index=0 missing="" kind
+  if ! v_is "$path" array; then
+    v_row "$check" fail "${path#/} is absent or not an array"
+    return 0
+  fi
+  count="$(v_get "$path")"
+  while [ "$index" -lt "$count" ]; do
+    kind="$(pb_json_type "$path/$index/$member" "$MANIFEST" || true)"
+    [ -n "$kind" ] && [ "${type:-$kind}" = "$kind" ] || missing="$missing ${path#/}/$index"
+    index=$((index + 1))
+  done
+  if [ -n "$missing" ]; then
+    v_row "$check" fail "entries without ${type:+the $type }$member:$missing"
+  else
+    v_row "$check" ok "$count entries, each with $member"
+  fi
+}
+
+## @description  Verifies the schema and data types of the manifest version set, images, tables,
+##               quiet-host tags, sizing metadata, and anomaly records.
+## @return       Returns exit code 0.
+v_types() {
+  if v_is /versions object; then
+    v_row versions ok "versions is an object"
+  else
+    v_row versions fail "versions is absent or not an object"
+  fi
+  v_members /images images image_id string
+  v_members /tables tables update_cache_frequency string
+  if v_is /quiet_host/tags array; then
+    v_row quiet_host ok "quiet_host.tags holds $(v_get /quiet_host/tags) tags"
+  else
+    v_row quiet_host fail "quiet_host.tags is absent or not an array"
+  fi
+  v_sizing
+  v_anomaly
+}
+
+# Requires the manifest sizing member to be null when cluster/sizing.tsv is absent from the bundle,
+# or else a complete sizing object whose recorded digest matches the computed digest of that file.
+## @description  Validates the manifest sizing member and verifies its digest against the bundle.
+## @return       Returns exit code 0.
+v_sizing() {
+  local file="$BUNDLE_RUN/cluster/sizing.tsv" key missing="" digest want
+  case "$(pb_json_type /sizing "$MANIFEST" || true):$([ -f "$file" ] && printf file)" in
+  null:)
+    v_row sizing ok "sizing is null: the bundle holds no cluster/sizing.tsv"
+    return 0
+    ;;
+  object:file) ;;
+  object:)
+    v_row sizing fail "sizing is an object, but cluster/sizing.tsv is absent"
+    return 0
+    ;;
+  *)
+    v_row sizing fail "sizing is absent, or neither null nor an object"
+    return 0
+    ;;
+  esac
+  for key in table:string backend:string mem_mib:number overrides:array digest:string; do
+    v_is "/sizing/${key%%:*}" "${key#*:}" || missing="$missing ${key%%:*}"
+  done
+  if [ -n "$missing" ]; then
+    v_row sizing fail "sizing lacks:$missing"
+    return 0
+  fi
+  digest="$(v_get /sizing/digest)"
+  want="$(px_sizing_digest "$file" 2>/dev/null || true)"
+  if [ "$digest" != "$want" ]; then
+    v_row sizing fail "sizing.digest '$digest' is not $want, the digest of cluster/sizing.tsv"
+  else
+    v_row sizing ok "sizing $(v_get /sizing/table) $(v_get /sizing/backend)," \
+      "$(v_get /sizing/mem_mib) MiB, digest $digest"
+  fi
+}
+
+# The anomaly member must be either null or a structured object containing aborted, abort_ms, and
+# at least one instance entry recording its role, index, change, restart counts, and termination
+# evidence.
+## @description  Validates the manifest anomaly member and its per-instance failure evidence.
+## @return       Returns exit code 0.
+v_anomaly() {
+  local key missing="" count index=0
+  case "$(pb_json_type /anomaly "$MANIFEST" || true)" in
+  null)
+    v_row anomaly ok "anomaly is null"
+    return 0
+    ;;
+  object) ;;
+  *)
+    v_row anomaly fail "anomaly is absent, or neither null nor an object"
+    return 0
+    ;;
+  esac
+  v_is /anomaly/aborted boolean || missing="$missing aborted"
+  [ -n "$(pb_json_type /anomaly/abort_ms "$MANIFEST" || true)" ] || missing="$missing abort_ms"
+  count=0
+  if v_is /anomaly/instances array; then
+    count="$(v_get /anomaly/instances)"
+  fi
+  [ "$count" -gt 0 ] || missing="$missing instances"
+  while [ "$index" -lt "$count" ]; do
+    for key in role index change restarts_before restarts_after termination_reason exit_code \
+      oom; do
+      [ -n "$(pb_json_type "/anomaly/instances/$index/$key" "$MANIFEST" || true)" ] ||
+        missing="$missing instances/$index/$key"
+    done
+    index=$((index + 1))
+  done
+  if [ -n "$missing" ]; then
+    v_row anomaly fail "anomaly lacks:$missing"
+  else
+    v_row anomaly ok "anomaly of $count instances, the first" \
+      "$(v_get /anomaly/instances/0/role)/$(v_get /anomaly/instances/0/index):" \
+      "$(v_get /anomaly/instances/0/change)"
+  fi
+}
+
+# Steady-state validation verifies that the manifest records at least one closed steady@ entry and
+# that each of the five steady-state metric values falls inside the window of its anchor.
+## @description  Validates the steady windows to ensure at least one closed steady@ entry exists and
+##               all five steady-state values fall inside their anchor window.
+## @return       Returns exit code 0.
+v_steady() {
+  local count index=0 closed=0 anchor start end key base kind from to bad
+  if ! v_is /steady array; then
+    v_row steady fail "steady is absent or not an array"
+    return 0
+  fi
+  count="$(v_get /steady)"
+  while [ "$index" -lt "$count" ]; do
+    anchor="$(v_get "/steady/$index/anchor")"
+    start="$(v_get "/steady/$index/start_ms")"
+    end="$(v_get "/steady/$index/end_ms")"
+    bad=""
+    # A valid steady-state anchor pairs a steady@ name with integer start and end timestamps in
+    # epoch ms such that the end does not precede the start. Each defect is diagnosed on its own.
+    case "$anchor" in
+    steady@?*) ;;
+    '') bad="the entry lacks the name of its steady@ anchor" ;;
+    *) bad="the anchor '$anchor' is not a steady@ anchor" ;;
+    esac
+    for kind in start_ms:"$start" end_ms:"$end"; do
+      [ -z "$bad" ] || break
+      if [ -z "$(pb_json_type "/steady/$index/${kind%%:*}" "$MANIFEST" || true)" ]; then
+        bad="$anchor lacks ${kind%%:*}"
+      elif ! [[ ${kind#*:} =~ $PX_RE_INT ]]; then
+        bad="$anchor has no integer ${kind%%:*}: the window is not closed"
+      fi
+    done
+    if [ -z "$bad" ] && [ "$end" -lt "$start" ]; then
+      bad="$anchor ends at $end, before its start at $start"
+    fi
+    if [ -n "$bad" ]; then
+      v_row steady fail "steady/$index: $bad"
+      index=$((index + 1))
+      continue
+    fi
+    closed=$((closed + 1))
+    for key in $PB_STEADY_KEYS; do
+      base="/steady/$index/metrics/$key"
+      kind="$(pb_json_type "$base" "$MANIFEST" || true)"
+      case "$kind" in
+      null) continue ;;
+      object) ;;
+      '')
+        v_row steady fail "$anchor lacks the steady-state key $key"
+        continue
+        ;;
+      *)
+        v_row steady fail "$anchor: $key is a $kind, not null or an object"
+        continue
+        ;;
+      esac
+      from="$(v_get "$base/start_ms")"
+      to="$(v_get "$base/end_ms")"
+      if ! v_is "$base/value" number || ! [[ $from =~ $PX_RE_INT ]] ||
+        ! [[ $to =~ $PX_RE_INT ]]; then
+        v_row steady fail "$anchor: $key needs a number value and a whole start_ms and end_ms"
+      elif [ "$from" -lt "$start" ] || [ "$to" -gt "$end" ]; then
+        v_row steady fail "$anchor: $key covers $from to $to, outside the window $start to $end"
+      fi
+    done
+    index=$((index + 1))
+  done
+  if [ "$closed" = 0 ]; then
+    v_row steady fail "no closed steady@ window: a base run carries at least one"
+  else
+    v_row steady ok "$closed closed steady@ windows"
+  fi
+}
+
+## @description  Records a skip row for every validation check that depends on the manifest when
+##               manifest.json is absent or unreadable.
+## @return       Returns exit code 0.
+v_no_manifest() {
+  local check
+  for check in format id class backend versions images tables quiet_host sizing anomaly steady \
+    disruptions stages; do
+    v_row "$check" skip "no readable manifest"
+  done
+}
+
+## @description  Audits the artifact inventory of the bundle, recording a missing required path as
+##               a failure and an absent optional path as a skip.
+## @return       Returns exit code 0.
+v_paths() {
+  local path status required reason
+  while IFS="$PB_US" read -r path status required reason; do
+    [ -n "$path" ] || continue
+    case "$status" in
+    present) v_row path ok "$path" ;;
+    missing) v_row path fail "$path is absent, $reason" ;;
+    unavailable) v_row path skip "$path is unavailable: $reason" ;;
+    *)
+      [ "$reason" != absent ] || reason=""
+      v_row path skip "$path is absent${reason:+: $reason}"
+      ;;
+    esac
+  done <<EOF
+$(pb_artifact_rows "$BUNDLE_RUN" | tr '\t' "$PB_US")
+EOF
+}
+
+## @description  Validates the describe document for the driver of the bundle using
+##               pb_describe_load.
+## @return       Returns exit code 0.
+v_describe() {
+  local driver file why status=0
+  driver="$(pb_bundle_driver "$BUNDLE_RUN")"
+  if [ -z "$driver" ]; then
+    v_row describe skip "the run names no driver"
+    return 0
+  fi
+  file="$BUNDLE_RUN/drivers/$driver/describe.json"
+  why="$(pb_describe_load "$file" 2>&1 || exit "$?")" || status=$?
+  if [ "$status" = 0 ]; then
+    v_row describe ok "drivers/$driver/describe.json is accepted"
+  else
+    v_row describe fail "drivers/$driver/describe.json is refused: $why"
+  fi
+}
+
+# Each of the two metric exports must start with one header line, and every data row must contain
+# ten fields holding a known class, a numeric value, the run class from the manifest, and a
+# contamination field.
+## @description  Validates every row of the two metric exports against the manifest run class
+##               (run class).
+## @return       Returns exit code 0.
+v_metrics() {
+  local class=$1 name file bad header
+  header="$(printf '%s\n' "$PB_METRIC_FIELDS" | tr ' ' '\t')"
+  for name in timeline aggregate; do
+    file="$BUNDLE_RUN/metrics/$name.tsv"
+    if [ ! -f "$file" ]; then
+      v_row "metrics.$name" skip "metrics/$name.tsv is absent, see its path row"
+      continue
+    fi
+    bad="$(awk -F '\t' -v header="$header" -v classes="$PB_METRIC_CLASSES" -v rc="$class" '
+      BEGIN { n = split(classes, c, " "); for (i = 1; i <= n; i++) cls[c[i]] = 1 }
+      NR == 1 { if ($0 != header) { bad++; first = "line 1 is not the header" }; next }
+      {
+        why = ""
+        if (NF != 10) why = NF " fields"
+        else if (!($6 in cls)) why = "class \"" $6 "\""
+        else if ($7 !~ /^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/) why = "value \"" $7 "\""
+        else if ($9 != rc) why = "run class \"" $9 "\", the manifest says \"" rc "\""
+        else if ($10 == "") why = "no contamination field, which is none when clean"
+        if (why != "") { bad++; if (first == "") first = "line " NR ": " why }
+      }
+      END { if (bad) print bad " bad rows, first " first }' "$file")"
+    if [ -n "$bad" ]; then
+      v_row "metrics.$name" fail "metrics/$name.tsv: $bad"
+    else
+      v_row "metrics.$name" ok "metrics/$name.tsv rows are well formed"
+    fi
+  done
+}
+
+## @description  Validates every row of verdicts.tsv to confirm that each entry carries a severity
+##               from the lattice and a known class.
+## @return       Returns exit code 0.
+v_verdicts() {
+  local file="$BUNDLE_RUN/verdicts.tsv" bad
+  if [ ! -f "$file" ]; then
+    v_row verdicts skip "verdicts.tsv is absent, see its path row"
+    return 0
+  fi
+  bad="$(awk -F '\t' -v severities="$SX_SEVERITIES" -v classes="$SX_CLASSES" '
+    BEGIN {
+      n = split(severities, s, " "); for (i = 1; i <= n; i++) sev[s[i]] = 1
+      n = split(classes, c, " "); for (i = 1; i <= n; i++) cls[c[i]] = 1
+    }
+    $0 == "" { next }
+    {
+      why = ""
+      if (NF < 5) why = NF " fields"
+      else if (!($2 in sev)) why = "severity \"" $2 "\""
+      else if (!($3 in cls)) why = "class \"" $3 "\""
+      if (why != "") { bad++; if (first == "") first = "line " NR ": " why }
+    }
+    END { if (bad) print bad " bad rows, first " first }' "$file")"
+  if [ -n "$bad" ]; then
+    v_row verdicts fail "verdicts.tsv: $bad"
+  else
+    v_row verdicts ok "verdicts.tsv rows carry a known severity and class"
+  fi
+}
+
+## @description  Validates that each row of the collector index metrics/index.tsv has five fields, a
+##               known collector, an ok, skip, or fail status, and for ok a relative bundle path.
+## @return       Returns exit code 0.
+v_collectors() {
+  local file="$BUNDLE_RUN/metrics/index.tsv" bad
+  if [ ! -f "$file" ]; then
+    v_row collectors skip "metrics/index.tsv is absent: no collector ran"
+    return 0
+  fi
+  bad="$(awk -F '\t' -v names=" $PB_COLLECTORS " '
+    $0 == "" { next }
+    {
+      why = ""
+      if (NF != 5) why = NF " fields"
+      else if ($1 == "" || index(names, " " $1 " ") == 0) why = "collector \"" $1 "\""
+      else if ($3 !~ /^(ok|skip|fail)$/) why = "status \"" $3 "\""
+      else if ($3 == "ok" && ($4 == "" || $4 ~ /^\// || $4 ~ /\.\./)) why = "file \"" $4 "\""
+      if (why != "") { bad++; if (first == "") first = "line " NR ": " why }
+    }
+    END { if (bad) print bad " bad rows, first " first }' "$file")"
+  if [ -n "$bad" ]; then
+    v_row collectors fail "metrics/index.tsv: $bad"
+  else
+    v_row collectors ok "metrics/index.tsv rows name a collector, a status and their files"
+  fi
+}
+
+## @description  Executes every validation check specified in docs/bundle-format.md, section
+##               "Validation", against the bundle.
+## @return       Writes the check rows to stdout. Exits 0 when no check failed, or 1 otherwise.
+bundle_validate() {
+  local class
+  if v_manifest; then
+    v_identity
+    v_types
+    v_steady
+    v_members /disruptions disruptions mttr_seconds ""
+    v_members /stages stages end_ms number
+    class="$(v_get /run/class)"
+  else
+    v_no_manifest
+    class="$(pb_record_rows run "$BUNDLE_RUN/run-record.tsv" |
+      awk -F '\t' '{ c = $2 } END { print c }')"
+  fi
+  v_paths
+  v_describe
+  v_metrics "$class"
+  v_verdicts
+  v_collectors
+  [ "$FAILED" = 0 ] || return "$PX_EXIT_FAIL"
+}
+
+# ---------------------------------------------------------------------------
+# Aggregate metric queries
+# ---------------------------------------------------------------------------
+
+## @description  Emits the awk definitions for glob() and anyglob(s), which returns true when s
+##               matches any newline-delimited shell glob pattern in BUNDLE_GLOBS.
+## @return       Writes the awk function definitions to standard output and exits with code 0.
+bundle_globs_awk() {
+  px_awk_glob
+  printf '%s\n' 'function anyglob(s,   i) {
+  if (!ng) {
+    ng = split(ENVIRON["BUNDLE_GLOBS"], globs, "\n")
+    for (i = 1; i <= ng; i++) globs[i] = glob(globs[i])
+  }
+  for (i = 1; i <= ng; i++) if (s ~ globs[i]) return 1
+  return 0
+}'
+}
+
+# The aggregate metric export retains a single effective value for each unique combination of
+# source, anchor, and key, where later records supersede earlier ones; each matching metric is
+# emitted once in the positional order of its first appearance.
+## @description  Emits the aggregate metrics (anchor, key, value, unit) whose anchor matches the
+##               target anchor glob and whose key matches any key glob (anchor glob, key glob...).
+## @return       Writes the matching rows to stdout and exits 0, or exits 6 when no row matches.
+bundle_metrics() {
+  local file="$BUNDLE_RUN/metrics/aggregate.tsv" anchor=$1
+  shift
+  [ -f "$file" ] && [ "$(grep -c . "$file")" -gt 1 ] ||
+    px_die "$PX_EXIT_NO_OBJECT" "$BUNDLE_RUN holds no aggregate metrics"
+  METRIC_ANCHOR=$anchor BUNDLE_GLOBS="$(printf '%s\n' "$@")" awk -F '\t' -v OFS='\t' \
+    "$(bundle_globs_awk)"'
+    BEGIN { ra = glob(ENVIRON["METRIC_ANCHOR"]) }
+    FNR > 1 && $4 ~ ra && anyglob($5) {
+      k = $3 OFS $4 OFS $5
+      if (!(k in row)) order[++n] = k
+      row[k] = $4 OFS $5 OFS $7 OFS $8 }
+    END { for (i = 1; i <= n; i++) print row[order[i]]; exit !n }' "$file" ||
+    px_die "$PX_EXIT_NO_OBJECT" "no metric of $BUNDLE_RUN matches $anchor $*"
+}
+
+# ---------------------------------------------------------------------------
+# Effective verdict queries
+# ---------------------------------------------------------------------------
+
+# The report generator px-report writes report/verdicts.tsv with a header line followed by the
+# check, severity, class, source, detail, and written columns, where severity records the effective
+# severity and written preserves the raw severity from the verdict stream.
+## @description  Emits the effective verdicts (check, severity, class, detail) from
+##               report/verdicts.tsv whose check name matches any supplied glob (check glob...).
+## @return       Writes matching rows to stdout and exits 0, or exits 6 without a report or match.
+bundle_verdicts() {
+  local file="$BUNDLE_RUN/report/verdicts.tsv"
+  [ -f "$file" ] || px_die "$PX_EXIT_NO_OBJECT" "$BUNDLE_RUN holds no report: run px-report"
+  BUNDLE_GLOBS="$(printf '%s\n' "$@")" awk -F '\t' -v OFS='\t' "$(bundle_globs_awk)"'
+    FNR > 1 && anyglob($1) { print $1, $2, $3, $5; n++ }
+    END { exit !n }' "$file" ||
+    px_die "$PX_EXIT_NO_OBJECT" "no verdict of $BUNDLE_RUN matches $*"
+}
+
+# ---------------------------------------------------------------------------
+# Replicate set analysis
+# ---------------------------------------------------------------------------
+
+# Because a replicate set is a directory of replicate bundles rather than an individual run bundle,
+# a slash-free operand matching the run id grammar is rejected instead of resolving to runs/<id>.
+# The analyzer ingests each set from a staging directory inside the analysis working directory and
+# evaluates its replicates in name order. Each fleet replicate is staged as a directory linking the
+# harness manifest alongside the drivers directory of its controller bundle so that the analyzer
+# reads the causes, result, and sizing recorded by px-run; any other replicate links to itself.
+## @description  Executes the Pherf analyzer from the build record over one or two sets (set [set])
+##               in a new $PX_OUT/analysis directory and emits its verdicts and a result row.
+## @return       Exits 0, 1 on a FAIL verdict or fault, 2 on a rejected set, or 6 without a record.
+bundle_analyze() {
+  local root set name names="" record rows java cp id dir rep link ctl code=0 status severity
+  local report
+  local -a sets=() staged=()
+  for set in "$@"; do
+    case "$set" in
+    */*) ;;
+    *)
+      ! pb_bundle_operand "$set" ||
+        px_die "$PX_EXIT_USAGE" "$set: a SET is a directory path; give a relative one as ./NAME"
+      ;;
+    esac
+    set="$(pb_bundle_resolve "$set")" || exit "$?"
+    name=${set##*/}
+    case "$PX_NL$names" in
+    *"$PX_NL$name$PX_NL"*) px_die "$PX_EXIT_USAGE" "two SETs share the name $name" ;;
+    esac
+    names="$names$name$PX_NL"
+    sets+=("$set")
+  done
+  root="$(px_out_root)" || exit "$?"
+  record="$root/build/phoenix/build.tsv"
+  [ -f "$record" ] || px_die "$PX_EXIT_NO_OBJECT" "no build record: run px-cluster build"
+  rows="$(cat "$record")" || px_die "$PX_EXIT_FAIL" "cannot read $record"
+  if ! java="$(px_tsv_get java_home "$rows")/bin/java" ||
+    ! cp="$(px_tsv_get pherf_classpath "$rows")"; then
+    px_die "$PX_EXIT_NO_OBJECT" "$record lacks java_home or pherf_classpath: run px-cluster build"
+  fi
+  if px_is_dry_run; then
+    id="$(px_run_id)"
+    dir="$root/analysis/$id"
+  else
+    dir="$(px_run_dir analysis)" || exit "$?"
+    id=${dir##*/}
+  fi
+  for set in "${sets[@]}"; do
+    staged+=("$dir/sets/${set##*/}")
+  done
+  px_debug "analyze ${sets[*]} in $dir"
+  if px_is_dry_run; then
+    px_plan analyze "$java" -analyze "${staged[@]}" -label "$id"
+    px_plan write "$dir"
+    exit "$PX_EXIT_OK"
+  fi
+  for set in "${sets[@]}"; do
+    mkdir -p "$dir/sets/${set##*/}" || px_die "$PX_EXIT_FAIL" "cannot create $dir/sets"
+    for rep in "$set"/*/; do
+      [ -d "$rep" ] || continue
+      rep=${rep%/}
+      link="$dir/sets/${set##*/}/${rep##*/}"
+      ctl="$rep/drivers/pherf-distributed/controller"
+      if [ -f "$ctl/manifest.json" ]; then
+        mkdir "$link" && ln -s "$rep/manifest.json" "$link/manifest.json" &&
+          ln -s "$ctl/drivers" "$link/drivers"
+      else
+        ln -s "$rep" "$link"
+      fi || px_die "$PX_EXIT_FAIL" "cannot stage $rep in $dir/sets"
+    done
+  done
+  (cd "$dir" && exec "$java" -cp "$cp" org.apache.phoenix.pherf.Pherf -analyze "${staged[@]}" \
+    -label "$id") </dev/null >"$dir/analyze.out" 2>"$dir/analyze.log" || code=$?
+  case "$code" in
+  0) status=0 ;;
+  1 | 66) status=$PX_EXIT_USAGE ;;
+  *) status=$PX_EXIT_FAIL ;;
+  esac
+  report="$dir/RESULTS/ANALYSIS_$id.json"
+  severity=""
+  if [ -f "$report" ]; then
+    severity="$(pb_json_get /result "$(pb_json_flat "$report" 2>/dev/null)" || true)"
+  else
+    report=$dir
+  fi
+  grep "^pherf\.analysis\." "$dir/analyze.out" || true
+  px_result_row "${severity:-ERROR}" "$status" "$report"
+  if [ "$code" != 0 ]; then
+    grep ERROR "$dir/analyze.log" >&2 || true
+    px_error "the analyzer exited $code, its log is $dir/analyze.log"
+  fi
+  exit "$status"
+}
+
+# ---------------------------------------------------------------------------
+# Arguments
+# ---------------------------------------------------------------------------
+
+px_cli_parse "$@"
+px_config_load -- ${PX_CLI_FILES[@]+"${PX_CLI_FILES[@]}"}
+
+BUNDLE_OPERANDS=(${PX_CLI_ARGS[@]+"${PX_CLI_ARGS[@]}"})
+[ "$PX_CLI_SUB" != analyze ] || bundle_analyze "${BUNDLE_OPERANDS[@]}"
+
+# When invoking the metrics or verdicts subcommands, an initial operand that matches the run id
+# grammar or contains a / designates the target BUNDLE, whereas any other initial operand is
+# treated as the first filter glob and evaluated against the newest completed bundle.
+if { [ "$PX_CLI_SUB" != metrics ] && [ "$PX_CLI_SUB" != verdicts ]; } ||
+  pb_bundle_operand "${BUNDLE_OPERANDS[0]:-}"; then
+  BUNDLE_RUN=${BUNDLE_OPERANDS[0]:-}
+  BUNDLE_OPERANDS=(${BUNDLE_OPERANDS[@]+"${BUNDLE_OPERANDS[@]:1}"})
+fi
+[ "${#BUNDLE_OPERANDS[@]}" -gt 0 ] || BUNDLE_OPERANDS=('*')
+if [ -n "$BUNDLE_RUN" ]; then
+  BUNDLE_RUN="$(pb_bundle_resolve "$BUNDLE_RUN")" || exit "$?"
+else
+  BUNDLE_RUN="$(pb_bundle_newest)" || exit "$?"
+fi
+
+if [ "$PX_CLI_SUB" = metrics ]; then
+  [ "${#BUNDLE_OPERANDS[@]}" -gt 1 ] || BUNDLE_OPERANDS+=('*')
+  px_debug "metrics $BUNDLE_RUN ${BUNDLE_OPERANDS[*]}"
+  px_plan read "$BUNDLE_RUN/metrics/aggregate.tsv" && exit "$PX_EXIT_OK"
+  bundle_metrics "${BUNDLE_OPERANDS[@]}"
+  exit 0
+fi
+
+if [ "$PX_CLI_SUB" = verdicts ]; then
+  px_debug "verdicts $BUNDLE_RUN ${BUNDLE_OPERANDS[*]}"
+  px_plan read "$BUNDLE_RUN/report/verdicts.tsv" && exit "$PX_EXIT_OK"
+  bundle_verdicts "${BUNDLE_OPERANDS[@]}"
+  exit 0
+fi
+
+if [ "$PX_CLI_SUB" = write ]; then
+  px_debug "write $BUNDLE_RUN"
+  px_plan write "$BUNDLE_RUN/manifest.json" && exit "$PX_EXIT_OK"
+  WRITE_STATUS=0
+  pb_manifest_write "$BUNDLE_RUN" || WRITE_STATUS=$?
+  [ "$WRITE_STATUS" = 0 ] || px_die "$WRITE_STATUS" "cannot write $BUNDLE_RUN/manifest.json"
+  px_info "wrote $BUNDLE_RUN/manifest.json"
+  exit 0
+fi
+
+px_debug "validate $BUNDLE_RUN"
+px_plan validate "$BUNDLE_RUN" && exit "$PX_EXIT_OK"
+VALIDATE_STATUS=0
+bundle_validate || VALIDATE_STATUS=$?
+px_result_close "$VALIDATE_STATUS" "$BUNDLE_RUN" ||
+  px_error "the bundle $BUNDLE_RUN fails $FAILED checks"
+exit "$VALIDATE_STATUS"

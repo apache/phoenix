@@ -1,0 +1,1642 @@
+#!/usr/bin/env bash
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Cluster lifecycle CLI for image building, provisioning, scaling, teardown, log streaming,
+# inspection, and fault injection. Binds a substrate backend, resolves the cluster scope, and
+# dispatches operations through the substrate contract.
+#
+# Design invariants:
+#   1. Runtime, role, sizing, and port agnostic: all cluster operations go through the substrate
+#      contract so one front end drives every backend. Any contract operation the bound backend
+#      does not support returns exit code 5, which this command propagates directly.
+#   2. Scope IDs belong to the backend. This command saves the ID returned by sb_scope_create in
+#      the scope record file and recovers it via sb_scope_resolve; higher layers never forge IDs.
+#   3. The config subcommand makes no backend calls, keeping config inspection isolated from the
+#      container runtime.
+#
+# Fault-injection verbs log a planned-action entry before running so px-run health checks do not
+# flag intentional kills, signals, restarts, or scaling as anomalies. Role-group transitions learn
+# their member roles from the backend response and log planned-action rows right after it returns.
+#
+# Each command tears down only the resources it provisioned. A failed up tears its cluster down by
+# default to free host memory; PX_TEARDOWN=0 or --keep leaves the deployment in place for
+# inspection. Once up succeeds, the cluster remains running until removed with px-cluster down,
+# which is idempotent.
+#
+# up saves a cluster record with the bring-up configuration, and later commands targeting that
+# cluster load that record as a configuration stage. scale updates the recorded instance count in
+# place, and down removes the record.
+#
+# While a cluster is running, two host safeguards run alongside it: a sleep inhibitor keeps the
+# host awake, and the health monitor (px-tool monitor) tears the cluster down if available host
+# memory drops below the floor. up starts both safeguards, and every teardown path stops them.
+#
+# matrix runs a single test suite across multiple version sets. Each version set is defined by a
+# configuration file, and each lifecycle phase (build, bring-up, suite run, teardown) runs as a
+# child command that loads that file so parent-resolved settings cannot mask the version set.
+# matrix tears down each set's cluster on completion or signal.
+
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=SCRIPTDIR/../lib/common.sh
+. "$SELF/../lib/common.sh"
+# Contract also sources common.sh; both have load guards, so sourcing both makes dependencies
+# explicit without loading twice.
+# shellcheck source=SCRIPTDIR/../lib/backend/contract.sh
+. "$SELF/../lib/backend/contract.sh"
+# The push subcommand reads the manifest of a bundle through the bundle library.
+# shellcheck source=SCRIPTDIR/../lib/bundle.sh
+. "$SELF/../lib/bundle.sh"
+# The matrix subcommand ranks the session severities of its version sets on the suite severity
+# lattice.
+# shellcheck source=SCRIPTDIR/../suites/lib/common.sh
+. "$SELF/../suites/lib/common.sh"
+
+set -euo pipefail
+
+# Omit px_trap_enable here. Its ERR trap requires set -E, which propagates into command
+# substitutions and would fire on expected non-zero statuses (6 missing object, 3 preflight
+# refusal, 4 timeout, and config loader probes). set -e still aborts on unguarded failures.
+
+# Token grammar for operator-supplied role, group, port, and signal identifiers; cluster names are
+# validated separately against SB_CLUSTER_RE from the substrate contract.
+PC_NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]*$'
+
+# Registered subcommands for membership validation and dispatch.
+PC_SUBCOMMANDS="build render up down status ready config logs exec scale group kill signal
+restart endpoint matrix"
+
+# Holds the scope identifier of an in-progress cluster bring-up so the exit hook can tear it down.
+PC_UP_SCOPE=""
+PC_ARGS=()
+# Additional configuration files supplied via --config, which each version set in a matrix run reads
+# after its own version set file.
+PC_FILES=()
+
+## @description  Prints top-level invocation usage text, which px_usage_error displays on a global
+##               usage error.
+## @return       Writes the usage text to stdout and exits with 0.
+usage() {
+  cat <<'EOF'
+Usage: px-cluster [global option...] <subcommand> [argument...]
+
+Provisions, inspects and removes one harness cluster through the substrate
+contract. It selects a backend and calls that backend's implementation.
+
+Global options. They come before the subcommand.
+  -h, --help             print this text and exit 0
+  -v, --verbose          report debug detail on stderr
+  -n, --dry-run          report the planned contract calls and change nothing
+      --keep             keep data and state for a diagnosis
+      --strict           refuse a name that lib/varnames.txt does not declare
+      --backend NAME     backend to bind, default compose
+      --cluster ID       cluster name, default from the configuration
+      --class NAME       run class, validation or measurement: it selects the
+                         defaults of env/class-NAME.env
+      --config FILE      extra configuration file, strongest file stage,
+                         repeatable
+  -e, --set NAME=VALUE   set one configuration value, repeatable
+
+Subcommands.
+  build                  build the Phoenix jars and the image of the configuration
+  render [OPTION...]     render the deployment directory of the run class
+  up [DIR]               preflight and provision a deployment, then wait for
+                         ready. With no DIR it renders the run class first
+  down                   tear the cluster down and remove its scope
+  status                 report the instance inventory and role group state
+  ready                  wait for readiness
+  config                 report the resolved configuration and each origin
+  logs ROLE INDEX        stream the log of one instance
+  exec ROLE INDEX -- CMD run one command in an instance
+  scale ROLE COUNT       change the instance count of one scaled role
+  group ACTION GROUP     start, stop or report one role group
+  kill ROLE INDEX        terminate one instance abruptly
+  signal ROLE INDEX SIG  deliver one signal to an instance
+  restart ROLE INDEX     drain, restart and rebalance one instance
+  endpoint ROLE INDEX P  report the host address of one named port
+  matrix SUITE FILE...   run SUITE against each version set FILE: build, stage,
+                         up, run and down for each one
+
+Run 'px-cluster <subcommand> --help' for the options of that subcommand.
+
+Exit codes: 0 ok, 1 failure, 2 usage, 3 cluster anomaly, 4 timeout,
+5 unsupported, 6 no such object. The exec subcommand passes the status of
+its command through.
+EOF
+}
+
+## @description  Prints the invocation syntax and option reference for a single subcommand.
+## @return       Writes the usage text to stdout and exits with 0.
+pc_sub_usage() {
+  case "${1:-}" in
+  build) cat <<'EOF'
+Usage: px-cluster [--config FILE] [-e NAME=VALUE] build
+  Builds the image PX_IMAGE_TAG: scripts/build-phoenix.sh builds the
+  Phoenix jars of this tree, scripts/build-jhiccup.sh builds jHiccup when
+  PX_DIST_ARTIFACTS lists jhiccup, then scripts/stage-artifacts.sh stages
+  the pinned distributions and the tools and builds the image through the
+  backend. Each step reads the configuration files and values of this
+  command.
+EOF
+    ;;
+  render) cat <<'EOF'
+Usage: px-cluster [--class NAME] [--config FILE] render [OPTION...]
+  Renders the deployment directory of the cluster from the run class and
+  the configuration, by default into $PX_OUT/deploy/<cluster>, and writes
+  its path. It calls the generator of the backend and passes each OPTION
+  on: -e NAME=VALUE (for example -e PX_RS_COUNT=3), --out DIR, --check and
+  the others that the generator lists. It makes no backend call. It refuses
+  to replace the deployment directory of a cluster that is up, exit 2.
+EOF
+    ;;
+  up) cat <<'EOF'
+Usage: px-cluster up [--timeout S] [--ready-timeout S] [--no-wait] [DIR]
+  DIR is the rendered deployment directory, default PX_DEPLOYMENT_DIR. With
+  neither, a run class (--class or PX_RUN_CLASS) renders the deployment
+  first, so a class and a topology file (--config FILE) are enough. A
+  cluster of the same name that is up refuses that render, exit 2.
+  The host preflight runs before the cluster is created: a deployment that
+  the engine cannot hold is refused with the arithmetic, exit 3.
+  The image PX_IMAGE_TAG must exist first: scripts/build-phoenix.sh builds
+  the Phoenix jars, scripts/build-jhiccup.sh builds jHiccup, then
+  scripts/stage-artifacts.sh builds the image, and px-cluster build runs
+  them. An image that the host does not hold refuses
+  the bring-up before the preflight, exit 2, with those two commands.
+  --timeout S        provision timeout, default PX_TIMEOUT_PROVISION
+  --ready-timeout S  readiness timeout, default PX_TIMEOUT_READY
+  --no-wait          create the instances and do not wait for readiness
+  While the cluster is up, a sleep inhibitor holds the host awake and the
+  health monitor (px-tool monitor) samples its memory; px-cluster down
+  stops both. A start that fails or is interrupted tears the cluster down,
+  unless PX_TEARDOWN is 0 or --keep is given. A preflight exits 1 when the
+  engine does not answer and 5 when it refuses the client.
+EOF
+    ;;
+  down) cat <<'EOF'
+Usage: px-cluster down [--keep]
+  --keep  keep the data, the state and the scope for a diagnosis
+EOF
+    ;;
+  status) cat <<'EOF'
+Usage: px-cluster status [--group NAME] [ROLE [INDEX]]
+  ROLE and INDEX narrow the inventory to one role or one instance.
+  --group NAME  also report this role group, repeatable. A group name comes
+                from the rendered deployment.
+EOF
+    ;;
+  ready) cat <<'EOF'
+Usage: px-cluster ready [--timeout S] [ROLE...]
+  With no role it waits for every instance in the scope.
+  --timeout S  readiness timeout, default PX_TIMEOUT_READY
+  Exit 0 all ready, 3 an instance terminated while waiting, 4 timeout.
+EOF
+    ;;
+  config) cat <<'EOF'
+Usage: px-cluster config
+  Writes one row per resolved value: name, value and origin, tab separated,
+  sorted by name. It makes no backend call.
+EOF
+    ;;
+  logs) cat <<'EOF'
+Usage: px-cluster logs ROLE INDEX [--since S] [--previous] [-f|--follow]
+  --since S   report only the last S seconds
+  --previous  read the log of the instance before an unplanned restart
+  --follow    keep the stream open
+EOF
+    ;;
+  exec) cat <<'EOF'
+Usage: px-cluster exec ROLE INDEX [--timeout S] -- COMMAND [ARGUMENT...]
+  --timeout S  command timeout, default PX_TIMEOUT_EXEC
+  The status of the command passes through. 124 means the timeout expired,
+  125 the command could not start, 126 not executable, 127 not found.
+EOF
+    ;;
+  scale) cat <<'EOF'
+Usage: px-cluster [--class NAME] [--config FILE] scale ROLE COUNT [--timeout S]
+  COUNT is 1 to 9, the parity limit both backends keep. The deployment of
+  the cluster is rendered again with the new count, and only the instances
+  that the count adds or removes start or stop. Give the --class, --config
+  and -e values of the bring-up: a render that changes another instance is
+  refused, exit 2. The memory check runs on the new render first, exit 3.
+  --timeout S  scale timeout, default PX_TIMEOUT_SCALE
+EOF
+    ;;
+  group) cat <<'EOF'
+Usage: px-cluster group <start|stop|status> GROUP [--timeout S]
+  start   start a stopped group and wait for its readiness
+  stop    stop every instance of the group and keep its state
+  status  report running against desired
+  --timeout S  group timeout, default PX_TIMEOUT_GROUP
+  A start re-runs the memory check before it starts anything.
+EOF
+    ;;
+  kill) cat <<'EOF'
+Usage: px-cluster kill ROLE INDEX [--mode hard|delete]
+  hard    stop the process with no graceful shutdown, keep the instance
+  delete  remove the instance object, default hard
+  The action is recorded as planned, so px-run does not read it as an
+  unplanned change.
+EOF
+    ;;
+  signal) cat <<'EOF'
+Usage: px-cluster signal ROLE INDEX SIGNAL
+  SIGNAL is a name, for example QUIT for a thread dump, STOP and CONT for a
+  pause, TERM for a graceful shutdown. The action is recorded as planned.
+EOF
+    ;;
+  restart) cat <<'EOF'
+Usage: px-cluster restart ROLE INDEX [--drain-timeout S] [--ready-timeout S]
+  Drains the hosted regions, restarts the instance, waits for readiness and
+  rebalances. An exited instance starts with no drain, no stop and no
+  rebalance. The action is recorded as planned.
+  --drain-timeout S  drain timeout, default PX_TIMEOUT_DRAIN
+  --ready-timeout S  readiness timeout, default PX_TIMEOUT_READY
+EOF
+    ;;
+  endpoint) cat <<'EOF'
+Usage: px-cluster endpoint ROLE INDEX PORT_NAME [--release]
+  Writes one row: host and port, tab separated. The host is on the loopback
+  interface.
+  --release  release this endpoint instead of discovering it
+EOF
+    ;;
+  matrix) cat <<'EOF'
+Usage: px-cluster [--class NAME] [--config FILE] matrix SUITE FILE...
+  Runs the suite SUITE against each version set in order. A version set is a
+  configuration FILE that selects the HBase profile, the HBase and the Hadoop
+  release and the JDKs, for example PX_PHOENIX_HBASE_PROFILE,
+  PX_DIST_HBASE_VERSION, PX_DIST_HADOOP_VERSION and PX_<ROLE>_JDK. For each
+  set it runs scripts/build-phoenix.sh and scripts/stage-artifacts.sh,
+  brings the cluster up, runs px-suite and brings the cluster down. A set
+  reads its FILE before each --config FILE of this command. A set that fails
+  does not stop the next one.
+  Writes one row per set: set, file, profile, HBase, Hadoop, JDKs, session,
+  last step and exit code. The rows are also in $PX_OUT/matrix/<id>/matrix.tsv,
+  and the session record of each set names its version set.
+  Exit 0 when every set passed, else the exit code of the first set that did
+  not, 2 usage, 6 no such FILE.
+EOF
+    ;;
+  *) usage ;;
+  esac
+}
+
+## @description  Reports a usage error for a specific subcommand, prints its usage text, and
+##               terminates the process.
+## @return       Writes the error and usage text to stderr and exits with 2.
+pc_sub_usage_error() {
+  local sub=$1
+  shift
+  px_error "$*"
+  pc_sub_usage "$sub" >&2
+  exit "$PX_EXIT_USAGE"
+}
+
+## @description  Checks whether a given word is a recognized subcommand of this utility.
+## @return       Exits with 0 when the word is a valid subcommand, or 1 otherwise.
+pc_is_subcommand() {
+  local name
+  for name in $PC_SUBCOMMANDS; do
+    if [ "$name" = "${1:-}" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Parses subcommand options (name, spec, argument...) into local variables in the caller's scope and
+# collects remaining positional arguments into PC_ARGS. Each specification token takes the form
+# --opt=var for value options or --flag=var=value for boolean flags.
+## @description  Parses subcommand options into caller local variables and positional words into
+##               PC_ARGS.
+## @return       Exits with 0, or exits with 2 on an unknown option or a missing option value.
+pc_opts() {
+  local _sub=$1 _spec=$2 _word _rest _found
+  shift 2
+  PC_ARGS=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    --)
+      shift
+      PC_ARGS+=("$@")
+      break
+      ;;
+    -*)
+      _found=0
+      for _word in $_spec; do
+        [ "${_word%%=*}" = "$1" ] || continue
+        _found=1
+        _rest=${_word#*=}
+        case "$_rest" in
+        *=*) printf -v "${_rest%%=*}" '%s' "${_rest#*=}" ;;
+        *)
+          [ $# -ge 2 ] || pc_sub_usage_error "$_sub" "$1 needs a value"
+          printf -v "$_rest" '%s' "$2"
+          shift
+          ;;
+        esac
+        break
+      done
+      [ "$_found" = 1 ] || pc_sub_usage_error "$_sub" "unknown option $1"
+      ;;
+    *) PC_ARGS+=("$1") ;;
+    esac
+    shift
+  done
+}
+
+# Validates that an operator-supplied role, group, port, or signal name is a plain token. Enforcing
+# a narrow grammar keeps any identifier that reaches a label or a file path predictable.
+## @description  Verifies that an operator-supplied role, group, port, or signal name is a plain
+##               token.
+## @return       Exits with 0 when valid, or exits with 2 on an empty or malformed value.
+pc_require_name() {
+  local label=$1 value=${2:-}
+  if [ -z "$value" ]; then
+    px_die "$PX_EXIT_USAGE" "name a $label"
+  fi
+  if ! [[ $value =~ $PC_NAME_RE ]]; then
+    px_die "$PX_EXIT_USAGE" "invalid $label '$value'"
+  fi
+}
+
+# Verifies that an instance index is a whole number; the backend determines whether the instance
+# actually exists and returns exit code 6 when it does not.
+## @description  Validates that an instance index is a whole number.
+## @return       Exits with 0 if valid, or exits with 2 on any other value.
+pc_require_index() {
+  if ! [[ ${1:-} =~ $PX_RE_INT ]]; then
+    px_die "$PX_EXIT_USAGE" "an instance index is a whole number, got '${1:-}'"
+  fi
+}
+
+## @description  Validates both the role name and the numeric index identifying a single instance.
+## @return       Exits with 0 when valid, or exits with 2 on a malformed role name or index.
+pc_require_instance() {
+  pc_require_name role "$1"
+  pc_require_index "$2"
+}
+
+## @description  Resolves a timeout duration in whole seconds.
+## @return       Writes the resolved seconds to stdout and exits with 0, or exits with 2 when the
+##               value is not a whole number.
+pc_timeout() {
+  local name=$1 value=${2:-}
+  if [ -z "$value" ]; then
+    value=${!name:-}
+  fi
+  if [ -z "$value" ]; then
+    value=${PX_TIMEOUT_DEFAULT:-300}
+  fi
+  if ! [[ $value =~ $PX_RE_INT ]]; then
+    px_die "$PX_EXIT_USAGE" "$name needs whole seconds, got '$value'"
+  fi
+  printf '%s\n' "$value"
+}
+
+# Formats tab-separated rows from stdin as a column-aligned table headed by the field names of a
+# contract schema so that this file never hardcodes column names or column numbers.
+## @description  Formats TSV rows from stdin as a column-aligned table under a contract schema.
+## @return       Writes the formatted table to stdout and exits with 0, or exits with 1 on an
+##               unknown schema.
+pc_table() {
+  local fields
+  fields="$(sb_schema_fields "${1:-}")" ||
+    px_die "$PX_EXIT_FAIL" "no such contract schema: ${1:-}"
+  # Explicit tab splitting via split preserves empty columns in their positional slots, and omitting
+  # right-padding on the final column ensures that no rendered line ends with trailing whitespace.
+  awk -F '\t' -v head="$fields" '
+    function row(a, i, s) {
+      for (i = 1; i < n; i++) s = s sprintf("%-" w[i] "s  ", a[i])
+      print s a[n]
+    }
+    BEGIN { n = split(head, h, " "); for (i = 1; i <= n; i++) w[i] = length(h[i]) }
+    $0 != "" {
+      r[++m] = $0
+      for (i = 1; i <= n && i <= NF; i++) if (length($i) > w[i]) w[i] = length($i)
+    }
+    END { row(h); for (j = 1; j <= m; j++) { split(r[j], f, "\t"); row(f) } }
+  '
+}
+
+## @description  Persists the scope identifier of the cluster created by this command.
+## @return       Exits with 0, or exits with 1 when the record cannot be written, or with the
+##               sb_scope_record status (2 on a refused state directory, 1 when it cannot be made).
+pc_scope_save() {
+  local file status=0
+  file="$(sb_scope_record)" || status=$?
+  if [ "$status" != 0 ]; then
+    px_die "$status" "cannot place the scope record of cluster $PX_CLUSTER_ID"
+  fi
+  printf '%s\n' "$1" >"$file" ||
+    px_die "$PX_EXIT_FAIL" "cannot write the scope record $file"
+  px_debug "recorded scope $1 in $file"
+}
+
+# Preserves any record belonging to a different scope because a caller can target an explicit scope
+# via PX_SCOPE_ID.
+## @description  Removes the scope record, cluster record, and deployment record for the cluster
+##               once its scope (id) has been removed.
+## @return       Exits with 0.
+pc_scope_forget() {
+  local file status=0 recorded=""
+  file="$(sb_scope_record)" || status=$?
+  if [ "$status" != 0 ] || [ ! -f "$file" ]; then
+    return 0
+  fi
+  IFS= read -r recorded <"$file" || true
+  [ "$recorded" = "${1:-}" ] || return 0
+  rm -f "$file" || px_debug "cannot remove $file"
+  pc_record_forget
+  file="$(sb_deployment_record)" || return 0
+  rm -f "$file" || px_debug "cannot remove $file"
+}
+
+# Emits every setting taken from the command line, a --config file, or the target file as a
+# flattened NAME='VALUE' entry that the configuration loader reads back byte for byte. PX_BACKEND
+# and PX_RUN_CLASS are always included so that subsequent commands resolve the same backend and run
+# class.
+## @description  Emits the flattened settings for this command as one NAME='VALUE' row per variable.
+## @return       Writes the rows to stdout and exits with 0, or exits with 1 if any value contains
+##               a newline.
+pc_record_rows() {
+  local name origin value rows=""
+  while IFS="$PX_TAB" read -r name origin; do
+    [ -n "$name" ] || continue
+    case " $PX_CONFIG_RECORD_SKIP " in
+    *" $name "*) continue ;;
+    esac
+    value=${!name:-}
+    case "$name" in
+    PX_BACKEND | PX_RUN_CLASS) [ -n "$value" ] || continue ;;
+    *)
+      if [ "$origin" != cli ] && [ "$origin" != target ] &&
+        ! px_word_at "$origin" ${PX_CLI_FILES[@]+"${PX_CLI_FILES[@]}"}; then
+        continue
+      fi
+      ;;
+    esac
+    case "$value" in
+    *"$PX_NL"*) px_die "$PX_EXIT_FAIL" "$name holds a newline, which the record cannot hold" ;;
+    esac
+    rows="$rows$name='$value'$PX_NL"
+  done <<EOF
+$PX_CONFIG_ORIGINS
+EOF
+  printf '%s' "$rows"
+}
+
+## @description  Deduplicates NAME='VALUE' rows from stdin so that the last entry for each name
+##               wins while filtering out any variable listed in PX_CONFIG_RECORD_SKIP.
+## @return       Writes the merged rows sorted by variable name to stdout and exits with 0.
+pc_rows_merge() {
+  awk -v skip=" $PX_CONFIG_RECORD_SKIP " 'NF { n = substr($0, 1, index($0, "=") - 1) }
+    NF && index(skip, " " n " ") == 0 { row[n] = $0 } END { for (n in row) print row[n] }' |
+    LC_ALL=C sort
+}
+
+# When bringing up a cluster from a pre-rendered directory, the render settings from render.env in
+# that directory are merged into the cluster record, with the bring-up command's settings taking
+# precedence.
+## @description  Persists the cluster record for a bring-up from a deployment directory (dir).
+## @return       Exits with 0, or exits with 1 if a value contains a newline or the record cannot
+##               be written.
+pc_record_save() {
+  local file=$PX_CONFIG_RECORD rows
+  [ -n "$file" ] || px_die "$PX_EXIT_FAIL" "cluster $PX_CLUSTER_ID has no place for its record"
+  rows="$(pc_record_rows)" || exit $?
+  if ! {
+    printf '# cluster %s, brought up by px-cluster up at %s\n' "$PX_CLUSTER_ID" "$(px_timestamp)"
+    { grep -v '^#' "$1/render.env" 2>/dev/null || true; printf '%s\n' "$rows"; } | pc_rows_merge
+  } >"$file.tmp" || ! mv -f "$file.tmp" "$file"; then
+    px_die "$PX_EXIT_FAIL" "cannot write the cluster record $file"
+  fi
+  px_debug "recorded the configuration of cluster $PX_CLUSTER_ID in $file"
+}
+
+# Records the effective render settings in render.env inside the deployment directory (dir), with
+# each positional NAME=VALUE argument overriding the value of NAME. A subsequent bring-up from that
+# directory merges render.env into the cluster record so that later scale operations re-render with
+# the original render settings.
+## @description  Writes the effective render settings (dir, NAME=VALUE...) to render.env.
+## @return       Exits with 0, or exits with 1 if a value contains a newline or the file cannot be
+##               written.
+pc_render_record() {
+  local dir=$1 rows pair
+  shift
+  rows="$(pc_record_rows)" || exit $?
+  rows="$rows$PX_NL"
+  for pair in "$@"; do
+    rows="$rows${pair%%=*}='${pair#*=}'$PX_NL"
+  done
+  if ! {
+    printf '# the settings of the render at %s\n' "$(px_timestamp)"
+    printf '%s' "$rows" | pc_rows_merge
+  } >"$dir/render.env"; then
+    px_die "$PX_EXIT_FAIL" "cannot write $dir/render.env"
+  fi
+}
+
+## @description  Deletes the cluster record file, logging an INFO line prefixed with the supplied
+##               message (message) or a DEBUG line when no message is provided.
+## @return       Exits with 0.
+pc_record_forget() {
+  [ -n "$PX_CONFIG_RECORD" ] && [ -f "$PX_CONFIG_RECORD" ] || return 0
+  rm -f "$PX_CONFIG_RECORD" || px_debug "cannot remove $PX_CONFIG_RECORD"
+  if [ -n "${1:-}" ]; then
+    px_info "$1 $PX_CONFIG_RECORD"
+  else
+    px_debug "removed the cluster record $PX_CONFIG_RECORD"
+  fi
+}
+
+## @description  Updates the value of a single variable (file, name, value) in a cluster record or
+##               render.env file.
+## @return       Exits with 0, returns 6 if the file does not exist, or returns 1 on a write error.
+pc_record_set() {
+  local file=$1
+  [ -n "$file" ] && [ -f "$file" ] || return "$PX_EXIT_NO_OBJECT"
+  if ! {
+    sed -n 1p "$file"
+    {
+      awk -v n="$2=" 'NR > 1 && index($0, n) != 1' "$file"
+      printf "%s='%s'\n" "$2" "$3"
+    } | LC_ALL=C sort
+  } >"$file.tmp" || ! mv -f "$file.tmp" "$file"; then
+    return "$PX_EXIT_FAIL"
+  fi
+}
+
+## @description  Persists the deployment directory of the newly created cluster so the memory check
+##               can sum its resource requirements before a subsequent group start.
+## @return       Exits with 0, or exits with 1 on a write failure or 2 on a refused state directory.
+pc_deployment_save() {
+  local file status=0
+  file="$(sb_deployment_record)" || status=$?
+  if [ "$status" != 0 ]; then
+    px_die "$status" "cannot place the deployment record of cluster $PX_CLUSTER_ID"
+  fi
+  printf '%s\n' "$1" >"$file" ||
+    px_die "$PX_EXIT_FAIL" "cannot write the deployment record $file"
+}
+
+## @description  Renders the deployment directory for the run class through the backend generator.
+## @return       Writes the directory path to stdout; exits 0, 1 if the directory cannot be written,
+##               2 on usage or an invalid value, or 6 on an absent --config file.
+pc_render() { "$PX_HOME/$PX_DEPLOY_SUBDIR/compose.gen.sh" "$@"; }
+
+# Prevents rendering (generator option...) into the recorded deployment directory of a running
+# cluster because rendering overwrites the files in that directory.
+## @description  Refuses a render targeting the recorded deployment directory of an active cluster.
+## @return       Exits with 0, or exits with 2 on a refusal, or 2 or 1 when the state directory is
+##               refused.
+pc_render_guard() {
+  local out="deploy/$PX_CLUSTER_ID" file dir="" target
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    --check) return 0 ;;
+    --out) [ $# -lt 2 ] || out=$2 ;;
+    esac
+    shift
+  done
+  ! px_is_dry_run || return 0
+  file="$(sb_deployment_record)" || exit $?
+  [ -f "$file" ] || return 0
+  IFS= read -r dir <"$file" || true
+  target="$(px_out_resolve "$out" 2>/dev/null)" || return 0
+  if [ -n "$dir" ] && [ "$target" = "$dir" ]; then
+    px_die "$PX_EXIT_USAGE" "cluster $PX_CLUSTER_ID is up from $dir, and a render replaces" \
+      "its files: run px-cluster down first, or render into another directory with --out"
+  fi
+}
+
+# Executes the host preflight check (verifying container engine health, port availability, and total
+# memory capacity) against a rendered deployment directory.
+## @description  Runs the host preflight (engine, ports, memory sum) against a deployment directory.
+## @return       Exits 0 if the host can hold it, or with the preflight status: 1 on no engine reply
+##               or measurement, 2 on usage, 3 if refused, 4 on expiration, or 5 on client refusal.
+pc_preflight() {
+  local status=0
+  # Export private configuration variables so the child process sees the container engine bound by
+  # this process.
+  px_with_private px_timeout "${PX_TIMEOUT_DEFAULT:-300}" "$PX_HOME/scripts/preflight.sh" \
+    --deployment "$1" >&2 || status=$?
+  case "$status" in
+  0) return 0 ;;
+  124 | 137) px_die "$PX_EXIT_TIMEOUT" "the preflight expired after ${PX_TIMEOUT_DEFAULT:-300}s" ;;
+  esac
+  px_die "$status" "the preflight refused the deployment $1, so no instance is created"
+}
+
+## @description  Halts cluster bring-up when the host lacks an image required by the deployment dir.
+## @return       Exits with 0, or exits with 2 reporting the commands that build the image, or with
+##               the sb_image_present status when the container engine does not respond.
+pc_image_check() {
+  local rows status=0 missing
+  rows="$(sb_image_present "$1")" || status=$?
+  case "$status" in
+  0) return 0 ;;
+  6) ;;
+  *) px_die "$status" "cannot ask the engine for the images that $1 names" ;;
+  esac
+  missing="$(printf '%s\n' "$rows" | awk -F '\t' '$2 == "" { print $1; exit }')"
+  px_die "$PX_EXIT_USAGE" "the host holds no image $missing, which $1 names, so no" \
+    "instance is created. Build it with the configuration of the render:" \
+    "$PX_HOME/scripts/build-phoenix.sh, $PX_HOME/scripts/build-jhiccup.sh, then" \
+    "$PX_HOME/scripts/stage-artifacts.sh --tag $missing"
+}
+
+## @description  Records an operator action in the planned-action log or terminates the process.
+## @return       Exits with 0, or exits with the failure status of sb_planned_record (2 or 1).
+pc_planned() {
+  local status=0
+  sb_planned_record "$@" || status=$?
+  if [ "$status" != 0 ]; then
+    px_die "$status" "cannot record the planned $2, so it does not start"
+  fi
+}
+
+# Serializes teardown of a scope (scope, keep) under its down lock so that a concurrent second
+# removal waits for the first to finish and then succeeds as already complete.
+## @description  Tears down and removes every instance of a single scope under its down lock.
+## @return       Exits 0, 1 if the lock wait expired, or the status of the failed backend step.
+pc_teardown() {
+  local scope=$1 lock bound=${PX_TIMEOUT_TEARDOWN:-} status=0
+  lock="$(px_guard_path down "$scope")" || return $?
+  # A single removal executes both sb_teardown and sb_scope_delete, each bounded by
+  # PX_TIMEOUT_TEARDOWN, so the lock wait allows twice that duration. The backend falls back to 300
+  # seconds whenever the configured value is not a positive integer number of seconds, and the lock
+  # applies the same fallback so a malformed setting cannot block teardown.
+  case "$bound" in
+  '' | *[!0-9]*) bound=300 ;;
+  esac
+  [ "$((10#$bound))" -gt 0 ] || bound=300
+  px_lock "$lock" $((2 * 10#$bound)) || return "$PX_EXIT_FAIL"
+  pc_teardown_locked "$@" || status=$?
+  px_unlock "$lock"
+  return "$status"
+}
+
+## @description  Removes every instance of a scope (scope, keep) while pc_teardown holds the lock.
+## @return       Exits 0 (including when another removal already deleted the scope), or returns the
+##               backend status when instance teardown or scope removal fails.
+pc_teardown_locked() {
+  local scope=$1 keep=$2 status=0
+  sb_scope_exists "$scope" || status=$?
+  if [ "$status" = "$PX_EXIT_NO_OBJECT" ]; then
+    px_info "scope $scope already came down"
+    # When a scope has already disappeared, such as after a crash, its host guards and persisted
+    # state records are stale and should be cleaned up.
+    pc_guards_stop "$scope"
+    [ "$keep" = 1 ] || pc_scope_forget "$scope"
+    return 0
+  fi
+  status=0
+  # Discovered endpoints may own background port-forwarding processes; release them before tearing
+  # down instances so that teardown leaves no orphaned processes behind.
+  sb_endpoint_release "$scope" "" "" all || px_debug "endpoint release reported $?"
+  sb_teardown "$scope" "$keep" || status=$?
+  if [ "$status" != 0 ]; then
+    px_error "teardown of scope $scope did not complete"
+    return "$status"
+  fi
+  # Because no instances remain running, stop the sleep inhibitor and the health monitor even when
+  # the scope data is retained for diagnostic inspection.
+  pc_guards_stop "$scope"
+  if [ "$keep" = 1 ]; then
+    px_info "scope $scope and its data stay for a diagnosis"
+    return 0
+  fi
+  sb_scope_delete "$scope" || status=$?
+  pc_scope_forget "$scope"
+  if [ "$status" != 0 ]; then
+    px_error "scope $scope could not be removed"
+    return "$status"
+  fi
+}
+
+# Holds the host awake and launches the health monitor for a cluster (scope) coming up; both
+# remain active until stopped by pc_guards_stop.
+## @description  Starts the sleep inhibitor and health monitor for a cluster (scope) coming up.
+## @return       Exits with 0, or 1 if there is no state directory, no run directory, or no
+##               monitor record within 10 s.
+pc_guards_start() {
+  local scope=$1 dir record pid status=0
+  px_inhibit_start "cluster-$scope"
+  record="$(px_guard_path monitor "$scope")" || return "$PX_EXIT_FAIL"
+  px_guard_stop "$record"
+  dir="$(px_run_dir monitor)" || status=$?
+  if [ "$status" != 0 ]; then
+    px_error "no run directory for the health monitor of scope $scope"
+    return "$PX_EXIT_FAIL"
+  fi
+  # Because the monitor daemon outlives this process, redirect its standard streams to its run
+  # directory so it does not hold open any file descriptors inherited from the caller.
+  (PX_RUN_DIR=$dir px_with_private "$PX_HOME/bin/px-tool" monitor -e "PX_SCOPE_ID=$scope") \
+    </dev/null >"$dir/monitor.out" 2>"$dir/monitor.log" &
+  pid=$!
+  if ! px_wait_until 10 0.1 test -f "$record"; then
+    # Terminate a slow-starting monitor process so it cannot begin watching the scope after cluster
+    # bring-up has already aborted.
+    px_kill_tree "$pid" || true
+    px_error "the health monitor of scope $scope did not start, see $dir/monitor.log"
+    return "$PX_EXIT_FAIL"
+  fi
+}
+
+## @description  Stops the health monitor for a cluster (scope), removes its heartbeat file, and
+##               releases the sleep inhibitor.
+## @return       Exits with 0.
+pc_guards_stop() {
+  local record
+  px_guard_release monitor "$1"
+  # Because the monitor may continue refreshing its heartbeat until it terminates, remove the
+  # heartbeat file only after stopping the monitor so a stale heartbeat without an active monitor
+  # cannot satisfy a subsequent probe.
+  record="$(px_guard_path monitor "$1" 2>/dev/null)" && rm -f "$record.heartbeat"
+  px_guard_release inhibit "cluster-$1"
+}
+
+## @description  Applies the failure teardown policy when the exit hook detects an unfinished
+##               cluster bring-up caused by an abort, an interrupt, or a termination signal.
+## @return       Exits with 0.
+pc_up_abandon() {
+  [ -n "$PC_UP_SCOPE" ] || return 0
+  px_warn "the bring-up of scope $PC_UP_SCOPE did not finish"
+  pc_up_failed "$PC_UP_SCOPE"
+}
+
+## @description  Applies the failure teardown policy when cluster bring-up does not succeed.
+## @return       Exits with 0, emitting a warning if teardown fails so the caller still reports the
+##               status of the failed start.
+pc_up_failed() {
+  local scope=$1 status=0
+  PC_UP_SCOPE=""
+  if px_is_keep; then
+    px_info "scope $scope stays for a diagnosis: run px-cluster down to remove it"
+    return 0
+  fi
+  px_info "the start failed, so scope $scope comes down (teardown by default)"
+  pc_teardown "$scope" 0 || status=$?
+  if [ "$status" != 0 ]; then
+    px_warn "teardown reported $(sb_exit_name "$status"): run px-cluster down"
+  fi
+}
+
+## @description  Emits the dry-run execution plan rows for bringing up a deployment directory (dir,
+##               provision bound, readiness bound).
+## @return       Writes the plan rows to stdout and exits with 0.
+pc_up_plan() {
+  local script
+  script="$(px_preflight_script 2>/dev/null)" || script=none
+  px_plan image sb_image_present "$1"
+  px_plan preflight "$script" --deployment "$1"
+  px_plan scope sb_scope_create "$PX_CLUSTER_ID"
+  px_plan provision sb_provision "<scope>" "$1" "$2"
+  [ "$PC_WAIT" = 0 ] || px_plan ready sb_wait_ready "<scope>" "$3"
+}
+
+# Provisions a cluster from a rendered deployment directory and optionally waits for readiness.
+# Tears the cluster down on failure unless the teardown policy keeps it for diagnosis.
+## @description  Provisions a cluster from a rendered deployment directory and waits for readiness.
+## @return       Exits 0, 1 fail, 2 usage, 3 conflict/preflight/exit, 4 timeout, 6 no image.
+pc_up() {
+  local dir timeout ready scope rows status=0
+  dir=${1:-${PX_DEPLOYMENT_DIR:-}}
+  if [ -z "$dir" ] && [ -z "${PX_RUN_CLASS:-}" ]; then
+    px_die "$PX_EXIT_USAGE" "name a rendered deployment directory, set PX_DEPLOYMENT_DIR, or" \
+      "name a run class to render one"
+  fi
+  timeout="$(pc_timeout PX_TIMEOUT_PROVISION "")" || exit $?
+  ready="$(pc_timeout PX_TIMEOUT_READY "$PC_TIMEOUT")" || exit $?
+  # Reject the bring-up before rendering whenever the cluster is already recorded, because rendering
+  # overwrites the files in its target directory. When PX_FORCE=1 authorizes replacing a stale
+  # record, remove it first so that none of its persisted values leak into the new render.
+  if ! px_is_dry_run; then
+    pc_up_gate pc_check_record
+    pc_record_forget "PX_FORCE=1 removes the stale record"
+  fi
+  # When a run class is specified without a deployment directory, render the deployment first to
+  # support one-command bring-up where a run class and a topology file select every configuration
+  # value. In dry-run mode, the deployment is rendered into a temporary scratch directory that the
+  # exit hook removes upon termination.
+  if [ -z "$dir" ] && px_is_dry_run; then
+    px_plan render "$(pc_generator)" --class "$PX_RUN_CLASS" --cluster "$PX_CLUSTER_ID"
+    PC_PLAN_DIR="$(px_run_dir plan)" || exit $?
+    dir="$(pc_render -e PX_DRY_RUN=0 --out "$PC_PLAN_DIR")" ||
+      px_die "$?" "the render of the $PX_RUN_CLASS deployment failed"
+  elif [ -z "$dir" ]; then
+    dir="$(pc_render)" || exit $?
+    pc_render_record "$dir"
+  fi
+  [ -d "$dir" ] || px_die "$PX_EXIT_USAGE" "no such deployment directory: $dir"
+  dir="$(px_realpath "$dir")" ||
+    px_die "$PX_EXIT_FAIL" "cannot resolve the deployment directory: $dir"
+  # The configuration loader only reads the port map from PX_DEPLOYMENT_DIR automatically; when a
+  # deployment directory is supplied as a positional argument, load its port map explicitly here.
+  px_config_load_ports "$dir"
+  if px_is_dry_run; then
+    pc_up_plan "$dir" "$timeout" "$ready"
+    return 0
+  fi
+  # Verify required container images before running host preflight checks: no preflight check can
+  # compensate for a missing image, and rejecting a deployment that exceeds host capacity before
+  # creating any instances is far cheaper than letting the container engine thrash.
+  pc_image_check "$dir"
+  pc_preflight "$dir"
+  scope="$(sb_scope_create "$PX_CLUSTER_ID")" || status=$?
+  if [ "$status" != 0 ]; then
+    px_die "$status" "cannot create a scope for cluster $PX_CLUSTER_ID." \
+      "A cluster of that name may be up already: run px-cluster down."
+  fi
+  # Once the scope exists, any unfinished bring-up (including one interrupted by a signal) is torn
+  # down according to the teardown policy via pc_up_abandon in the exit hook.
+  PC_UP_SCOPE=$scope
+  pc_scope_save "$scope"
+  pc_deployment_save "$dir"
+  pc_record_save "$dir"
+  # Because the setup bootstrap probe verifies the monitor heartbeat, it cannot pass without a
+  # running monitor; if the monitor fails to start, abort bring-up immediately before provisioning
+  # any instances.
+  if ! pc_guards_start "$scope"; then
+    pc_up_failed "$scope"
+    exit "$PX_EXIT_FAIL"
+  fi
+  px_info "provisioning cluster $PX_CLUSTER_ID in scope $scope from $dir"
+  rows="$(sb_provision "$scope" "$dir" "$timeout")" || status=$?
+  pc_table instance <<EOF
+$rows
+EOF
+  if [ "$status" != 0 ]; then
+    px_error "provision failed: $(sb_exit_name "$status")"
+    pc_up_failed "$scope"
+    exit "$status"
+  fi
+  if [ "$PC_WAIT" = 0 ]; then
+    PC_UP_SCOPE=""
+    px_info "readiness not waited for: run px-cluster ready when you need it"
+    return 0
+  fi
+  rows="$(sb_wait_ready "$scope" "$ready")" || status=$?
+  pc_table ready <<EOF
+$rows
+EOF
+  if [ "$status" != 0 ]; then
+    px_error "readiness: $(sb_exit_name "$status")"
+    pc_up_failed "$scope"
+  fi
+  PC_UP_SCOPE=""
+  exit "$status"
+}
+
+# Stops every recorded telemetry collection before teardown (even with --keep or no scope) so
+# remote artifacts are retrieved while instances are still up. Failed stops only warn. Each stop
+# is bounded by the full collector budget; px-collect stop replaces rather than mutates the record
+# file, so the loop safely drains the original open descriptor.
+## @description  Stops every telemetry collection listed in the cluster's collection record.
+## @return       Exits with 0.
+pc_collect_stop() {
+  local record line status bound
+  record="$(pb_collect_record)" || return 0
+  [ -f "$record" ] || return 0
+  bound=$((${PX_TIMEOUT_VERB:-300} * $(pb_collect_steps "$PB_COLLECTORS")))
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    px_plan collect px-collect stop "$line" && continue
+    status=0
+    px_timeout "$bound" "$PX_HOME/bin/px-collect" stop "$line" </dev/null >&2 || status=$?
+    case "$status" in
+    0 | 1) ;;
+    *) px_warn "px-collect stop $line reported $(px_exit_name "$status")" ;;
+    esac
+  done <"$record"
+  px_is_dry_run || rm -f "$record"
+}
+
+# Teardown is idempotent: if no scope is recorded for the cluster, down exits with 0, and any stale
+# cluster record left behind without a corresponding scope record is cleaned up as well.
+## @description  Removes all cluster instances and deletes the enclosing scope so no orphaned state
+##               survives a run, or retains the data and scope for diagnostic inspection on --keep.
+## @return       Exits 0 (including when nothing is recorded), 1 if resources remain, or 2 on usage.
+pc_down() {
+  local keep=0 scope status=0
+  if px_is_keep; then
+    keep=1
+  fi
+  pc_label_check "$keep"
+  pc_collect_stop
+  scope="$(sb_scope_resolve || exit "$?")" || status=$?
+  case "$status" in
+  0) ;;
+  "$PX_EXIT_NO_OBJECT")
+    if [ "$keep" = 0 ] && ! px_is_dry_run; then
+      pc_record_forget "removed the record of a cluster that has no scope,"
+    fi
+    px_info "no cluster $PX_CLUSTER_ID is recorded"
+    pc_down_label
+    return 0
+    ;;
+  *) px_die "$status" "cannot read the scope record of cluster $PX_CLUSTER_ID" ;;
+  esac
+  if px_is_dry_run; then
+    px_plan teardown sb_teardown "$scope" "$keep"
+    [ "$keep" = 1 ] || px_plan delete sb_scope_delete "$scope"
+    pc_down_label
+    return 0
+  fi
+  pc_teardown "$scope" "$keep" || exit $?
+  if [ "$keep" = 0 ]; then
+    px_info "cluster $PX_CLUSTER_ID is down"
+  fi
+}
+
+# Displays the cluster instance inventory along with the state of any requested role groups. Because
+# group names are defined by the rendered deployment, the operator explicitly names each group to
+# inspect.
+## @description  Reports the instance inventory and the state of each named role group.
+## @return       Exits 0, 2 on usage, or 6 when the specified role, index, group, or scope does not
+##               exist.
+pc_status() {
+  local group role="" index="" scope rows grows="" row status=0
+  for group in ${PC_GROUPS[@]+"${PC_GROUPS[@]}"}; do
+    pc_require_name "group" "$group"
+  done
+  role=${1:-}
+  index=${2:-}
+  if [ -n "$role" ]; then
+    pc_require_name "role" "$role"
+  fi
+  if [ -n "$index" ]; then
+    pc_require_index "$index"
+  fi
+  scope="$(sb_scope_require)" || exit $?
+  if [ -n "$index" ]; then
+    rows="$(sb_list "$scope" "$role" "$index")" || status=$?
+  elif [ -n "$role" ]; then
+    rows="$(sb_list "$scope" "$role")" || status=$?
+  else
+    rows="$(sb_list "$scope")" || status=$?
+  fi
+  pc_table instance <<EOF
+$rows
+EOF
+  exit "$status"
+}
+
+## @description  Waits for readiness across the entire cluster scope or the specified roles.
+## @return       Exits 0 when all are ready, 1 if the runtime did not answer, 2 on usage, 3 if an
+##               instance terminated, 4 on a timeout, or 6 on a missing scope or empty role match.
+pc_ready() {
+  local timeout scope rows role status=0
+  for role in "$@"; do
+    pc_require_name "role" "$role"
+  done
+  timeout="$(pc_timeout PX_TIMEOUT_READY "$PC_TIMEOUT")" || exit $?
+  scope="$(sb_scope_require)" || exit $?
+  rows="$(sb_wait_ready "$scope" "$timeout" "$@")" || status=$?
+  pc_table ready <<EOF
+$rows
+EOF
+  if [ "$status" != 0 ]; then
+    px_error "readiness: $(sb_exit_name "$status")"
+  fi
+  exit "$status"
+}
+
+# Each PATTERN is a shell glob supporting * and ? wildcards on the variable name, which the filter
+# translates into an anchored regular expression. Supplying multiple patterns selects the union of
+# all matching variable names.
+## @description  Reports every resolved configuration value, or those matching any supplied glob
+##               pattern (pattern...), alongside the precedence stage that defined it.
+## @return       Writes the resolved TSV rows to stdout and exits 0, or exits 6 if no name matches.
+pc_config() {
+  local rows status=0
+  if [ $# -eq 0 ]; then
+    rows="$(px_config_dump)"
+  else
+    rows="$(px_config_dump | PC_PATTERNS="$*" awk -F '\t' "$(px_awk_glob)"'
+      BEGIN {
+        n = split(ENVIRON["PC_PATTERNS"], w, " "); for (i = 1; i <= n; i++) re[i] = glob(w[i])
+      }
+      { for (i = 1; i <= n; i++) if ($1 ~ re[i]) { print; m = 1; next } }
+      END { exit !m }')" || status=$?
+    [ "$status" = 0 ] || px_die "$PX_EXIT_NO_OBJECT" "no configuration value matches $*"
+  fi
+  px_stdout "$rows" || px_die "$?" "cannot write to stdout"
+}
+
+# Streams the raw log bytes of a single instance without modification so that operators and cluster
+# checks inspect the exact same byte stream.
+## @description  Streams the unmodified log bytes of a single cluster instance.
+## @return       Exits with the backend status: 0, 2 on usage, 5 if previous logs are unsupported,
+##               or 6 if no such instance exists.
+pc_logs() {
+  local role=$1 index=$2 scope status=0
+  pc_require_instance "$role" "$index"
+  if [ "$PC_SINCE" != "-" ] && ! [[ $PC_SINCE =~ $PX_RE_INT ]]; then
+    px_die "$PX_EXIT_USAGE" "--since needs whole seconds, got '$PC_SINCE'"
+  fi
+  scope="$(sb_scope_require)" || exit $?
+  sb_logs "$scope" "$role" "$index" "$PC_SINCE" "$PC_PREVIOUS" "$PC_FOLLOW" ||
+    status=$?
+  exit "$status"
+}
+
+## @description  Executes a single command inside a target cluster instance.
+## @return       Exits with the command status, 2 on usage, 6 on no such instance, 124 on an expired
+##               timeout, 125 if it could not start, 126 if not executable, or 127 if not found.
+pc_exec() {
+  local role=$1 index=$2 timeout scope status=0
+  shift 2
+  pc_require_instance "$role" "$index"
+  timeout="$(pc_timeout PX_TIMEOUT_EXEC "$PC_TIMEOUT")" || exit $?
+  scope="$(sb_scope_require)" || exit $?
+  px_plan exec sb_exec "$scope" "$role" "$index" "$timeout" -- "$@" && return 0
+  sb_exec "$scope" "$role" "$index" "$timeout" -- "$@" || status=$?
+  # Mark the exit status as already handled because it belongs to the executed remote command,
+  # suppressing the exit hook's diagnostic summary line.
+  px_exit_noted "$status"
+  exit "$status"
+}
+
+## @description  Outputs the services.tsv rows of a deployment (dir) that scaling ROLE to COUNT must
+##               leave unchanged: all other roles and all instances of ROLE with index below COUNT.
+## @return       Writes the matching rows to stdout and exits with 0.
+pc_kept_services() {
+  awk -F '\t' -v r="$2" -v n="$3" '!/^#/ && NF && ($2 != r || $3 < n + 0)' \
+    "$1/services.tsv" 2>/dev/null || true
+}
+
+## @description  Restores the deployment directory (dir) from its backup copy (backup) after a
+##               refused scale operation so the directory continues to match the running instances.
+## @return       Exits with 0, emitting a warning that identifies the backup path if the move fails.
+pc_scale_restore() {
+  if ! { rm -rf "$1" && mv "$2" "$1"; }; then
+    px_warn "cannot put the deployment back: the earlier render is in $2"
+  fi
+}
+
+# Role replica counts are identified directly from the PX_*_COUNT entries in topology.env (excluding
+# the aggregate PX_TOPOLOGY_* totals), avoiding any hardcoded mapping from role names to variable
+# names in this command.
+## @description  Reports each role replica count variable that changed between two topology.env
+##               files (old, new).
+## @return       Writes "name<TAB>value" rows from the new record to stdout and exits with 0.
+pc_count_changes() {
+  awk -F '=' 'FNR == 1 { f++ } $1 ~ /^PX_[A-Z0-9_]*_COUNT$/ && $1 !~ /^PX_TOPOLOGY_/ {
+    if (f == 1) old[$1] = $2; else if (old[$1] != $2) printf "%s\t%s\n", $1, $2 }' "$1" "$2"
+}
+
+# Re-renders the deployment from the persisted cluster record with an updated replica count for a
+# scalable role, validates the new render against the host memory check, starts or stops only the
+# added or removed instances, and persists the updated count back into the cluster record.
+## @description  Scales a role by re-rendering the deployment and adjusting the changed instances.
+## @return       Exits 0, 1 on failure, 2 on usage or a render that alters another instance, 3 if
+##               refused by the memory check, or 4 on a timeout.
+pc_scale() {
+  local role=$1 count=$2 timeout scope rows file dir="" backup kept changed name value status=0
+  pc_require_name "role" "$role"
+  if ! [[ $count =~ ^[1-9]$ ]]; then
+    px_die "$PX_EXIT_USAGE" \
+      "the instance count is 1 to 9, the parity limit of both backends," \
+      "got '$count'"
+  fi
+  timeout="$(pc_timeout PX_TIMEOUT_SCALE "$PC_TIMEOUT")" || exit $?
+  scope="$(sb_scope_require)" || exit $?
+  file="$(sb_deployment_record)" || exit $?
+  [ ! -f "$file" ] || IFS= read -r dir <"$file" || true
+  if [ -z "$dir" ] || [ ! -f "$dir/services.tsv" ]; then
+    px_die "$PX_EXIT_USAGE" "cluster $PX_CLUSTER_ID has no rendered deployment on record," \
+      "and only a render sets the count of a role"
+  fi
+  if px_is_dry_run; then
+    px_plan render "$(pc_generator)" --out "$dir" --scale "$role=$count"
+    px_plan scale sb_scale "$scope" "$role" "$count" "$timeout"
+    return 0
+  fi
+  # Because rendering overwrites the deployment directory, preserve the previous render alongside it
+  # until the new render passes every validation check.
+  backup="$dir.before-scale"
+  rm -rf "$backup"
+  mv "$dir" "$backup" || px_die "$PX_EXIT_FAIL" "cannot move $dir aside for the render"
+  pc_render --out "$dir" --scale "$role=$count" >/dev/null || status=$?
+  if [ "$status" != 0 ]; then
+    pc_scale_restore "$dir" "$backup"
+    px_die "$status" "the render of $role=$count failed, so nothing changed"
+  fi
+  # Rendering with a different configuration would produce definitions that diverge from the running
+  # cluster; only the instances added or removed by the new replica count may change.
+  kept="$(awk -F '\t' -v r="$role" '$2 == r { n++ } END { print n + 0 }' \
+    "$backup/services.tsv")"
+  [ "$kept" -le "$count" ] || kept=$count
+  if [ "$(pc_kept_services "$dir" "$role" "$kept")" != \
+    "$(pc_kept_services "$backup" "$role" "$kept")" ]; then
+    pc_scale_restore "$dir" "$backup"
+    px_die "$PX_EXIT_USAGE" "the render changes instances other than $role: a setting of this" \
+      "command differs from the cluster record $PX_CONFIG_RECORD, so drop it"
+  fi
+  px_memory_recheck "$dir" || status=$?
+  if [ "$status" != 0 ]; then
+    pc_scale_restore "$dir" "$backup"
+    px_die "$status" "the memory check refused $role=$count, so nothing changed"
+  fi
+  changed="$(pc_count_changes "$backup/topology.env" "$dir/topology.env")"
+  rm -rf "$backup"
+  pc_planned "$scope" scale "$role" "" "count $count"
+  rows="$(sb_scale "$scope" "$role" "$count" "$timeout")" || status=$?
+  pc_table instance <<EOF
+$rows
+EOF
+  if [ "$status" != 0 ]; then
+    px_die "$status" "scale of $role to $count failed"
+  fi
+}
+
+# Invokes build-phoenix.sh, build-jhiccup.sh (when PX_DIST_ARTIFACTS includes jhiccup), and
+# stage-artifacts.sh as child processes inheriting this command's configuration.
+## @description  Builds the container image by running build-phoenix.sh, build-jhiccup.sh when
+##               PX_DIST_ARTIFACTS lists jhiccup, and stage-artifacts.sh as child processes.
+## @return       Exits 0, 2 on usage, or with the exit status of the step that failed.
+pc_build() {
+  local files=() file status=0 jhiccup=""
+  [ $# -eq 0 ] || pc_sub_usage_error build "unexpected argument: $*"
+  for file in ${PC_FILES[@]+"${PC_FILES[@]}"}; do
+    files+=(--config "$file")
+  done
+  case " ${PX_DIST_ARTIFACTS//,/ } " in
+  *" jhiccup "*) jhiccup="scripts/build-jhiccup.sh, " ;;
+  esac
+  pc_plan "scripts/build-phoenix.sh, ${jhiccup}then scripts/stage-artifacts.sh" && return 0
+  px_config_child "$PX_HOME/scripts/build-phoenix.sh" ${files[@]+"${files[@]}"} >&2 ||
+    status=$?
+  [ "$status" = 0 ] || px_die "$status" "the Phoenix build failed, so no image is built"
+  if [ -n "$jhiccup" ]; then
+    px_config_child "$PX_HOME/scripts/build-jhiccup.sh" ${files[@]+"${files[@]}"} >&2 ||
+      status=$?
+    [ "$status" = 0 ] || px_die "$status" "the jHiccup build failed, so no image is built"
+  fi
+  px_config_child "$PX_HOME/scripts/stage-artifacts.sh" ${files[@]+"${files[@]}"} >&2 ||
+    status=$?
+  [ "$status" = 0 ] || px_die "$status" "the image build failed"
+  px_info "built the image ${PX_IMAGE_TAG:-}"
+}
+
+## @description  Records a role-group transition as planned by writing one entry for each distinct
+##               role in the backend response; rows without a role cover no instances.
+## @return       Exits with 0.
+pc_group_planned() {
+  local scope=$1 action=$2 group=$3 schema=$4 rows=$5 column row role seen=""
+  column="$(sb_schema_index "$schema" role)" || return 0
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    role="$(px_tsv_field "$column" "$row")" || continue
+    case "$PX_NL$seen" in
+    *"$PX_NL$role$PX_NL"*) continue ;;
+    esac
+    seen="$seen$role$PX_NL"
+    sb_planned_record "$scope" "group_$action" "$role" "" "group $group" ||
+      px_warn "the planned group_$action of $role is not recorded"
+  done <<EOF
+$rows
+EOF
+  if [ -z "$seen" ]; then
+    px_warn "the group $action of $group named no role, so nothing is recorded" \
+      "as planned"
+  fi
+}
+
+# Starts, stops, or queries the state of a named role group, re-running the host memory check before
+# starting a group.
+## @description  Starts, stops, or reports the state of a single role group.
+## @return       Exits 0, 1 if the action or memory check failed, 2 on usage or an unknown group, 3
+##               if an instance terminated or the memory check refused the start, or 4 on a timeout.
+pc_group() {
+  local action=$1 group=$2 timeout scope rows schema status=0
+  pc_require_name "group" "$group"
+  timeout="$(pc_timeout PX_TIMEOUT_GROUP "$PC_TIMEOUT")" || exit $?
+  scope="$(sb_scope_require)" || exit $?
+  if [ "$action" = status ]; then
+    rows="$(sb_group_status "$scope" "$group")" || status=$?
+    pc_table group <<EOF
+$rows
+EOF
+    exit "$status"
+  fi
+  px_plan group "sb_group_$action" "$scope" "$group" "$timeout" && return 0
+  schema=stopped
+  if [ "$action" = start ]; then
+    schema=ready
+    px_memory_recheck ||
+      px_die "$?" "the memory check refused the start of group $group"
+  fi
+  rows="$("sb_group_$action" "$scope" "$group" "$timeout")" || status=$?
+  pc_group_planned "$scope" "$action" "$group" "$schema" "$rows"
+  pc_table "$schema" <<EOF
+$rows
+EOF
+  if [ "$status" != 0 ]; then
+    px_die "$status" "group $action of $group failed"
+  fi
+}
+
+## @description  Terminates a single instance abruptly to inject a fault at a test milestone.
+## @return       Exits 0, 1 if termination failed, 2 on usage or an unknown mode, or 6 if no such
+##               instance exists.
+pc_kill() {
+  local mode=$PC_MODE role=$1 index=$2 scope status=0
+  pc_require_instance "$role" "$index"
+  if ! sb_valid_value kill_mode "$mode"; then
+    px_die "$PX_EXIT_USAGE" \
+      "unknown kill mode '$mode', one of: $(sb_vocabulary kill_mode)"
+  fi
+  scope="$(sb_scope_require)" || exit $?
+  px_plan kill sb_kill "$scope" "$role" "$index" "$mode" && return 0
+  pc_planned "$scope" kill "$role" "$index" "mode $mode"
+  sb_kill "$scope" "$role" "$index" "$mode" || status=$?
+  if [ "$status" != 0 ]; then
+    px_die "$status" "kill of $role/$index failed"
+  fi
+}
+
+## @description  Delivers a named signal to a single instance, such as QUIT for a JVM thread dump.
+## @return       Exits 0, 1 if delivery failed, 2 on usage, 5 if the backend does not support signal
+##               delivery, or 6 if no such instance exists.
+pc_signal() {
+  local role=$1 index=$2 signal=$3 scope status=0
+  pc_require_instance "$role" "$index"
+  pc_require_name "signal name" "$signal"
+  scope="$(sb_scope_require)" || exit $?
+  px_plan signal sb_signal "$scope" "$role" "$index" "$signal" && return 0
+  pc_planned "$scope" signal "$role" "$index" "signal $signal"
+  sb_signal "$scope" "$role" "$index" "$signal" || status=$?
+  if [ "$status" != 0 ]; then
+    px_die "$status" "signal $signal to $role/$index failed"
+  fi
+}
+
+# Drains hosted regions, restarts the instance, waits for readiness, and rebalances regions. Exits
+# 5 when the backend does not support drain-aware restart, or 6 when the instance does not exist.
+## @description  Gracefully drains, restarts, waits for readiness, and rebalances one instance.
+## @return       Exits 0, 1 phase fail, 2 usage/no drain, 4 timeout, 5 unsupported, or 6 absent.
+pc_restart() {
+  local role=$1 index=$2 drain ready scope rows status=0
+  pc_require_instance "$role" "$index"
+  drain="$(pc_timeout PX_TIMEOUT_DRAIN "")" || exit $?
+  ready="$(pc_timeout PX_TIMEOUT_READY "$PC_TIMEOUT")" || exit $?
+  scope="$(sb_scope_require)" || exit $?
+  px_plan restart sb_restart_drain "$scope" "$role" "$index" "$drain" "$ready" && return 0
+  pc_planned "$scope" restart "$role" "$index" "drain ${drain}s"
+  rows="$(sb_restart_drain "$scope" "$role" "$index" "$drain" \
+    "$ready")" || status=$?
+  pc_table phase <<EOF
+$rows
+EOF
+  if [ "$status" != 0 ]; then
+    px_die "$status" "restart of $role/$index did not complete"
+  fi
+}
+
+# Dry-run mode emits a plan row for endpoint resolution as well as endpoint release, because a
+# backend may establish a live port-forwarding tunnel to satisfy the query.
+## @description  Reports the host address of a named port or releases one held by a long session.
+## @return       Writes a host-and-port row; exits 0, 1 if no address is established, 2 on usage, 5
+##               if the backend does not support release, or 6 on an unknown port name or instance.
+pc_endpoint() {
+  local role=$1 index=$2 port=$3 scope row status=0
+  pc_require_instance "$role" "$index"
+  pc_require_name "port name" "$port"
+  scope="$(sb_scope_require)" || exit $?
+  if [ "$PC_RELEASE" = 1 ]; then
+    px_plan release sb_endpoint_release "$scope" "$role" "$index" "$port" && return 0
+    sb_endpoint_release "$scope" "$role" "$index" "$port" || status=$?
+    exit "$status"
+  fi
+  px_plan endpoint sb_endpoint "$scope" "$role" "$index" "$port" && return 0
+  row="$(sb_endpoint "$scope" "$role" "$index" "$port")" || status=$?
+  if [ "$status" != 0 ]; then
+    px_die "$status" "no address for $role/$index port $port"
+  fi
+  printf '%s\n' "$row"
+}
+
+## @description  Applies fallback configuration defaults after the loader runs and rejects any
+##               cluster name that backend scopes, runtime labels, or state record files cannot use.
+## @return       Exits with 0, or exits with 2 on an invalid cluster name.
+pc_config_init() {
+  if [ -z "${PX_CLUSTER_ID:-}" ]; then
+    px_config_set PX_CLUSTER_ID default derived
+  fi
+  if ! [[ ${PX_CLUSTER_ID} =~ $SB_CLUSTER_RE ]]; then
+    px_die "$PX_EXIT_USAGE" \
+      "invalid cluster name '$PX_CLUSTER_ID': lower case letters, digits," \
+      "underscore and hyphen, starting with a letter or a digit"
+  fi
+  if [ -z "${PX_BACKEND:-}" ]; then
+    px_config_set PX_BACKEND compose derived
+  fi
+}
+
+# Keeps the current matrix version set flagged as active until its teardown completes so that the
+# exit hook retries any teardown interrupted by a signal or an earlier failure.
+## @description  Tears down the cluster belonging to the currently active matrix version set.
+## @return       Returns the px-cluster down exit status: 0, or 1 when leftover resources remain.
+pc_matrix_down() {
+  px_config_child "$SELF/px-cluster" ${PC_MATRIX_FILES[@]+"${PC_MATRIX_FILES[@]}"} down >&2 ||
+    return $?
+  PC_MATRIX_UP=0
+}
+
+## @description  Tears down the cluster of the active matrix version set when matrix execution
+##               terminates early due to a failure or a signal.
+## @return       Exits with 0, emitting a warning if teardown fails.
+pc_matrix_abandon() {
+  [ "$PC_MATRIX_UP" = 1 ] || return 0
+  px_warn "the matrix ends with the cluster of a set up, so it comes down"
+  pc_matrix_down || px_warn "the down of the set failed: run px-cluster down"
+}
+
+# Each version set takes the recorded session severity when its suite executed, defaults to ERROR if
+# execution halted during the build or cluster bring-up, and is promoted to at least FAIL if cluster
+# teardown failed. The trailing summary row reports the worst severity across all version sets.
+## @description  Executes a suite (suite, file...) across each version set: build, up, run, down.
+## @return       Writes one row per set and a result row; exits 0, or with the exit code of the
+##               first failed set, 2 on usage, or 6 if a version set file is missing.
+pc_matrix() {
+  local suite=${1:-} file line dir record n=0 first=0 status down step session dump rows
+  local worst=PASS severity
+  local files=() class=()
+  shift
+  for file in "$@"; do
+    [ -f "$file" ] || px_die "$PX_EXIT_NO_OBJECT" "no such version set file: $file"
+  done
+  if [ -n "${PX_RUN_CLASS:-}" ]; then
+    class=(--class "$PX_RUN_CLASS")
+  fi
+  if px_is_dry_run; then
+    for file in "$@"; do
+      files=(--config "$file")
+      for line in ${PX_CLI_FILES[@]+"${PX_CLI_FILES[@]}"}; do
+        files+=(--config "$line")
+      done
+      px_plan build px-cluster build "${files[@]}"
+      px_plan up px-cluster up "${files[@]}"
+      px_plan run px-suite "${files[@]}" ${class[@]+"${class[@]}"} "$suite"
+      px_plan down px-cluster down "${files[@]}"
+    done
+    return 0
+  fi
+  dir="$(px_run_dir matrix)" || exit $?
+  record="$dir/matrix.tsv"
+  : >"$record" || px_die "$PX_EXIT_FAIL" "cannot write $record"
+  for file in "$@"; do
+    n=$((n + 1))
+    file="$(px_realpath "$file")"
+    files=(--config "$file")
+    for line in ${PX_CLI_FILES[@]+"${PX_CLI_FILES[@]}"}; do
+      files+=(--config "$line")
+    done
+    session="${dir##*/}-$n"
+    status=0
+    px_info "version set $n: $file"
+    severity=ERROR
+    step=build
+    px_config_child "$SELF/px-cluster" "${files[@]}" build >&2 || status=$?
+    if [ "$status" = 0 ]; then
+      step=up
+      # Because this parent shell processes a signal only after the child up command exits, mark the
+      # version set as active before launching bring-up; if bring-up never recorded a scope, down
+      # exits cleanly with 0.
+      PC_MATRIX_FILES=("${files[@]}")
+      PC_MATRIX_UP=1
+      px_config_child "$SELF/px-cluster" "${files[@]}" up >&2 || status=$?
+      [ "$status" = 0 ] || PC_MATRIX_UP=0
+    fi
+    if [ "$status" = 0 ]; then
+      step=run
+      PX_SESSION_ID=$session px_config_child "$SELF/px-suite" "${files[@]}" \
+        ${class[@]+"${class[@]}"} "$suite" >&2 || status=$?
+      severity="$(px_tsv_get severity "$(cat "$(px_out_root)/sessions/$session/summary.tsv" \
+        2>/dev/null)" || true)"
+      severity=${severity:-ERROR}
+      # Always tear the cluster down after its version set completes, even when the test suite
+      # fails.
+      down=0
+      pc_matrix_down || down=$?
+      [ "$down" = 0 ] || severity="$(sx_severity_worse "$severity" FAIL)"
+      if [ "$status" = 0 ]; then
+        step=down
+        status=$down
+      fi
+    fi
+    worst="$(sx_severity_worse "$worst" "$severity")"
+    case "$step" in
+    run | down) ;;
+    *) session="" ;;
+    esac
+    dump="$(px_config_child "$SELF/px-cluster" "${files[@]}" config)" || dump=""
+    rows="$(px_versions_rows "$dump")"
+    px_tsv_row "$n" "$file" "$(px_tsv_get hbase_profile "$rows")" \
+      "$(px_tsv_get hbase_version "$rows")" "$(px_tsv_get hadoop_version "$rows")" \
+      "$(px_tsv_get jdks "$rows")" "$session" "$step" "$status" | tee -a "$record"
+    [ "$first" != 0 ] || first=$status
+  done
+  px_info "matrix record $record"
+  px_tsv_row result "$worst" "$first" "$dir"
+  exit "$first"
+}
+
+# The images eligible for promotion are the local image references recorded in the bundle manifest,
+# each paired with the trailing sha256 digest extracted from its image ID.
+## @description  Extracts the local image references and sha256 digests from a bundle (dir, rows).
+## @return       Writes "ref digest" lines to stdout and exits with 0, or exits with 1 if any
+##               reference or digest is invalid or the bundle records no images.
+pc_push_images() {
+  local ref id digest seen="" out=""
+  while IFS="$PX_TAB" read -r ref id; do
+    [ -n "$ref$id" ] || continue
+    sb_image_tag_local "$ref" ||
+      px_die "$PX_EXIT_FAIL" "the bundle image '$ref' is no local repository:tag"
+    digest=""
+    case "$id" in
+    *sha256:*) digest="sha256:${id##*sha256:}" ;;
+    esac
+    [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] ||
+      px_die "$PX_EXIT_FAIL" "the bundle records no sha256 digest for $ref: '$id'"
+    case "$seen" in
+    *" $ref=$digest "*) continue ;;
+    *" $ref="*) px_die "$PX_EXIT_FAIL" "the bundle records two digests for $ref" ;;
+    esac
+    seen="$seen $ref=$digest "
+    out="$out$ref $digest$PX_NL"
+  done <<EOF
+$(pb_json_rows "$2" /images image_ref image_id)
+EOF
+  [ -n "$out" ] || px_die "$PX_EXIT_FAIL" "the bundle $1 records no image"
+  printf '%s' "$out"
+}
+
+# A remote deployment runs the exact images proven by a validation run: only a bundle from a
+# passing validation run can be promoted, the target registry must store each image under the
+# digest recorded in the bundle, and the rendered deployment references the images by those
+# digests. Promotion pushes through the local container engine via sb_image_push using the
+# operator's existing registry credentials; it builds nothing, never logs in, and creates no
+# secret.
+## @description  Promotes the images from a passing validation bundle (dir) and renders the target.
+## @return       Writes the deployment directory; exits 0, 1 on a refused bundle, push, or render,
+##               2 on a missing or refused registry, or 6 on a missing bundle or local image.
+pc_push() {
+  local bundle=$1 rows result class id images pairs="" ref digest target row dir file status=0
+  local -a args=()
+  sb_load compose
+  px_run_class_require
+  if [ -z "${PX_K8S_TARGET:-}" ] || [ -z "${PX_K8S_REGISTRY:-}" ]; then
+    px_die "$PX_EXIT_USAGE" "name a target file with PX_K8S_TARGET that sets PX_K8S_REGISTRY"
+  fi
+  # Validate the registry grammar up front because the deployment render checks it only after the
+  # images have been pushed.
+  if ! sb_registry_check "$PX_K8S_REGISTRY"; then
+    px_die "$PX_EXIT_USAGE" "PX_K8S_REGISTRY='$PX_K8S_REGISTRY' must be host[:port][/path] in" \
+      "lower case, its host with a dot or a port, or localhost, so nothing is pushed"
+  fi
+  bundle="$(pb_bundle_resolve "$bundle")" || exit "$?"
+  [ -f "$bundle/manifest.json" ] ||
+    px_die "$PX_EXIT_NO_OBJECT" "no bundle with a manifest at $bundle"
+  # The Compose backend bound by push represents the local container engine rather than a cluster
+  # backend, so the validation child process must not inherit PX_BACKEND from it.
+  (unset PX_BACKEND && "$PX_HOME/bin/px-bundle" validate "$bundle" >/dev/null) || status=$?
+  [ "$status" = 0 ] || px_die "$PX_EXIT_FAIL" "px-bundle validate refuses $bundle" \
+    "(exit $status), so it promotes nothing"
+  rows="$(pb_json_flat "$bundle/manifest.json")" ||
+    px_die "$PX_EXIT_FAIL" "cannot read $bundle/manifest.json"
+  result="$(pb_json_get /run/result "$rows" || true)"
+  class="$(pb_json_get /run/class "$rows" || true)"
+  if [ "$result" != PASS ] || [ "$class" != validation ]; then
+    px_die "$PX_EXIT_FAIL" "the bundle $bundle is a $class run with the result '$result':" \
+      "only a validation run with the result PASS promotes its images"
+  fi
+  id="$(pb_json_get /run/id "$rows" || true)"
+  [[ $id =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
+    px_die "$PX_EXIT_FAIL" "the bundle $bundle records no valid run id: '$id'"
+  images="$(pc_push_images "$bundle" "$rows")" || exit $?
+  while read -r ref digest; do
+    [ -n "$ref" ] || continue
+    target="$PX_K8S_REGISTRY/$ref"
+    pairs="${pairs:+$pairs,}$ref=$digest"
+    px_plan push "$target" "$digest" && continue
+    status=0
+    row="$(sb_image_push "$digest" "$target")" || status=$?
+    case "$status" in
+    0) ;;
+    "$PX_EXIT_NO_OBJECT") px_die "$status" "no local image has the digest $digest of $ref" ;;
+    *) px_die "$PX_EXIT_FAIL" "the push of $ref to $target failed" ;;
+    esac
+    if [ "$(px_tsv_field 2 "$row")" != "$digest" ]; then
+      px_die "$PX_EXIT_FAIL" "the registry stores $target as $(px_tsv_field 2 "$row")," \
+        "and the bundle proved $digest: no render"
+    fi
+    px_info "pushed $target as $digest"
+  done <<EOF
+$images
+EOF
+  # Rendering the target deployment neither reads a cluster record nor replaces any cluster's
+  # deployment directory.
+  args=(--no-record --class "$PX_RUN_CLASS" --out "deploy-k8s/push-$id")
+  for file in ${PX_CLI_FILES[@]+"${PX_CLI_FILES[@]}"}; do
+    args+=(--config "$file")
+  done
+  px_plan render "$PX_HOME/k8s/manifests.gen.sh" "${args[@]}" \
+    -e "PX_K8S_IMAGE_DIGESTS=$pairs" && return 0
+  status=0
+  dir="$(px_config_child "$PX_HOME/k8s/manifests.gen.sh" "${args[@]}" \
+    -e "PX_K8S_IMAGE_DIGESTS=$pairs")" || status=$?
+  [ "$status" = 0 ] || px_die "$PX_EXIT_FAIL" "the render of the target failed (exit $status)"
+  pc_render_record "$dir" PX_BACKEND=k8s "PX_K8S_IMAGE_DIGESTS=$pairs"
+  printf '%s\n' "$dir"
+}
+
+## @description  Parses command-line arguments, loads the layered configuration, and dispatches the
+##               selected subcommand with its positional operands.
+## @return       Exits with the status of the subcommand, or exits with 2 on a usage error.
+pc_main() {
+  local args=() record=() files=() dir render="" target
+  px_cli_parse "$@"
+  set -- ${PX_CLI_ARGS[@]+"${PX_CLI_ARGS[@]}"}
+  # Cluster bring-up writes a new cluster record without reading an existing one, and push renders
+  # a target deployment rather than operating on the recorded cluster.
+  case "$PX_CLI_SUB" in
+  up | push) record=(--no-record) ;;
+  esac
+  # Bringing up a pre-rendered directory appends its render settings as the final configuration
+  # file, so the render's backend, run class, and target apply at a lower precedence than the
+  # command line and any --config files; -e overrides are already set when px_cli_parse returns.
+  files=(${PX_CLI_FILES[@]+"${PX_CLI_FILES[@]}"})
+  dir=${1:-${PX_DEPLOYMENT_DIR:-}}
+  if [ "$PX_CLI_SUB" = up ] && [ -n "$dir" ] && [ -f "$dir/render.env" ]; then
+    render="$dir/render.env"
+    files+=("$render")
+  fi
+  px_config_load ${record[@]+"${record[@]}"} -- ${files[@]+"${files[@]}"}
+  # Because render.env contains the flattened settings of the render's target and takes precedence
+  # over the target file, bringing up the directory against a different target would mix the two
+  # targets and is therefore refused.
+  if [ -n "$render" ]; then
+    target="$(sed -n "s/^PX_K8S_TARGET='\(.*\)'\$/\1/p" "$render")"
+    if [ -n "$target" ] &&
+      [ "$(px_realpath "$target" 2>/dev/null || true)" != "$PX_CONFIG_TARGET" ]; then
+      px_die "$PX_EXIT_USAGE" "$dir was rendered for the target $target, not" \
+        "${PX_K8S_TARGET:-the default target}: render it again"
+    fi
+  fi
+  pc_config_init
+  # Every subcommand that operates on a cluster binds the substrate backend here. The render and
+  # config subcommands leave the backend unbound, as verified by an empty runtime invocation log;
+  # build and matrix likewise bind none here because each of their lifecycle steps runs as a child
+  # process that binds its own backend; and push binds the Compose backend directly to push images
+  # from the local container engine.
+  case "$PX_CLI_SUB" in
+  build | render | config | matrix | push) ;;
+  *) sb_load ;;
+  esac
+  case "$PX_CLI_SUB" in
+  render)
+    pc_render_guard
+    [ -z "$PC_RENDER_OUT" ] || args+=(--out "$PC_RENDER_OUT")
+    # In dry-run mode, the deployment generator validates the configuration and prints the service
+    # table without writing any files.
+    if px_is_dry_run; then
+      pc_render ${args[@]+"${args[@]}"} --check || exit $?
+    else
+      dir="$(pc_render ${args[@]+"${args[@]}"})" || exit $?
+      pc_render_record "$dir"
+      printf '%s\n' "$dir"
+    fi
+    ;;
+  *) "pc_$PX_CLI_SUB" "$@" ${PX_CLI_REST[@]+"${PX_CLI_REST[@]}"} ;;
+  esac
+}
+
+# Subcommands terminate the process directly whenever they report an expected domain exit status,
+# such as exit code 4 on an expired readiness wait. Keeping set -e and failure handling active
+# across the entire execution ensures that any non-zero status reaching this top-level call
+# represents an unhandled fault whose origin will be reported by the failure trap. Interrupt and
+# termination signals are converted into normal process exits so that the registered exit hooks
+# can tear down an in-progress cluster bring-up or the cluster of an active matrix version set and
+# remove the temporary scratch render produced by a dry run.
+px_on_exit pc_up_abandon
+px_on_exit pc_matrix_abandon
+px_on_exit pc_plan_clean
+trap 'exit 130' INT
+trap 'exit 143' TERM
+pc_main "$@"
