@@ -287,15 +287,15 @@ configuration values for the run.
 | `PX_OUT` | The root directory for harness output. |
 | `PX_RUN_ID` | The unique run identifier, formatted as `<YYYYMMDDTHHMMSSZ>-<4 characters>`. |
 | `PX_RUN_DIR` | The run bundle directory, located at `$PX_OUT/runs/<run-id>`. |
-| `PX_RUN_CLASS` | Either `validation` or `measurement`; always populated for an active run. |
-| `PX_CONTAMINATION` | Host contamination causes, such as `quiet-host`; empty on a quiet host. |
+| `PX_RUN_CLASS` | Either `validation` or `measurement`; every real run is assigned one. |
+| `PX_CONTAMINATION` | `quiet-host`, `dedicated-node` or empty pre-prepare; `sizing` is restamped. |
 | `PX_BACKEND` | The bound substrate backend identifier passed to `sb_load`. |
-| `PX_SCOPE_ID` | The target cluster scope identifier, or empty when running without a cluster. |
+| `PX_SCOPE_ID` | The cluster scope (opaque to a driver), or empty when running without a cluster. |
 | `PX_DRIVER_NAME` | The registered name of the driver. |
 | `PX_DRIVER_DIR` | The driver directory `$PX_RUN_DIR/drivers/<name>`, created by `px-run`. |
 | `PX_VERB` | The lifecycle verb currently being executed. |
-| `PX_RECORD_SOURCE` | The provenance tag `driver:<name>`, recorded by every bundle writer. |
-| `PX_SUITE_NAME` | The enclosing suite name when invoked via `px-suite`, or empty otherwise. |
+| `PX_RECORD_SOURCE` | The source tag `driver:<name>`, which every writer puts into its record. |
+| `PX_SUITE_NAME` | The enclosing suite name when `px-suite` runs the test, or empty otherwise. |
 | `PX_SUITE_FILE` | The absolute path to that suite file, or empty otherwise. |
 | `PX_TEST_ID` | The test identifier within the suite, or empty otherwise. |
 
@@ -316,8 +316,10 @@ seconds later by KILL. Drivers must trap TERM, stop child processes cleanly, and
 
 A driver interacts with the cluster only through three substrate functions targeting `client`
 instances: `sb_exec`, `sb_copy_in`, and `sb_copy_out` (`sb_load` only binds the backend locally
-without contacting the cluster). To stay portable across backends, a driver must never call any
-other `sb_*` function or reference container runtimes or Kubernetes CLIs directly. The self-test
+without contacting the cluster). Because a driver never calls any other `sb_*` function or
+references container runtimes or Kubernetes CLIs directly, it runs unmodified across both backends.
+On Kubernetes, file copies require a running pod because `kubectl cp` runs `tar` inside the
+container, so the `client` Pod stays running for the lifetime of the cluster. The self-test
 statically scans `drivers/` and all plug-in drivers for forbidden `sb_*` calls and tool names, and
 a runtime trap in `lib/common.sh` rejects unauthorized calls with exit code 2.
 
@@ -353,7 +355,9 @@ self-test scans `lib/fleet.sh` and `drivers/lib/` alongside the drivers.
 
 A driver stages input and output files in `/tmp/px/<run-id>` inside `client` 0. It creates that
 directory with `sb_exec ... -- mkdir -p`, uploads inputs with `sb_copy_in`, and copies outputs
-back to `$PX_DRIVER_DIR` with `sb_copy_out`. `restore` removes `/tmp/px/<run-id>`.
+back to `$PX_DRIVER_DIR` with `sb_copy_out`. `restore` removes `/tmp/px/<run-id>`. On Kubernetes,
+`/tmp/px` is backed by the persistent volume claim `tmp-client-0`, so the directory survives if the
+client pod is replaced.
 
 `sb_exec` returns the remote command's exit status. For harness-managed substrate steps
 (`dv_remote`, `dv_put`, `dv_get`, and cleanup), drivers map return codes as follows: 0 to 0; 2 to
@@ -647,16 +651,21 @@ metric window is clamped to the host's steady window bounds.
 ### java-main
 
 ```text
-[--cp FILE]... CLASS [ARG...]
+[--cp FILE]... [--prepare FILE]... CLASS [ARG...]
 ```
 
 Runs the Java main class named by the first test argument, passing all remaining arguments to it.
-Files or directories given via `--cp` are prepended ahead of the Phoenix client JARs. The driver
-passes the cluster JDBC URL via `-Dpx.jdbc.url=...` with `RequestMetric=true` appended. When the
-class opens its connection using `System.getProperty("px.jdbc.url")`, Phoenix enables request-level
-metrics (checked via `JDBCUtil.isCollectingRequestLevelMetricsEnabled`); a class that builds its
-own JDBC URL will not collect request metrics. The class may write ad hoc metrics to stdout, one
-per line:
+Files or directories given via `--cp` are prepended ahead of the Phoenix client JARs. Each
+`--prepare` option names a SQL script following `psql --prepare`: its filename must end in `.sql`
+(otherwise `validate` emits `FAIL` for `java-main.prepare`), `prepare` runs it through
+`PhoenixRuntime` inside `setup@schema` and records `UPDATE_CACHE_FREQUENCY` for every table it
+creates, and `restore` drops those tables. This lets a class query its own user table even though
+earlier tests drop their tables during `restore`. Without `--prepare`, `prepare` opens no setup
+window. The driver passes the cluster JDBC URL via `-Dpx.jdbc.url=...` with `RequestMetric=true`
+appended. When the class opens its connection using `System.getProperty("px.jdbc.url")`, Phoenix
+enables request-level metrics (checked via `JDBCUtil.isCollectingRequestLevelMetricsEnabled`); a
+class that builds its own JDBC URL will not collect request metrics. The class may write ad hoc
+metrics to stdout, one per line:
 
 ```text
 px-metric <key> <class> <value> <unit>
@@ -665,9 +674,10 @@ px-metric <key> <class> <value> <unit>
 Each `px-metric` line is recorded as an aggregate metric under `steady@main`, while all other
 stdout lines pass through as normal program output. Any non-zero exit status from the Java class
 produces a `FAIL` verdict row. If the class emits no `px-metric` line for `query_errors`, `report`
-records `query_errors` as 0 when the class exited 0 and 1 otherwise. Its steady anchor is
-`steady@main`. Aside from `query_errors`, all standard steady-state metrics are declared
-unsupported because only the custom class knows what it measures.
+records `query_errors` as 0 when the class exited 0 and 1 otherwise. The driver declares phase
+anchors `setup@schema` (`prepare`) and `steady@main` (`run`), with `steady@main` as its steady
+anchor. Aside from `query_errors`, all standard steady-state metrics are declared unsupported
+because only the custom class knows what it measures.
 
 ## Dry runs
 

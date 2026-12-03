@@ -112,8 +112,8 @@ about The collectors are profile, jfr, hiccup, host, container and trace, and
 + pre-workload hook and right before the run verb, and px-collect stop right after
 + it, also at a failure or an interrupt. Each call has one PX_TIMEOUT_VERB for
 + each step, and each collector ends by itself one verb bound after the deadline
-+ of the run verb. Their files go into the bundle; a collector that fails gives
-+ ADVISORY.
++ of the run verb. Their files go into the bundle and then leave their targets;
++ a collector that fails gives ADVISORY.
 about The run holds the host awake while it runs and leaves the cluster up;
 + px-cluster down removes it.
 shared --cluster --class --backend
@@ -268,7 +268,7 @@ phase_reached() {
 }
 
 ## @description  Records the first non-zero status code (code) observed during the run so that it
-##               can serve as the run's exit code.
+##               can be used as the run's exit code.
 ## @return       Exits 0.
 note_code() {
   [ "$FIRST_CODE" != 0 ] || FIRST_CODE=${1:-0}
@@ -528,7 +528,7 @@ planned_covers() {
 # ---------------------------------------------------------------------------
 
 ## @description  Copies the deployment artifacts for the active scope (topology.env, services.tsv,
-##               and plug-in records) into the bundle.
+##               sizing.tsv, and plug-in records) into the bundle and logs its preflight rows.
 ## @return       Records a skip row if the deployment record is absent and exits 0.
 cluster_copy() {
   local file recorded="" dir="" name
@@ -556,6 +556,7 @@ cluster_copy() {
   if [ -d "$dir/plugins" ]; then
     cp -R "$dir/plugins" "$RUN_DIR/cluster/" || px_warn "cannot copy $dir/plugins"
   fi
+  [ ! -f "$dir/preflight.tsv" ] || record_rows "preflight$PX_TAB" "$(cat "$dir/preflight.tsv")"
 }
 
 ## @description  Writes cluster/images.tsv with the image reference and image ID of every instance
@@ -753,17 +754,32 @@ EOF
   return 0
 }
 
-## @description  Records failure diagnostic evidence for an anomalous instance by capturing both its
-##               termination reason and its out-of-memory kill status.
+## @description  Records an instance's termination reason (from the previous container when rose is
+##               1 and the current one is running again) and OOM kill status (role, index, rose).
 ## @return       Exit 0.
 evidence_record() {
-  local role=$1 index=$2 term="" oom="" reason="" kill="" status=0 column
+  local role=$1 index=$2 rose=${3:-0} term="" oom="" reason="" kill="" status=0 column previous
   term="$(sb_termination_reason "$SCOPE" "$role" "$index" current || exit "$?")" ||
     status=$?
+  column="$(sb_schema_index term reason)" || column=1
+  [ "$status" != 0 ] || reason="$(px_tsv_field "$column" "$term")" || reason=""
+  # Because a container restarted by its controller is already running again when this check occurs,
+  # the termination that triggered the restart is recorded on the previous container retained by the
+  # backend. If the restart count did not increase, any prior termination record may predate the
+  # current run, so the current container state is preserved.
+  if [ "$reason" = running ] && [ "$rose" = 1 ]; then
+    previous="$(sb_termination_reason "$SCOPE" "$role" "$index" previous 2>/dev/null ||
+      exit "$?")" || status=$?
+    if [ "$status" = 0 ] && [ -n "$previous" ]; then
+      term=$previous
+      reason="$(px_tsv_field "$column" "$term")" || reason=""
+    elif [ "$status" != "$SB_EXIT_UNSUPPORTED" ] && [ "$status" != "$SB_EXIT_NO_OBJECT" ]; then
+      record_row skip post "previous termination reason of $role/$index" "exit $status"
+    fi
+    status=0
+  fi
   if [ "$status" = 0 ] && [ -n "$term" ]; then
     record_line "term$PX_TAB$role$PX_TAB$index$PX_TAB$term"
-    column="$(sb_schema_index term reason)" || column=1
-    reason="$(px_tsv_field "$column" "$term")" || reason=""
   else
     record_row skip post "termination reason of $role/$index" "exit $status"
   fi
@@ -784,7 +800,7 @@ evidence_record() {
 ## @return       Sets ANOMALY when an unexplained change is detected and exits 0.
 restart_diff() {
   local line rest role index before after pre_state post_state verdict status
-  local changed comparable
+  local changed comparable rose
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     role=${line%%"$PX_TAB"*}
@@ -830,7 +846,9 @@ restart_diff() {
     record_row diff "$role" "$index" "$before" "$after" "$verdict" "$pre_state" \
       "$post_state"
     if [ "$verdict" = unplanned ]; then
-      evidence_record "$role" "$index"
+      rose=0
+      [ "$comparable" = 0 ] || [ "$after" -le "$before" ] || rose=1
+      evidence_record "$role" "$index" "$rose"
     fi
   done <<EOF
 $PRE_RESTARTS
@@ -1407,23 +1425,56 @@ disrupt_sweep() {
 # Host safety and lifecycle guards
 # ---------------------------------------------------------------------------
 
-# Any non-quiet result that still permits the workload to proceed (including when the check is
-# turned off) sets CONTAMINATION and records a contamination row.
-## @description  Runs the px-tool quiet-host check before starting the workload.
+# Any other result that still permits the workload to start (including when the check is turned
+# off) marks the run as contaminated. Because a px-k3d cluster's nodes run as containers inside
+# the local container engine, local host load governs quiescence as on Compose; remote Kubernetes
+# targets run the dedicated-node check instead.
+## @description  Runs the quiet-host check on Compose and local px-k3d, or the dedicated-node check
+##               on a remote Kubernetes target, recording every row except the closing result row.
 ## @return       Exits 0 to proceed, or returns the px-tool status (2 usage, 4 busy, 5 unmeasured).
 quiet_check() {
-  local rows status=0 state detail
+  local rows status=0 state
+  if [ "$PX_BACKEND" = k8s ] &&
+    ! [ -f "$(sb_record_path px-k3d scope "${PX_K8S_CONTEXT:-}" 2>/dev/null)" ]; then
+    dedicated_check
+    return
+  fi
   rows="$("$PX_HOME/bin/px-tool" quiet-host || exit "$?")" || status=$?
   record_rows "quiet$PX_TAB" "$(printf '%s\n' "$rows" | grep -v "^result$PX_TAB" || true)"
   state="$(px_tsv_get quiet_host "$rows")" || state=""
   state=${state%%"$PX_TAB"*}
   [ "$status" = 0 ] || return "$status"
   case "$state" in
-  quiet) return 0 ;;
-  off) detail="the quiet-host check is off" ;;
-  *) detail="the host was ${state:-not measured}" ;;
+  quiet) ;;
+  off) contaminate quiet-host "the quiet-host check is off" ;;
+  *) contaminate quiet-host "the host was ${state:-not measured}" ;;
   esac
-  contaminate quiet-host "$detail"
+}
+
+# Only a target declaring PX_K8S_DEDICATED_NODES=1 produces authoritative time verdicts; an
+# undeclared target either refuses the run or marks it as contaminated.
+## @description  Evaluates the quiet-host check for a Kubernetes target.
+## @return       Exits 0 to proceed, or 2 on undeclared required isolation or an invalid value.
+dedicated_check() {
+  case "${PX_K8S_DEDICATED_NODES:-0}" in
+  1)
+    record_row quiet quiet_host dedicated 0 0 ""
+    return 0
+    ;;
+  0) ;;
+  *)
+    px_error "PX_K8S_DEDICATED_NODES='$PX_K8S_DEDICATED_NODES' must be 0 or 1"
+    return "$PX_EXIT_USAGE"
+    ;;
+  esac
+  if px_is_true "${PX_REQUIRE_QUIET_HOST:-0}"; then
+    record_row quiet quiet_host refused 0 0 ""
+    px_error "the run requires a quiet host, and the target declares no dedicated nodes:" \
+      "set PX_K8S_DEDICATED_NODES=1 in the target file, or PX_REQUIRE_QUIET_HOST=0"
+    return "$PX_EXIT_USAGE"
+  fi
+  record_row quiet quiet_host undeclared 0 0 ""
+  contaminate dedicated-node "the target declares no dedicated nodes"
 }
 
 ## @description  Appends a contamination cause (cause, detail...) to the comma-separated
@@ -1596,9 +1647,8 @@ collectors_start() {
     --duration "$COLLECT_DUR"
 }
 
-# This function also serves as the process exit hook. Invoking stop a second time against the same
-# bundle writes nothing because px-collect stops only collectors whose collection window remains
-# open.
+# This function is also the process exit hook. Invoking stop a second time against the same bundle
+# writes nothing because px-collect stops only collectors whose collection window remains open.
 ## @description  Stops all active telemetry collectors for the run via px-collect stop.
 ## @return       Exits 0.
 collectors_stop() {
@@ -1716,6 +1766,12 @@ plan_print() {
   if [ -n "$COLLECTORS" ]; then
     record_row plan collect_targets "${PX_COLLECT_TARGETS:-all}"
     record_row plan collect_bound_s "$((DRIVER_TIMEOUT + VERB_TIMEOUT))"
+    case " $COLLECTORS " in
+    *" profile "* | *" jfr "* | *" hiccup "*)
+      record_row plan collect_delete \
+        "/tmp/px/$RUN_ID/collect on each target, a file after its copy"
+      ;;
+    esac
   fi
   record_row plan snapshot_pre \
     "sb_list sb_restart_count sb_image_ref sb_version_info sb_sample_resources"

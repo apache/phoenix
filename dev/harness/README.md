@@ -24,10 +24,24 @@ telemetry, and tearing the deployment down. Written in shell, it needs only a PO
 `python`, or Maven at runtime, and it never writes inside the repository working tree.
 
 Every command interacts with a cluster through the substrate contract in `lib/backend/contract.sh`.
-That contract is backed by Docker Compose today and is designed to support a Kubernetes backend as
-well, so test drivers, suites, health checks, and telemetry collectors run unmodified on both
-substrates. `docs/backends.md` specifies the contract and documents how to implement another
-backend.
+The contract supports two backends: Docker Compose by default, and Kubernetes via `--backend k8s`,
+so test drivers, suites, health checks, and telemetry collectors run unmodified on both substrates.
+`docs/backends.md` specifies the contract and documents the mapping for each backend.
+
+The Kubernetes backend applies static manifests with `kubectl`, using no chart, operator, or custom
+resource. Running `px-cluster render --backend k8s` generates these manifests in
+`$PX_OUT/deploy-k8s/<cluster>` from the same role table, value checks, and configuration templates
+as the Compose render, and the pods run the same container image. Before cluster bring-up,
+`scripts/preflight-k8s.sh` validates the target cluster: checking API and client versions,
+confirming no other harness deployment is present, verifying the StorageClass and pull secret, and
+comparing the rendered resource requests against allocatable nodes and active ResourceQuotas. The
+host reaches a pod only through a `kubectl port-forward` tunnel bound to `127.0.0.1`. External
+clusters are configured with a target file outside the repository via `PX_K8S_TARGET` (setting the
+context, namespace, registry, pull secret, StorageClass, node selector, tolerations, dedicated
+nodes, and mesh overlay); without one, the backend defaults to the local k3d cluster in
+`k8s/env/k3d.env`. `px-cluster push BUNDLE` promotes image digests from a passing validation bundle
+to the target cluster's registry, and `px-k3d` provisions the local k3d cluster for validation or
+measurement runs. The harness creates no other Kubernetes cluster.
 
 Three additional documents specify the interfaces layered above the contract.
 `docs/driver-contract.md` defines the six lifecycle verbs of a driver, their exit codes, the
@@ -37,36 +51,156 @@ merge logic, and the cluster checks. `docs/PLUGINS.md` defines the plug-in model
 manifest, its nine hooks, its check scripts, and its driver, using `plugins/example` as a worked
 example.
 
+## HOWTOs
+
+Task-oriented guides are indexed at [docs/howto/README.md](docs/howto/README.md), which links
+common workflows to the right guide and covers shared environment setup and lifecycle conventions.
+Start with [Smoke test a fix or feature](docs/howto/smoke-test-a-change.md), which builds the
+container image, brings up the default three-node cluster, runs the smoke and functional suites
+against a candidate change, and tears the cluster down. Experimental methodology and harness tooling
+are covered in [Plan a trustworthy measurement](docs/howto/measurement-protocol.md) and
+[Harness tools and result bundles](docs/howto/harness-tools-and-bundles.md).
+
+## Prerequisites
+
+Running the harness requires `bash`, a standard POSIX userland, and Docker with its compose
+subcommand for the default backend. Building the container image (`px-cluster build`) also requires
+Maven and JDK 17; because the build never resolves `java` from `PATH`, set `PX_BUILD_JAVA_HOME`
+to the JDK home directory whenever the platform JDK registry cannot locate one automatically. Using
+the Kubernetes backend requires `kubectl` 1.28 or later, plus `k3d` 5.0 or later for the local
+cluster.
+
+During host preflight, a deployment is admitted only if its total container memory limits fit within
+the container engine's total memory minus a 4 GiB reserve. Both run classes render the same sizing
+table and default cluster topology: three DataNodes, three RegionServers, an HDFS replication factor
+of 3, one ZooKeeper instance, one NameNode, one HBase Master, one workload client, and the tooling
+and one-shot setup containers (12 services and 17152 MiB of total container memory limits). Resource
+sizing is identical across both classes; they differ in collectors, the quiet-host gate and timing
+authority, and the preflight minimums below. This baseline table is the small host tier, targeting
+a host of up to 32 GiB with a 24 GiB container engine, the smallest supported engine allocation. On
+the 24 GiB reference engine (24001 MiB reported), the memory budget is 19905 MiB on Compose, leaving
+2753 MiB of spare capacity (or 449 MiB on px-k3d, where the budget is 17601 MiB). A 64 GiB host with
+a 48 GiB engine uses the large host tier in `docker/env/host-48g.env`, keeping the same topology
+with larger JVM heaps. YARN and the Distributed Pherf tier are rendered only when requested; see
+"The host memory check" for host tiers, sizing overlays, and capacity budgets.
+
+The validation class requires at least 2 processors and 4096 MiB of free disk space under `$PX_OUT`;
+the measurement class requires at least 8 processors and 20480 MiB. Running `px-cluster up --class
+NAME -n` checks these host requirements before starting any services. Optional external utilities
+used in the guides, such as `jq` and `curl`, are listed in the HOWTO hub.
+
 ## Quick start
+
+These commands do not invoke a container backend and work even before a container runtime is
+installed:
 
 ```sh
 export PATH="$PWD/dev/harness/bin:$PATH"   # or call the commands by path
-px-cluster --help                          # every command answers --help
-px-cluster config                          # every resolved value with its origin
+px-cluster -h                              # every command answers -h
+px-cluster config --class validation       # every resolved value with its origin
 px-cluster render --class validation       # render a deployment, change nothing else
-px-suite my.suite --dry-run                # print the execution order, change nothing
-px-run psql --class validation -- --prepare schema.sql query.sql   # one test, one bundle
-dev/harness/test/run-tests.sh              # the self-test: no runtime, no network, no Maven
+px-suite smoke -n                          # print the execution order, change nothing
+dev/harness/test/run-tests.sh              # the self-test, about 24 min: no runtime, no Maven
 ```
 
-Because `px-cluster config` and `px-cluster render` do not contact a container runtime, both work
-before a runtime is installed on the host. Bringing up a live cluster requires two more inputs: a
-built container image and a rendered deployment directory. The deployment directory is the boundary
-between the topology generator and the substrate backend, so `px-cluster up DIR` provisions
-whatever directory it receives without hardcoded knowledge of roles, sizing, ports, or component
-versions. See "The deployment directory" in `docs/backends.md` for the directory layout.
-
-Once the image is built, a single command brings up a cluster from a run class and a topology file.
-During staging, `stage-artifacts.sh` pins each base image by digest through
-`PX_IMAGE_BASE_JDK<N>_SHA256_<ARCH>`. Any digest not already declared in
-`docker/versions.local.env` is resolved and recorded on first use in `$PX_OUT/images/pins.env`, and
-later builds use that record:
+An end-to-end run builds the container image, brings up a validation cluster, runs a single test
+and the smoke suite, and tears the cluster down:
 
 ```sh
 px-cluster build                           # the Phoenix jars, jHiccup and the image
-px-cluster up -n --class measurement --config dev/harness/docker/env/override-24gib.env
-px-cluster --class measurement --config dev/harness/docker/env/override-24gib.env up
+px-cluster up --class validation           # render, preflight, provision, wait for ready
+RUN="$(px-run psql -- --prepare dev/harness/suites/sql/smoke-schema.sql \
+  dev/harness/suites/sql/smoke-query.sql)"  # one test, one bundle; stdout is its path
+px-report "$RUN"                           # the verdicts of that bundle, and its result
+px-suite smoke                             # one result row per test, then the session result
 px-cluster down                            # idempotent: exits 0 when nothing is recorded
+```
+
+The reference environment is an Apple Silicon host with 10 processors and a 24 GiB Docker Desktop
+engine, so observed metrics vary across machines. Transcripts for commands that do not require a
+live cluster are captured directly, while live cluster transcripts are synthesized from prior runs
+on the 24 GiB reference host and rescaled to the three-node topology; capacity figures for the 48
+GiB tier remain estimates until measured on a host of that size. In abbreviated form, the commands
+above produce:
+
+```text
+... INFO  build-phoenix.sh: profile 2.6 (compatibility module 2.6.4) compiles against HBase
+2.6.5-hadoop3 and Hadoop 3.4.2
+... INFO  build-phoenix.sh: building Phoenix 5.4.0-SNAPSHOT with JDK 17 (...), log
+.../phoenix-harness/build/phoenix/maven.log
+...
+... INFO  stage-artifacts.sh: built the image px-harness:hbase-2.6.7-hadoop-3.4.3-profile-2.6 from
+.../phoenix-harness/images/px-harness_hbase-2.6.7-hadoop-3.4.3-profile-2.6
+... INFO  px-cluster: built the image px-harness:hbase-2.6.7-hadoop-3.4.3-profile-2.6
+... INFO  compose.gen.sh: rendered 12 services for cluster default, class validation: 17152 MiB of
+container limits, 0 MiB of them on demand, into .../phoenix-harness/deploy/default
+...
+memory_fit	ok	the limits 17152 MiB (16.75 GiB) fit the budget with 2753 MiB (2.69 GiB) to spare; the
+budget 19905 MiB (19.44 GiB) is the engine 24001 MiB (23.44 GiB) less the headroom 4096 MiB (4.00
+GiB)
+disk_free	ok	175124 MiB (171.02 GiB) free under .../phoenix-harness on the host, 4096 MiB required
+cpus	ok	processors: 10 (host 10, engine 10), 2 required
+... INFO  px-cluster: provisioning cluster default in scope px-default from
+.../phoenix-harness/deploy/default
+...
+role          index  ready  elapsed_ms
+client        0      ready  6355
+datanode      0      ready  6338
+datanode      1      ready  6342
+datanode      2      ready  6347
+hbase-master  0      ready  33816
+namenode      0      ready  4243
+regionserver  0      ready  23104
+regionserver  1      ready  23112
+regionserver  2      ready  23125
+setup         0      ready  29870
+tooling       0      ready  6346
+zookeeper     0      ready  4260
+... INFO  px-run: run 20261127T091833Z-8k16 in .../phoenix-harness/runs/20261127T091833Z-8k16
+...
+... INFO  px-run: verb run ended with exit 0, code 0
+...
+... INFO  px-run: run 20261127T091833Z-8k16 ends at SKIP (exit 0, ok)
+driver.describe	PASS	none	px-run	drivers/psql/describe.json is accepted	PASS
+...
+query_errors	PASS	count	driver:psql	5 statements in 1 files, no error	PASS
+...
+cluster.log	PASS	count	check:cluster	0 ERROR or FATAL lines, 9 WARN lines in 12 logs;
+log.errors.max=0 log.warnings.max=100	PASS
+...
+cluster.resources	SKIP	none	check:cluster	the run class is validation, whose timing is never
+authoritative	SKIP
+...
+result	SKIP	0	.../phoenix-harness/runs/20261127T091833Z-8k16
+... INFO  px-suite: session 20261127T093946Z-ah1r in .../phoenix-harness/sessions/...
+...
+1	sql	SKIP	0	68420	the verdicts of this test reach SKIP	.../runs/20261127T093947Z-i91l
+2	client	SKIP	0	45210	the verdicts of this test reach SKIP	.../runs/20261127T094055Z-l31w
+result	SKIP	0	.../phoenix-harness/sessions/20261127T093946Z-ah1r
+... INFO  px-suite: session 20261127T093946Z-ah1r ends at SKIP: 0 pass, 2 skip, 0 advisory, 0 fail,
+0 error (exit 0, ok)
+... INFO  px-cluster: cluster default is down
+```
+
+Every command exits with status 0. Because `px-run` resolves both the run class and the target
+cluster from the state record written by `up`, passing `--class` is unnecessary. A healthy smoke run
+concludes with SKIP rather than PASS: the psql and java-main drivers record neither latency nor
+schedule metrics, causing their timing checks to emit explained SKIP rows, and SKIP takes precedence
+over PASS. All functional and count checks evaluate to PASS.
+
+Provisioning a cluster requires the container image built by `px-cluster build`. `px-cluster up`
+either renders the deployment for the target run class directly or provisions an existing
+deployment directory produced by `px-cluster render` or `px-cluster push` (`px-cluster up DIR`).
+The deployment directory is the interface boundary between the generator and the backend: `up`
+provisions whatever directory it receives without hardcoded knowledge of roles, sizing, ports, or
+component versions. See "The deployment directory" in `docs/backends.md` for the directory layout.
+Specifying a run class alone is enough to bring up a cluster:
+
+```sh
+# the read-only preflight: plan rows, check rows, and the exit code a bring-up would give
+px-cluster up -n --class measurement
+px-cluster up --class measurement
+px-cluster down
 ```
 
 ```text
@@ -115,17 +249,29 @@ subsequent bring-up.
 The Distributed Pherf controller and agents run in a second local container image defined in
 `docker/pherf`, built on the `PX_IMAGE_BASE_JRE17` JRE base image and pinned by digest under the
 same policy (`PX_IMAGE_BASE_JRE17_SHA256_<ARCH>`). Setting `PX_PHERF=1` enables the tier: running
-`px-cluster -e PX_PHERF=1 build` also compiles `phoenix-pherf-distributed` and builds the
+`px-cluster build -e PX_PHERF=1` also compiles `phoenix-pherf-distributed` and builds the
 `PX_PHERF_IMAGE_TAG` image, while rendering with that setting adds the tier to the deployment as
-the on-demand `pherf` role group. The `px-pherf` command starts the tier and runs a suite against
-it, and the `pherf-distributed` driver executes a workload plan on it:
+the on-demand `pherf` role group. Pass `-e PX_PHERF=1` only for image builds or standalone render
+previews: `px-pherf start` and `px-pherf run` enable it automatically when bringing up the cluster,
+and `px-pherf start -n` runs the read-only preflight check with the tier included. `px-pherf`
+manages the tier lifecycle and runs suites against it, and the `pherf-distributed` driver executes
+a workload plan on it:
 
 ```sh
-px-cluster -e PX_PHERF=1 build             # also phoenix-pherf-distributed and the pherf image
-px-pherf --class validation run fleet.suite -- --only r1   # up, start, the suite, then down
-px-cluster --class validation -e PX_PHERF=1 up && px-pherf --class validation start
+CFG=dev/harness/docker/env/override-groups-24g.env   # one on-demand group fits the small tier
+px-cluster build -e PX_PHERF=1             # also phoenix-pherf-distributed and the pherf image
+px-pherf run fleet --only r1 --config "$CFG" --class validation   # up, start, the suite, then down
+px-pherf start -n --config "$CFG" --class validation   # the preflight of the bring-up with the tier
+px-pherf start --config "$CFG" --class validation   # brings up the cluster with the tier, keeps it
 px-pherf status                            # the group and the agents; px-pherf stop stops them
+px-pherf scale 1                           # px-cluster scale pherf-agent 1, then wait
+px-cluster down
+px-pherf run fleet-rules -e PX_PHERF_AGENT_COUNT=1 --config "$CFG" --class validation --backend k8s
 ```
+
+Subsequent calls to `px-pherf status` and `px-pherf scale 1` do not require `--config` because the
+persisted cluster record retains the values defined by the overlay (see "The cluster record" under
+"Configuration precedence").
 
 ```text
 ...
@@ -133,33 +279,36 @@ px-pherf status                            # the group and the agents; px-pherf 
 ...
 ... INFO  px-cluster: built the image px-pherf:hbase-2.6.7-profile-2.6
 ...
-1	r1	ADVISORY	0	110551	the verdicts of this test reach ADVISORY	.../runs/20261127T095847Z-lc1h
+1	r1	ADVISORY	0	118940	the verdicts of this test reach ADVISORY	.../runs/20261127T095847Z-lc1h
 result	ADVISORY	0	.../phoenix-harness/sessions/20261127T095846Z-c41v
-... INFO  px-suite: session 20261127T095846Z-c41v ends at ADVISORY: 0 pass, 0 skip, 1 advisory,
-0 fail, 0 error (exit 0, ok)
+... INFO  px-suite: session 20261127T095846Z-c41v ends at ADVISORY: 0 pass, 0 skip, 1 advisory, 0
+fail, 0 error (exit 0, ok)
 ... INFO  px-pherf: run ends, so the cluster that it brought up comes down
 ... INFO  px-cluster: cluster default is down
 plan	render	.../dev/harness/docker/compose.gen.sh --class validation --cluster default
-... INFO  compose.gen.sh: rendered 11 services for cluster default, class validation: 12800 MiB
-of container limits, 4096 MiB of them on demand, into .../phoenix-harness/plan/...
+... INFO  compose.gen.sh: rendered 15 services for cluster default, class validation: 18688 MiB of
+container limits, 4096 MiB of them on demand, into .../phoenix-harness/plan/...
+...
+memory:regionserver	ok	3 x 2048 MiB = 6144 MiB
+memory:client	ok	1 x 1024 MiB = 1024 MiB
 ...
 memory:pherf-controller	ok	1 x 1024 MiB = 1024 MiB, group pherf starts on demand
 memory:pherf-agent	ok	2 x 1536 MiB = 3072 MiB, group pherf starts on demand
-memory_fit	ok	the limits 12800 MiB (12.50 GiB) fit the budget with 7105 MiB (6.94 GiB) to
-spare; the budget 19905 MiB (19.44 GiB) is the engine 24001 MiB (23.44 GiB) less the headroom
-4096 MiB (4.00 GiB)
+memory_fit	ok	the limits 18688 MiB (18.25 GiB) fit the budget with 1217 MiB (1.19 GiB) to spare; the
+budget 19905 MiB (19.44 GiB) is the engine 24001 MiB (23.44 GiB) less the headroom 4096 MiB (4.00
+GiB)
 ...
 result	ok	0	default
 plan	start	px-cluster group start pherf
 plan	wait	GET /v1/agents
-... INFO  compose.gen.sh: rendered 11 services for cluster default, class validation: 12800 MiB
-of container limits, 4096 MiB of them on demand, into .../phoenix-harness/deploy/default
+... INFO  compose.gen.sh: rendered 15 services for cluster default, class validation: 18688 MiB of
+container limits, 4096 MiB of them on demand, into .../phoenix-harness/deploy/default
 ...
 role              index  ready    elapsed_ms
 ...
-pherf-agent       0      stopped  31617
-pherf-agent       1      stopped  31617
-pherf-controller  0      stopped  31617
+pherf-agent       0      stopped  33904
+pherf-agent       1      stopped  33904
+pherf-controller  0      stopped  33904
 ...
 role              index  ready  elapsed_ms
 pherf-agent       0      ready  6401
@@ -206,6 +355,11 @@ the large tier; see "The host memory check" for the full capacity table and
 then `px-pherf` starts the group and waits until every agent reaches `IDLE`. In `status` output,
 the group summary row reports group, running, desired, and state, and each agent row reports id,
 state, and incarnation.
+
+Under `--backend k8s`, the tier is deployed as a controller Deployment with a persistent volume
+claim mounted at its run directory alongside an agent Deployment resized by `kubectl scale`; each
+agent takes its pod name as its agent ID, and every `px-pherf` request to the controller is routed
+through a `kubectl port-forward` tunnel bound to `127.0.0.1` (see docs/backends.md).
 
 By default, the tier targets the harness cluster. Setting `PX_PHERF_TARGET=external` with
 `PX_PHERF_ZOOKEEPER` pointing to an external cluster's ZooKeeper quorum renders a deployment with
@@ -340,41 +494,94 @@ files for external clusters, and image promotion.
 | `px-suite` | Executes a declarative suite file: dependencies, boundaries, filters, and dry run. |
 | `px-run` | Executes one test: one run directory, one driver, snapshots, disruptions, exit code. |
 | `px-tool` | Runs host safeguards: the health monitor and the quiet-host check. |
-| `px-collect` | Collects host and container samples to TSV and jHiccup logs with an idle control JVM. |
-| `px-profile` | Runs async-profiler sessions (CPU and alloc) against target JVMs. |
-| `px-jfr` | Captures Java Flight Recorder recordings of target JVMs. |
-| `px-trace-count` | Reads Phoenix trace counters of every RegionServer before and after a run. |
-| `px-bundle` | Writes and validates the result bundle produced by a run. |
+| `px-collect` | Collects profiles, recordings, counters, and samples manually: start, stop, list. |
+| `px-bundle` | Writes, validates, and queries result bundles, and analyzes replicate sets. |
 | `px-report` | Merges verdict streams into a single run verdict and exit code. |
-| `px-pherf` | Manages the Distributed Pherf tier: start, stop, status, and running a suite on it. |
-| `px-k3d` | Manages the local k3d cluster used to test the Kubernetes backend (not yet implemented). |
+| `px-pherf` | Manages the Distributed Pherf tier: start, stop, status, scale, and suite runs. |
+| `px-k3d` | Manages the local k3d cluster for the Kubernetes backend: create, import, check, delete. |
 
-Every command answers `--help` with exit code 0 and rejects any unrecognized flag with exit code 2.
-Commands that are not yet implemented exit with code 5 on any other invocation.
+Every command answers `--help` with exit code 0 and rejects any unknown flag with exit code 2.
 
-**Output conventions.** Standard output is formatted as TSV. Every stream of checks or verdicts ends
-with a `result STATUS CODE OBJECT` summary row reporting the outcome in the stream's status
-vocabulary (`ok|warn|fail|skip` or the verdict severity scale), the numeric exit code, and the
-target object. This applies to `px-report`, `px-bundle validate`, `px-suite`, `px-cluster matrix`,
-`px-cluster up -n`, `px-collect stop`, `px-tool quiet-host`, and `px-k3d check`. A `BUNDLE` operand
-accepts a directory path or a run id resolved under `$PX_OUT/runs` (or under `$PX_OUT/collect` first
-for `px-collect`); the resolved path must lie under `PX_OUT` (else exit 2) and must already exist
-(else exit 6), because missing bundles are never created automatically. Without a bundle operand,
-`px-report`, `px-bundle validate`, and `px-bundle metrics` default to the newest completed bundle
-(the latest run id containing `manifest.json`, breaking ties within the same second by the newer
-manifest). Passing `-n` prints execution plan rows without running any action, including for the
-read-only `px-report`, `px-bundle validate`, `px-bundle metrics`, and `px-tool quiet-host` commands.
+**Command-line grammar.** All harness commands share one invocation syntax:
+
+```text
+px-NAME [SUBCOMMAND] [OPERAND...] [option...] [-- ARGUMENT...]
+```
+
+Options may appear anywhere before `--`, and help output and documentation list them in this order
+after positional operands. Any arguments after `--` pass through directly to the workload driver
+(`px-run`) or executed command (`px-cluster exec`). Every option has one long flag, and only `-h`,
+`-v`, `-n`, and `-e` have short aliases with the same meaning across all commands. Every top-level
+command and internal script accepts the shared options, and commands operating on a cluster also
+accept the cluster selectors shown in their help text. `px-cluster -h` shows both sets under
+`Shared options`:
+
+```text
+Shared options:
+  -h, --help                print this help on stdout and exit 0
+  -v, --verbose             log debug detail on stderr
+  -n, --dry-run             print the plan on stdout and change nothing
+  -e, --set NAME=VALUE      set one configuration value (repeatable)
+      --config FILE         read one more configuration file (repeatable;
+                            earlier is stronger)
+      --strict              refuse a PX_* name that lib/varnames.txt does not
+                            declare
+      --cluster ID          the harness cluster, default "default"
+      --class NAME          validation or measurement, default the class of
+                            the cluster record, else PX_RUN_CLASS
+      --backend NAME        compose or k8s, default the backend of the
+                            cluster record, else compose
+```
+
+Within a single command line, the first occurrence of a setting wins, matching the precedence rule
+across configuration stages: `-e PX_RUN_CLASS=measurement --class validation` resolves to
+`measurement`. Any command-line parsing error exits with code 2 and prints one of these messages:
+`unknown option X`, `unknown subcommand X: use A, B or C`, `name a subcommand: A, B or C`,
+`X needs a value`, `unexpected argument X`, `SUB needs WORDS`, or `X does not apply to SUB`.
+
+**The dry run.** Passing `-n` prints the plan for every mutating or measurement step without
+executing it: commands emit one `plan STEP ARGV` row per planned step, while `px-run` and
+`px-suite` print their full execution plans. `px-cluster up -n` and `px-pherf start -n` also run
+the read-only preflight checks and emit their check rows. Read-only inspection commands such as
+`px-cluster status` and `px-cluster config` run normally. `px-report`, `px-bundle validate`,
+`px-bundle metrics`, and `px-bundle verdicts` emit plan rows for their read and write steps, while
+`px-tool quiet-host -n` plans its load sample or prints `off` rows when the check is disabled.
+
+When a command fails, its final stderr line includes the numeric exit code, such as
+`ERROR px-cluster: status ends (exit 6, no such object)`, while `px-run` and `px-suite` end with
+their summary line containing the exit code. Helper scripts invoked by a harness command (such as
+preflight checks or deployment generators) emit their error diagnostics without adding an exit line
+of their own, so only one exit line closes the stream. If a command's stdout reader closes early,
+the command exits quietly with code 141.
+
+**Output conventions.** Standard output is formatted as TSV, with one exception: the inventory
+subcommands of `px-cluster` (`status`, `ready`, `scale`, `restart`, `group`, and `up`) format their
+output as an aligned table beneath a header row. Every stream of checks or verdicts ends with a
+`result STATUS CODE OBJECT` summary row reporting the outcome in the stream's status vocabulary
+(`ok|warn|fail|skip` or the verdict severity scale), the numeric exit code, and the target object.
+This applies to `px-report`, `px-bundle validate`, `px-bundle analyze`, `px-suite`,
+`px-cluster matrix`, `px-cluster up -n`, `px-collect stop`, `px-tool quiet-host`, and
+`px-k3d check`. A `BUNDLE` operand accepts a directory path or a run id resolved under
+`$PX_OUT/runs` (or under `$PX_OUT/collect` first for `px-collect`); the resolved path must lie
+under `PX_OUT` (else exit 2) and must already exist (else exit 6), because missing bundles are
+never created automatically. Without a bundle operand, `px-report`, `px-bundle validate`,
+`px-bundle metrics`, and `px-bundle verdicts` default to the newest completed bundle (the latest
+run id containing `manifest.json`, breaking ties within the same second by the newer manifest).
 
 **Collectors.** `px-collect` is the entry point for all six telemetry collectors: `profile`, `jfr`,
 `hiccup`, `host`, `container`, and `trace`. During a test run, `px-run` invokes `px-collect start`
-on its result bundle for the collectors in `PX_COLLECTORS` immediately before `run`, and invokes
-`px-collect stop` immediately after `run` finishes. By default, the measurement run class starts all
-six collectors while the validation class starts none; `px-run --collect LIST` selects collectors
-and `--targets LIST` selects their target roles, while driver HDR histograms stay enabled in both
-classes. When run manually, `px-collect start` attaches to the cluster's active collection or opens
-a new directory at `$PX_OUT/collect/<run-id>`, and `px-collect stop` stops the collectors and copies
-their output into the bundle. Every collector writes only inside its assigned bundle, and a
-collector failure records an `ADVISORY` verdict instead of failing the run. See "The collectors" in
+on its result bundle for the collectors in `PX_COLLECTORS` (`none`, `all`, or a comma-separated
+list) immediately before `run`, and invokes `px-collect stop` immediately after `run` finishes. By
+default, the measurement run class starts all six collectors while the validation class starts
+none; `px-run DRIVER --collect LIST` selects collectors and `--targets LIST` selects their target
+roles, while driver HDR histograms stay enabled in both classes. When run manually,
+`px-collect start` attaches to the cluster's active collection or opens a new directory at
+`$PX_OUT/collect/<run-id>`, and `px-collect stop` stops the collectors, copies their output files
+into the bundle, and removes the collected files from each target instance. At teardown, the
+periodic samplers also write aggregate statistics to `metrics/aggregate.tsv`: mean and peak
+`cpu_pct` and peak `mem_bytes` per container under `container@<role>-<index>`, and peak host load
+under `collector@host`. Every collector writes only inside its assigned bundle, and a collector
+failure records an `ADVISORY` verdict instead of failing the run. See "The collectors" in
 `docs/bundle-format.md` for the output file layout.
 
 ## Policy
@@ -468,8 +675,16 @@ $PX_OUT/
     down-<scope>                the lock that one px-cluster down holds
     compose/                    the Compose backend: its scope records and its
                                 host lock
+    k8s/                        the Kubernetes backend: its scope records, its
+                                restart tables, its tunnel records and its lock
+    k3d/                        the records of the clusters that px-k3d created
   deploy/<cluster>/    the rendered deployment directory: compose.yaml,
-                       ports.generated.env, topology.env, services.tsv
+                       ports.generated.env, topology.env, sizing.tsv, services.tsv,
+                       render.env
+  deploy-k8s/<cluster>/  the rendered Kubernetes deployment: manifests/, groups/,
+                       ports.generated.env, topology.env, sizing.tsv, services.tsv,
+                       requests.tsv, render.env; push-<run id>/ is the render of
+                       px-cluster push
   dist/                the verified distributions, and pins.env, the pins that trust on
                        first use recorded
   build/phoenix/       the record and the log of the local Phoenix build: build.tsv holds
@@ -524,14 +739,20 @@ loader evaluates stages in the order below, and **the first stage that defines a
 
 | # | Stage | Origin | Default location |
 |---|---|---|---|
-| 1 | Process environment | `env` | Exported `PX_*` variables |
+| 0 | Command line | `cli` | `-e`, `--class`, `--backend`, `--cluster`, and option targets |
+| 1 | Process environment | `environment` | Exported `PX_*` environment variables |
 | 2 | Command-line configuration files | the file path | `--config FILE` |
+| 2a | Cluster target file | `target` | `PX_K8S_TARGET`, outside the tree |
+| 2b | Cluster record | `cluster` | `$PX_OUT/$PX_STATE_DIR/cluster-<cluster>.env` |
 | 3 | Local environment overrides | `local` | `docker/env/local.env` |
+| 3a | Enabled plug-ins | `plugin:<id>` | Sizing and JVM settings from each `plugin.env` |
 | 4 | Run class defaults | `class:<name>` | `docker/env/class-<class>.env` |
+| 4a | Backend defaults | `backend:px-k3d`, `backend:k8s` | `k8s/env/k3d.env`, `k8s/env/k8s.env` |
 | 5 | Baseline defaults | `defaults` | `docker/env/defaults.env` (mandatory) |
 | 6 | Component version definitions | `versions` | `docker/versions.env` |
 | 7 | Local version overrides | `versions-local` | `docker/versions.local.env` |
 | 8 | Generated port map | `ports` | `<deployment directory>/ports.generated.env` |
+| | Derived values | `derived` | Version selections, `PX_ENV_DIR`, and command defaults |
 
 Because a later stage never overwrites a value set by an earlier one, explicit overrides always win
 over defaults. `docker/versions.local.env` holds operator-declared pins (such as base image
@@ -546,8 +767,44 @@ run class must come from the command line, the environment, a `--config` file, o
 declaring it in a later stage is too late to apply.
 
 `local.env` is also where operators configure `PX_DOCKER_BIN` when the Docker CLI lives outside the
-standard paths checked by the backend. Every `px-*` command reads `local.env` directly, and the
-`private` rule keeps that value from leaking into child processes.
+standard paths checked by the backend, as well as `PX_KUBECTL_BIN` for `kubectl`. Every `px-*`
+command reads `local.env` directly, and the `private` rule keeps both values from leaking into child
+processes. When `PX_BACKEND=k8s` is set, the loader reads `k8s/env/k8s.env` after the run class and
+before the baseline defaults, loading `k8s/env/k3d.env` (the local `px-k3d` cluster profile) right
+before `k8s.env` unless `PX_K8S_TARGET` points to an external cluster. Any target file named by
+`PX_K8S_TARGET` is loaded right after `--config` files and must lie outside the repository working
+tree.
+
+**The cluster record.** After creating the cluster scope, `px-cluster up` writes the cluster record
+at `$PX_OUT/$PX_STATE_DIR/cluster-<cluster>.env`. It captures every setting supplied to bring-up via
+the command line, `--config` files, and the target file as literal `NAME='VALUE'` assignments (so
+later edits to external files do not alter the running cluster's configuration), along with
+`PX_BACKEND` and `PX_RUN_CLASS` regardless of origin. Per-invocation flags and path-locating
+settings are omitted. The record never holds `PX_VERBOSE`, `PX_DRY_RUN`, `PX_STRICT_CONFIG`,
+`PX_KEEP`, `PX_SCOPE_ID`, `PX_DEPLOYMENT_DIR`, `PX_OUT`, `PX_STATE_DIR`, `PX_CLUSTER_ID`,
+`PX_FORCE` and `PX_LOG_FILE`. Later commands targeting the cluster load this record at stage 2b, so
+you do not need to repeat `--class`, `--backend`, `-e`, or `--config` after bring-up, while explicit
+overrides from earlier stages still win; `px-cluster config` reports origin `cluster` for each
+recorded value. If an earlier stage leaves `PX_OUT`, `PX_STATE_DIR`, or `PX_CLUSTER_ID` unset, the
+loader resolves them from `local.env` first to find the cluster record. Because cluster names are
+unique across backends, passing a `PX_BACKEND` that conflicts with the recorded backend exits with
+code 2 and names the stage that set the conflicting value. Both `px-cluster render` and
+`px-cluster push` write their render-time settings in the same format to `render.env` inside the
+deployment directory. When provisioning from a directory, `px-cluster up DIR` loads `DIR/render.env`
+after any `--config` files (so the backend, run class, and target do not need to be repeated while
+`-e` and environment settings still win) and exits with code 2 if the active target differs from the
+rendered target. The cluster record saves these render settings below command-line overrides so a
+cluster brought up from a pre-rendered directory scales with the parameters used to render it.
+`px-cluster scale` updates the recorded replica count in place, `px-cluster down` removes the
+record, and `down --keep` retains it. Running `px-cluster up` against an active cluster exits with
+code 2. If a cluster record's underlying scope no longer exists, the record is treated as stale:
+`up` refuses to run unless `PX_FORCE=1` is set, while `px-cluster down` removes it.
+
+**The run class of a suite.** `px-suite` resolves its run class through the same precedence rules.
+Because the run class in the cluster record takes priority over any class declared inside a suite
+file, running a suite against an active cluster does not require `--class`, while an explicit
+`--class` (or `-e PX_RUN_CLASS`) overrides both. Run classes declared by a suite file or its
+individual tests apply only when neither the command line nor an active cluster record sets one.
 
 Because the generated port map is a runtime artifact, stage 8 loads it from the rendered deployment
 directory under `$PX_OUT` rather than from the source tree; setting `PX_PORT_MAP_ENV` points stage
@@ -959,10 +1216,11 @@ stdout with a `result RESULT CODE SESSION_DIR` row; an interrupted session emits
 The self-test suite in `test/run-tests.sh` runs without a container runtime, network access, or a
 prior Maven build, so it works on a developer laptop or inside the pre-commit CI container. It emits
 TAP output and exits with code 1 on any assertion failure. To guard the backend boundary, it
-verifies through three independent layers that nothing outside the active backend invokes a
-container runtime or Kubernetes CLI directly: a static source scanner with a documented allowlist
-that fails on stale entries, a runtime shell trap that exits with code 2 on unauthorized calls, and
-a mock runtime shim tested with a negative control, a simulated hostile driver, and a positive
-control. These three layers are documented in `docs/backends.md`. Using the same mock runtime, the
-suite tests every substrate contract function and every `px-cluster` subcommand, and finishes by
-verifying that no new files or directories were left under the working tree root.
+verifies through three independent layers that nothing outside the two backends and `px-k3d`
+invokes a container runtime, Kubernetes CLI, or registry client directly, and that each invokes
+only its own toolchain: a static source scanner with a documented allowlist that fails on stale
+entries, a runtime shell trap that exits with code 2 on unauthorized calls, and a mock runtime shim
+tested with a negative control, a simulated hostile driver, and a positive control. These three
+layers are documented in `docs/backends.md`. Using the same mock runtime, the suite tests every
+substrate contract function and every `px-cluster` subcommand, and finishes by verifying that no
+new files or directories were left under the working tree root.

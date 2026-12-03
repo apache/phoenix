@@ -64,6 +64,7 @@ runs/<run-id>/
   metrics/host.tsv              the host samples of px-collect                     optional
   metrics/container/<role>-<index>.tsv  the samples of one instance               optional
   metrics/hiccup/<role>-<index>.hlog    the jHiccup log of one target JVM         optional
+  metrics/hiccup/<role>-<index>.<n>.hlog  the log of the n-th JVM of a target    optional
   metrics/hiccup/control.hlog   the jHiccup log of the idle control JVM            optional
   cluster/images.tsv            the image of each instance
   cluster/topology.env          the topology and version record of the deployment
@@ -82,6 +83,7 @@ runs/<run-id>/
   logs/px-run.log               the log lines of px-run until the finalization     optional
   logs/collect.log              the remote tool output and the sampler log         optional
   logs/instance/<role>-<index>.log  the daemon log of each instance
+  logs/instance/<role>-<index>.previous.log  the previous container, Kubernetes  optional
   logs/gc/<role>-<index>.log    the garbage-collection log of each JVM instance     optional
   plugins/<id>/                 the output of each plug-in, its hooks.tsv           optional
   plugins/<id>/manifest.tsv     the output manifest of a plug-in                    optional
@@ -195,6 +197,7 @@ final row of that type.
 | `stage` | name ts_ms | marks a `px-run` milestone that a disruption trigger can reference |
 | `verb` | verb exit_code elapsed_ms timed_out | one row per verb call, with timed_out 0 or 1 |
 | `version` | phase component version | substrate tooling versions from `sb_version_info` |
+| `preflight` | check status detail | host preflight check rows captured during cluster bring-up |
 | `instance` | phase role index instance_id state ready image_ref node | state of each instance |
 | `restart` | phase role index count | records the container restart count per snapshot |
 | `sample` | phase ts_ms role index cpu_pct mem_bytes mem_limit_bytes ... | resource usage sample |
@@ -202,7 +205,7 @@ final row of that type.
 | `term` | role index reason exit_code signal finished_at | evidence of an unplanned state change |
 | `oom` | role index oom evidence | out-of-memory evidence of an unplanned instance change |
 | `quiet` | kind, followed by the fields for that kind below | results of the quiet-host check |
-| `contamination` | cause detail | `quiet-host` or `sizing`, marking time evidence as not valid |
+| `contamination` | cause detail | `quiet-host`, `dedicated-node`, or `sizing`: no time evidence |
 | `monitor` | phase dir | records the run directory of the background health monitor |
 | `disrupt` | ordinal kind when action role index argument state | the final row for each counts |
 | `action` | ts_ms action role index argument state exit_code | one injected disruption action |
@@ -214,16 +217,29 @@ final row of that type.
 | `result` | exit_code name anomaly | the final row; a record lacking this row was interrupted |
 
 A `quiet` row is either `sample ts_ms load_pct threshold_pct` or
-`result state samples waited_s load_pct`. A `diff` verdict is `unchanged`, `planned`, `unplanned`,
-`vanished`, or `unknown`. A `quiet` result state is `quiet`, `contaminated`, `refused`,
-`unmeasured`, or `off`. A `disrupt` kind is `offset` (with `when` in seconds after `run` starts) or
+`quiet_host state samples waited_s load_pct` (the rows of `px-tool quiet-host` without its closing
+`result` row). The `preflight` rows record the contents of `preflight.tsv`, written to the
+deployment directory by a passing host preflight during `px-cluster up` and kept across scaling; a
+cluster not brought up by `px-cluster up` has none. A `diff` verdict is `unchanged`, `planned`,
+`unplanned`, `vanished`, or `unknown`. A `quiet_host` state is `quiet`, `contaminated`, `refused`,
+`unmeasured`, or `off`. On a remote Kubernetes target, where the dedicated-node check replaces the
+quiet-host check (local `px-k3d` clusters still run the quiet-host check like Compose), the state
+is `dedicated` (the target sets `PX_K8S_DEDICATED_NODES=1`, so timing evidence counts),
+`undeclared` (unset, recording `dedicated-node` contamination), or `refused` (unset on a run
+requiring a quiet host, stopping before `prepare` with exit code 2). `px-run` records `quiet-host`
+and `dedicated-node` rows before `prepare`, and records `sizing` after a measurement run's workload
+based on `cluster.resources`: an `ADVISORY` row (resource shortfall) copies its detail text, a
+`SKIP` row (missing evidence) prefixes its detail with `unmeasured: `, and an `ERROR` or absent row
+records `unmeasured: ` plus the reason. A run whose workload did not execute gets no `sizing` row,
+and sizing overrides from the class table are recorded in the `sizing` manifest member rather than
+as contamination. A `disrupt` kind is `offset` (with `when` in seconds after `run` starts) or
 `phase` (naming a lifecycle milestone). A `disrupt` state is `pending`, `ok`, `skip`, `fail`, or
-`missed`; `missed` means an anchor opened and closed before `px-run` saw it open, so the
-disruption never fired (a matching `skip` row also records it). A `recover` state is `ok`,
-`timeout`, or `fail`, with `recovered_ms` empty unless the state is `ok`. A `sample` phase is `pre`
-or `post` for boundary snapshots, or `monitor` for continuous health-monitor samples from run start
-onward. The `plugins` context row lists enabled plug-in ids separated by spaces. The `instance`,
-`sample`, `term`, `oom`, and `phase` fields follow "Schemas" in `docs/backends.md`.
+`missed`; `missed` means an anchor opened and closed before `px-run` saw it open, so the disruption
+never fired (a matching `skip` row also records it). A `recover` state is `ok`, `timeout`, or
+`fail`, with `recovered_ms` empty unless the state is `ok`. A `sample` phase is `pre` or `post` for
+boundary snapshots, or `monitor` for continuous health-monitor samples from run start onward. The
+`plugins` context row lists enabled plug-in ids separated by spaces. The `instance`, `sample`,
+`term`, `oom`, and `phase` fields follow "Schemas" in `docs/backends.md`.
 
 ## stages.tsv
 
@@ -491,7 +507,7 @@ arrived completely are retained, the file currently in flight remains at `<path>
 TERM arrives after the verb has already written its own `pherf.bundle` row, both the completed copy
 and that verdict row are preserved. Because a cancelled execution produces neither `run.tsv` nor
 `report.json`, the `report` verb emits no steady-state metrics from the copied bundle. Instead, the
-archived copy serves as diagnostic evidence for downstream inspection: `-analyze` evaluates it as a
+archived copy provides diagnostic evidence for downstream inspection: `-analyze` evaluates it as a
 replicate with an overall result of `FAIL` because its `pherf.fleet.agents` verdict row is `FAIL`
 for a `CANCELLED` run.
 
@@ -523,13 +539,61 @@ the load generator rather than a cluster daemon. The one exception is `container
 target includes the `pherf` role group because it samples from outside the container and
 `cluster.resources` needs the load generator's CPU usage. Collectors reach the cluster only through
 `sb_exec`, copy remote files by streaming `cat`, and capture remote tool diagnostics in
-`logs/collect.log`. Each sample row in `metrics/host.tsv` and
-`metrics/container/<role>-<index>.tsv` records one sampling pass at `PX_COLLECT_INTERVAL_S`,
-ending with `run_class` and `contamination`; because the first pass runs before `run` starts and
-the final pass runs after it finishes, the sample series spans the workload. A counter delta in
-`traces/counters.tsv` is valid only for a RegionServer that kept the same JVM throughout the run,
-because a restarted JVM resets its counters to 0 and the instance's `diff` row in `run-record.tsv`
-records the restart.
+`logs/collect.log`. On each target instance, remote artifacts are staged under
+`/tmp/px/<run-id>/collect/<collector>/`. After copying an artifact into the bundle, a second
+`sb_exec` call removes the remote file along with any parent directories up to `/tmp/px/<run-id>`
+that become empty, leaving any directory that still holds the driver working directory or another
+artifact file. If copying fails, the file stays on the target as diagnostic evidence and its index
+row records the failure. This cleanup applies to both automated runs and manual collections, and
+`PX_KEEP` does not change it. Each sample row in `metrics/host.tsv` and
+`metrics/container/<role>-<index>.tsv` records one sampling pass at `PX_COLLECT_INTERVAL_S`
+(default 5 s), ending with `run_class` and `contamination`; because the first pass runs before
+`run` starts and the final pass runs after it finishes, the sample series spans the workload.
+
+**The collector files.** The collectors write the following per-target and host telemetry files
+(the `traces/` files are detailed below):
+
+| File | Format | Content |
+|---|---|---|
+| `profiles/<role>-<index>.jfr` | async-profiler JFR | CPU (7919 us) and allocation samples |
+| `jfr/<role>-<index>.jfr` | JDK JFR recording | GC, lock, park, I/O, and thread events |
+| `metrics/hiccup/*.hlog` | jHiccup HdrHistogram log | stalls in ms per `PX_COLLECT_INTERVAL_S` |
+| `metrics/host.tsv` | tabular export (first header below) | one host sample row per pass |
+| `metrics/container/<role>-<index>.tsv` | tabular export (second header) | one row per pass |
+
+```text
+ts_ms	load_pct	mem_available_bytes	mem_total_bytes	run_class	contamination
+```
+
+```text
+ts_ms	role	index	cpu_pct	mem_bytes	mem_limit_bytes	rx_bytes	tx_bytes	blk_read_bytes
+blk_write_bytes	run_class	contamination
+```
+
+The first header above defines the schema of `metrics/host.tsv`, and the second defines the
+single-line header of `metrics/container/<role>-<index>.tsv` (wrapped here for display).
+
+In `metrics/host.tsv`, `load_pct` is the one-minute load average of the host running the harness as
+an integer percentage of its processor count, leaving a field empty when its source is unavailable.
+In `metrics/container/<role>-<index>.tsv`, `cpu_pct` is CPU usage as a percentage of one core, so
+`100` means one full core and values above `100` mean multi-core usage (from `docker stats` on
+Compose and from `kubectl top` millicores divided by 10 on Kubernetes). On Kubernetes, where the
+Metrics API reports only CPU and memory usage, the network and block I/O columns stay empty.
+
+Each `profiles/<role>-<index>.jfr` recording captures `jdk.ExecutionSample` CPU samples every
+7919 us along with `jdk.ObjectAllocationInNewTLAB` and `jdk.ObjectAllocationOutsideTLAB` allocation
+samples across all stack frames in one session, and records the active async-profiler sampling
+engine and interval (in ns) as `jdk.ActiveSetting` events (`engine` and `interval`). Each
+`jfr/<role>-<index>.jfr` recording is started via `jcmd JFR.start settings=profile` to capture GC,
+monitor lock (`jdk.JavaMonitorEnter`), thread park (`jdk.ThreadPark`), socket and file I/O, and
+thread events. Async-profiler uses Linux `perf` events when the container has permission to open
+them and falls back to `ctimer` otherwise (`ctimer` on Docker Desktop). Because the harness grants
+no extra Linux capabilities to containers, check the recorded engine in the JFR file and compare
+CPU profiles only across runs that used the same sampling engine. Under the default target
+selection, `client-0` and `tooling-0` record `skip` rows for `profile`, `jfr`, and `hiccup`
+(`no JVM or no such instance in client-0`) because neither container runs a persistent daemon JVM
+when collection begins: the Pherf workload JVM starts later inside `run`, leaving container
+resource samples as its only collector telemetry.
 
 **The summaries.** When stopped, the periodic samplers append summary metrics to
 `metrics/aggregate.tsv` under their collector source. For each
@@ -566,14 +630,86 @@ JVM, or missing the tool needed by `jfr` or `trace`), or `fail` (any other fault
 missing async-profiler or jHiccup binary). The path named by an `ok` row becomes a required path in
 the artifact inventory, so a missing file from a successful collection fails `px-bundle validate`.
 For any other status, the file is optional: if stopping a `profile` or `jfr` session fails, the
-collector still copies any partial recording it can retrieve and logs it under a `fail` row.
+collector still copies any partial recording it can retrieve and logs it under a `fail` row. A
+retrieved jHiccup log is marked `ok` only when it contains at least one recorded interval line,
+with the detail column reporting the interval count. A header-only log is marked `skip` ("the JVM
+was replaced before its first interval") if the sampler later attached or tried to attach to a
+replacement JVM on that instance, and `fail` ("holds no interval") otherwise, so both the control
+JVM log and the log from the latest JVM of each target instance must contain intervals. A failed
+attach to a replacement JVM writes its own `fail` row under target `<role>-<index>.<n>` with an
+empty file column. The excerpt below shows `metrics/index.tsv` from a default three-RegionServer
+run with all six collectors active:
+
+```text
+profile	client-0	skip		no JVM or no such instance in client-0
+profile	tooling-0	skip		no JVM or no such instance in tooling-0
+trace	start	ok	traces/start.tsv	480 counters
+trace	stop	ok	traces/stop.tsv	480 counters
+trace	counters	ok	traces/counters.tsv	the change of each counter over the run
+hiccup	control	ok	metrics/hiccup/control.hlog	the log of the idle control JVM, 16 intervals
+hiccup	regionserver-2	ok	metrics/hiccup/regionserver-2.hlog	the jHiccup log, 17 intervals
+container	regionserver-2	ok	metrics/container/regionserver-2.tsv	18 samples
+profile	regionserver-2	ok	profiles/regionserver-2.jfr	the profile stop
+```
+
+**jHiccup across a recovery.** At collection startup, the `hiccup` sampler attaches jHiccup to the
+daemon JVM of each target instance. When `px-run` injects a `kill` or `restart` disruption, that
+JVM is replaced: Compose restarts the container in place, and Kubernetes recreates the pod with a
+new uid. On each sampling pass, the sampler checks `recover` rows in `run-record.tsv`; for each new
+entry from a `kill` or `restart` disruption on a target instance, it attaches jHiccup to the
+replacement JVM regardless of recovery outcome, bounded by the remaining `--duration`. Any recover
+rows written before collection started are treated as already handled, and a standalone collection
+without a run record attaches only once at startup. The n-th JVM of an instance writes to its own
+log file so output from replaced JVMs is kept: the first JVM writes `<role>-<index>.hlog`, and each
+later JVM writes `<role>-<index>.<n>.hlog` under the matching index target name. Because remote
+staging files survive the restart (in the container's writable layer on Compose or on the pod's
+`tmp` claim on Kubernetes), stop copies every log.
+
+**The trace counters.** At collection startup and shutdown, the `trace` collector runs
+`px-trace-counters` inside `client` 0 to query JMX over HTTP without starting a JVM, polling all
+`PX_RS_COUNT` RegionServers regardless of `--targets` (and recording `-` as the target in
+`collect/started.tsv`). For each RegionServer, it inspects five MBeans (the HBase `Server` bean
+plus `PhoenixIndexer`, `GlobalIndexChecker`, `PhoenixMetadata`, and `MetadataCaching`) and emits
+every integer attribute ending in `Count` or `_num_ops`, omitting unpublished beans. Both
+`traces/start.tsv` and `traces/stop.tsv` use the header `role index bean counter value`, and
+`traces/counters.tsv` joins them under `role index bean counter start stop delta` (`role` is
+`regionserver`, `delta` is `stop - start`; a counter seen only at stop leaves `start` and `delta`
+empty, and one seen only at start is omitted). Because several `*Count` attributes are gauges
+(`regionCount`, `storeCount`, and `storeFileCount`), their delta shows a net level change rather
+than cumulative work. A counter delta is valid only for a RegionServer that kept the same JVM
+throughout the run, because a JVM restart resets counters to 0 and is recorded in the instance's
+`diff` row in `run-record.tsv`. An unresponsive RegionServer writes a `fail` row (giving
+`collector.trace` an `ADVISORY` verdict); if `client` 0 lacks the reader utility or is absent or
+not running, the collector writes a `skip` row under target `cluster`. Because `px-bundle metrics`
+does not read the trace files, open `traces/counters.tsv` directly and divide deltas by the
+`pherf.operations` metric of `steady@pherf` to compare runs of different lengths:
+
+```text
+role	index	bean	counter	start	stop	delta
+regionserver	0	Server	totalRequestCount	812	6906	6094
+regionserver	0	Server	rpcScanRequestCount	160	6233	6073
+regionserver	0	Server	storeFileCount	6	6	0
+regionserver	1	Server	totalRequestCount	790	6777	5987
+regionserver	1	Server	rpcScanRequestCount	151	6117	5966
+regionserver	1	Server	storeFileCount	5	5	0
+regionserver	2	Server	totalRequestCount	803	6780	5977
+regionserver	2	Server	rpcScanRequestCount	149	6106	5957
+regionserver	2	Server	storeFileCount	6	6	0
+regionserver	0	PhoenixMetadata	metadataCacheHitCount	13	27	14
+```
+
+In this sample, request traffic distributed evenly across all three RegionServers while
+`storeFileCount` stayed unchanged.
 
 **The verdict.** Each collector writes one verdict row under `collector.<name>` with evidence class
 `none` and source `collector:<name>`: `ADVISORY` if any target row failed, `PASS` if none failed
-and at least one succeeded with `ok`, or `SKIP` otherwise. A sampler that fails to start or stop
-within its timeout bound also writes `ADVISORY`, and `px-run` writes `ADVISORY` for each configured
-collector if `px-collect start` or `stop` exits with a code other than 0 or 1. Collectors never
-emit `FAIL` or `ERROR` verdicts, so lost telemetry never fails a workload run.
+and at least one succeeded with `ok`, or `SKIP` otherwise. A header-only jHiccup log therefore
+never yields `PASS`: it produces `ADVISORY` unless a replacement JVM for that instance recorded
+interval data, while a target instance that jHiccup could never attach to stays a `skip` row with
+its skip reason. A sampler that fails to start or stop within its timeout bound also writes
+`ADVISORY`, and `px-run` writes `ADVISORY` for each configured collector if `px-collect start` or
+`stop` exits with a code other than 0 or 1. Collectors never emit `FAIL` or `ERROR` verdicts, so
+lost telemetry never fails a workload run.
 
 **The bounds.** Each `px-collect` call made by `px-run` budgets one `PX_TIMEOUT_VERB` interval per
 synchronous step: one each for `profile`, `jfr`, and `trace`, plus one shared interval for the
@@ -644,7 +780,14 @@ below is required; unknown strings are `""` and unknown numbers are `null`.
   ],
   "artifacts": [
     { "path": "run-record.tsv", "status": "present", "required": true, "reason": "" }
-  ]
+  ],
+  "kubernetes": {
+    "api_version": "v1.37.2+k3s1",
+    "mesh": "namespace.sidecar-injector.istio.io",
+    "placement": [ { "role": "regionserver", "index": 0, "pod": "regionserver-0",
+      "node": "k3d-px-agent-0" } ],
+    "registry_digests": [ { "image_ref": "phoenix-harness:local", "digest": "sha256:..." } ]
+  }
 }
 ```
 
@@ -663,6 +806,7 @@ below is required; unknown strings are `""` and unknown numbers are `null`.
 | `steady` | `stages.tsv`, `metrics/aggregate.tsv` | each steady-state window and its metrics |
 | `disruptions` | `disrupt` and `recover` rows | each disruption and its recovery outcome |
 | `artifacts` | `pb_artifact_rows` | the complete file inventory of the bundle |
+| `kubernetes` | `version`, `preflight`, `instance` pre rows, `cluster/images.tsv` | for k8s runs |
 
 `run.started_ms` is the timestamp of the first `px-run` milestone, `run.ended_ms` is when the
 manifest is written, and `run.result` is the merged outcome from `px-report`. `quiet_host.state`
@@ -681,6 +825,16 @@ measurement cluster rendered with identical settings share the same digest and d
 `docker/env/override-groups-24g.env` produces a new digest and lists the changed variables under
 `overrides` (`PX_DN_COUNT`, `PX_RS_COUNT`, and `PX_HDFS_REPLICATION` for the micro overlay), so
 both sides of a timing comparison must use the same overlays.
+
+**The kubernetes member.** Included only for runs on the Kubernetes backend, leaving Compose
+manifests unchanged. `api_version` holds the `api_server` value from the pre-run version rows, and
+`placement` records the pod and node for each instance in the pre-run snapshot. The optional `mesh`
+field records the Istio sidecar injector webhook from the `mesh_injector ok` preflight row during
+cluster bring-up; runs on flat deployments or clusters not brought up via `px-cluster up` omit
+`mesh`, so a bundle never reports a service mesh that preflight did not verify. Bundle validation
+does not inspect `mesh`. `registry_digests` lists each image reference from `cluster/images.tsv`
+once with the trailing `sha256` digest of its image ID, capturing the digest resolved by the nodes
+(the registry digest for a pulled image or the content digest for an imported one).
 
 **The anomaly member.** Set to `null` when no instance changed state without a planned action
 (matching anomaly flag `no` in the `result` row of `run-record.tsv`). Otherwise it has the shape:
@@ -781,7 +935,14 @@ bundle does not exist or no finished bundle exists. Validation checks:
 5. `versions`, `images`, `tables`, and `quiet_host.tags` exist with the right types; each `images`
    entry has `image_id`; each `tables` entry has `update_cache_frequency`; and `anomaly` is `null`
    or an object with `aborted`, `abort_ms`, and at least one `instances` entry containing all
-   fields shown above.
+   fields shown above. A `k8s` bundle with a scope also requires non-empty `kubernetes.api_version`,
+   non-empty `kubernetes.placement` where each entry names its node, and non-empty
+   `kubernetes.registry_digests` where each digest matches `sha256:<64 hex>`, emitting one check
+   row each for `kubernetes.api_version`, `kubernetes.placement`, and `kubernetes.registry_digests`
+   (Compose bundles emit none of these rows). `sizing` must be `null` when `cluster/sizing.tsv` is
+   absent, and otherwise an object with string fields `table`, `backend`, and `digest`, numeric
+   `mem_mib`, and array `overrides`, with `digest` matching the value recomputed from
+   `cluster/sizing.tsv`.
 6. `steady` has at least one `steady@` entry with a closed window. Each entry has a name and
    integer `start_ms` and `end_ms` with `end_ms >= start_ms` (naming the specific defect when
    invalid). Each entry has all five steady-state metric keys, and every non-`null` metric lies
@@ -881,9 +1042,10 @@ check script hardcodes a threshold literal. An enabled plug-in's `thresholds` ho
 `key=value` lines that override existing keys or add new ones without altering other keys. Run
 configuration can also override keys via `PX_THRESHOLD_<KEY>` (the key uppercased with dots
 replaced by underscores, such as `PX_THRESHOLD_LOG_WARNINGS_MAX=5`). Precedence runs from lowest to
-highest: the base properties file, run-class or `--config` files, plug-in `thresholds` hooks in
-`PX_PLUGINS` order, and explicit operator values from the environment or `px-run -e`. A plug-in
-thus overrides run-class defaults (matching the config loader), while explicit operator values win
+highest: the base properties file, run-class, `--config`, or backend default files
+(`k8s/env/k8s.env` sets the Kubernetes recovery bound), plug-in `thresholds` hooks in `PX_PLUGINS`
+order, and explicit operator values from the environment or `px-run -e`. A plug-in thus overrides
+run-class and backend defaults (matching the config loader), while explicit operator values win
 over everything. Any `PX_THRESHOLD_<KEY>` matching no key in the base file or enabled plug-ins is
 rejected as a usage error so typos never silently fall back to defaults. `px-run` resolves the
 threshold set once before the first verb (including in `-n` dry runs): an unknown variable or a
@@ -906,7 +1068,7 @@ missing, causing the calling check to record an `ERROR` verdict.
 | `gc.pause_ms.max` | 1000 | longest garbage-collection pause of any JVM instance, in milliseconds |
 | `gc.full.max` | 0 | G1 full collections and evacuation failures during the timed windows |
 | `cpu.saturation_pct.max` | 90 | minimum CPU share, in %, for a `cluster.resources` shortfall |
-| `recovery.seconds.max` | 120 | recovery time (mttr) of each injected disruption, in seconds |
+| `recovery.seconds.max` | 120 | maximum MTTR per disruption, in seconds (230 on Kubernetes) |
 | `post_recovery.faults.max` | 0 | readiness or probe faults remaining after the final recovery |
 | `steady.p99_ms.max` | 1000 | highest `query_latency.p99_ms` of any steady window, in ms |
 | `steady.attainment_pct.min` | 90 | lowest `achieved_qps` of a window, as a % of `offered_rate` |
@@ -917,8 +1079,8 @@ missing, causing the calling check to record an `ERROR` verdict.
 | Check | Evidence | Over the threshold | Class |
 |---|---|---|---|
 | `cluster.wrapper` | `verb` rows with timed_out set or an exit code above 128 | `FAIL` | none |
-| `cluster.restart` | `diff` rows `unplanned` or `vanished`, plus `abort` rows | `ERROR` | count |
-| `cluster.oom` | `oom`, `sb_oom_killed`, and `sample` peaks | kill `ERROR`, peak `FAIL` | count |
+| `cluster.restart` | `diff` `unplanned` and `vanished`, `abort`, live counts | `ERROR` | count |
+| `cluster.oom` | `oom`, `sb_oom_killed`, all `sample` peaks | kill `ERROR`, peak `FAIL` | count |
 | `cluster.log` | `sb_logs` output since run start | errors `FAIL`, warnings `ADVISORY` | count |
 | `cluster.gc` | the GC log of each JVM instance retrieved via `sb_copy_out` | `FAIL` | duration |
 | `cluster.resources` | `cluster.oom`, the GC logs, and container samples | `ADVISORY` | none |
@@ -928,22 +1090,28 @@ missing, causing the calling check to record an `ERROR` verdict.
 Any subject lacking applicable evidence writes `SKIP` with the reason (no cluster, no disruption,
 no GC log, etc.). `cluster.recovery` emits `FAIL` for any `fail` (failed injection) or `missed`
 disruption or when recovery time exceeds the threshold; it emits `SKIP` only when no disruption is
-`ok`, `fail`, or `missed` (`skip` or unfired entries give no recovery evidence). `cluster.log`
-saves each daemon log in `logs/instance/`, and `cluster.gc` saves each GC log in `logs/gc/`. When a
-planned action covered an instance, `cluster.log` still archives its log but excludes its lines
-from error and warning counts. It also excludes any line logged by any instance during a
-disruption's recovery window (from the injection timestamp to the `recover` row's recovery
-timestamp, with 2 s of slack at each end), because an intentional fault causes peer instances to
-log expected errors such as a DataNode whose write pipeline from a killed RegionServer breaks. Each
-line's timestamp comes from its leading UTC date and time. Lines logged after the recovery window
-are counted as usual, and `cluster.post_recovery` checks for any remaining faults. Because
-instances in the `pherf` group of `cluster/services.tsv` (the Distributed Pherf controller and
-agents) act as the load generator rather than cluster daemons, `cluster.log` archives their logs
-without counting their lines and notes them in the verdict detail as
-`load generator, kept and not counted`, while the restart, OOM, and container checks still monitor
-them. `cluster.log` also excludes known benign server log lines matching an entry in
-`suites/log-allow.txt`, and the verdict detail lists each matched entry (for example
-`1 allowed: hbase-dispatcher-delayqueue`). Each allowlist entry defines a unique `id`, a log
+`ok`, `fail`, or `missed` (`skip` or unfired entries give no recovery evidence). `cluster.restart`
+also compares each instance's live `sb_restart_count` against its post-run snapshot count (or
+pre-run count if post-run is absent), reporting any post-snapshot increase not already covered by
+an anomaly row as "restart count A to B after the post-run snapshot". For each instance counted by
+`cluster.restart` or `cluster.oom`, the check fetches the previous container log via
+`sb_logs ... previous=1` into `logs/instance/<role>-<index>.previous.log` and names it in the
+verdict detail, or notes "no previous log of <role>/<index>, exit N" when unavailable (exit 5 on
+Compose, or 6 when no previous container exists). `cluster.log` saves each daemon log in
+`logs/instance/`, and `cluster.gc` saves each GC log in `logs/gc/`. When a planned action covered
+an instance, `cluster.log` still archives its log but excludes its lines from error and warning
+counts. It also excludes any line logged by any instance during a disruption's recovery window
+(from the injection timestamp to the `recover` row's recovery timestamp, with 2 s of slack at each
+end), because an intentional fault causes peer instances to log expected errors such as a DataNode
+whose write pipeline from a killed RegionServer breaks. Each line's timestamp comes from its
+leading UTC date and time. Lines logged after the recovery window are counted as usual, and
+`cluster.post_recovery` checks for any remaining faults. Because instances in the `pherf` group of
+`cluster/services.tsv` (the Distributed Pherf controller and agents) act as the load generator
+rather than cluster daemons, `cluster.log` archives their logs without counting their lines and
+notes them in the verdict detail as `load generator, kept and not counted`, while the restart, OOM,
+and container checks still monitor them. `cluster.log` also excludes known benign server log lines
+matching an entry in `suites/log-allow.txt`, and the verdict detail lists each matched entry (for
+example `1 allowed: hbase-dispatcher-delayqueue`). Each allowlist entry defines a unique `id`, a log
 `level`, the exact `logger` name as formatted by the container image layout (the last two
 components of the class name right after the thread name), an awk regular expression `message`
 matched against the text after `<logger>: `, a per-instance `max` count of at least 1, an inclusive
@@ -1024,7 +1192,9 @@ still passes under `validation` and on a contaminated host.
 
 By contrast, `cluster.recovery` has class `none` and is never demoted. Its two-minute upper bound
 acts as a structural liveness gate across both run classes and on any host, leaving a wide margin
-above the typical 40 to 70 second recovery time rather than acting as a tight timing benchmark.
+above the typical 40 to 70 second recovery time rather than acting as a tight timing benchmark. On
+Kubernetes, the 230 s bound accounts for the extra time pod CPU limits add to a drain-aware
+restart, as derived in `k8s/env/k8s.env`.
 
 **Plug-in checks.** See "Check scripts" in `docs/PLUGINS.md`. A plug-in check writes verdict rows
 with `sx_verdict_row` and may record aggregate metrics with `pb_metric`. Any plug-in check that

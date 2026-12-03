@@ -17,20 +17,22 @@
 # Self-test suite for the harness. This suite requires no container runtime, network access, or
 # Maven build, enabling execution both on developer laptops and inside pre-commit containers.
 #
-# A primary goal of this suite is verifying the architectural boundary: no component outside
-# lib/backend/compose.sh may ever directly invoke a container runtime or Kubernetes CLI tool.
-# Because any single enforcement mechanism can be circumvented, verification is organized into
-# three independent layers:
+# A primary goal of this suite is verifying the architectural boundary: no component outside the
+# two backends and the local cluster manager may ever invoke a container runtime, a Kubernetes
+# tool, or a registry client, and each owner invokes only its own tool (lib/backend/compose.sh
+# invokes a container runtime and accesses the registry through it, lib/backend/k8s.sh invokes
+# kubectl, and bin/px-k3d invokes k3d). No file invokes a registry client. Because any single check
+# can be circumvented, verification is organized into three independent layers:
 #   Layer 1: A static scan across every file that can be executed, sourced, or rendered. It checks
-#            for runtime tool names and the backend engine variable. Every allowlist entry must
-#            include a justification, and the scan fails if an allowlist entry becomes stale.
-#   Layer 2: Verification of the runtime trap in lib/common.sh against the active function table
-#            of processes that source the library.
-#   Layer 3: Fake shims for the container runtime and each Kubernetes tool prepended to PATH.
-#            Negative controls run entry points that must never invoke a runtime, a hostile driver
-#            attempts to read the engine variable, and positive controls confirm that each fake
-#            shim records invocations when called.
-# The positive control validates that an empty log during negative controls is genuine evidence of
+#            for restricted tool names and the backend engine variable. Each allowlist entry must
+#            carry a justification reason, and the scan fails if an entry becomes stale.
+#   Layer 2: Verification of the runtime trap in lib/common.sh against the live function table of
+#            a process that sources the library.
+#   Layer 3: A fake container runtime, a stateful fake kubectl, and a fake shim for each of the
+#            other Kubernetes tools placed on PATH. Negative controls run the entry points that
+#            must never reach them, a hostile driver attempts to read the engine variable of each
+#            backend, and positive controls prove that each fake records calls when invoked.
+# The positive control validates that an empty log during a negative control is genuine evidence of
 # non-invocation rather than an artifact of a broken fixture.
 #
 # Defects found during review retain dedicated regression test cases wherever the fake runtime can
@@ -79,22 +81,46 @@ T_DEV="$(cd "$PX_HOME/.." && pwd)"
 T_COMMANDS="px-cluster px-suite px-run px-tool px-collect px-bundle px-report px-pherf px-k3d"
 
 # Restricted tool names enforced by Layer 1 and Layer 2: four container runtimes, the Kubernetes
-# container runtime client, and three Kubernetes tools. The shared library lib/common.sh installs
-# a blocking trap function for each name.
+# container runtime client, three Kubernetes tools, and four registry clients. The shared library
+# lib/common.sh installs a blocking trap function for each name. No file may reference a registry
+# client because the container runtime push command is the only permitted write to a registry.
 T_TRAP_NAMES="docker docker-compose podman nerdctl kubectl k3d helm crictl"
-T_RUNTIME_NAMES='docker|docker-compose|podman|nerdctl|kubectl|k3d|helm|crictl'
+T_TRAP_NAMES="$T_TRAP_NAMES skopeo crane regctl oras"
+T_REGISTRY_NAMES='skopeo|crane|regctl|oras'
+T_RUNTIME_NAMES='docker|docker-compose|podman|nerdctl|kubectl|k3d|helm|crictl|'"$T_REGISTRY_NAMES"
 T_K8S_NAMES='kubectl|k3d|helm|crictl'
 
 # Regular expressions for the Layer 1 static scan. The first pattern matches any restricted tool
 # name appearing as a standalone word; occurrences preceded by a slash, dot, or hyphen belong to a
 # filesystem path or compound identifier and are enforced by Layer 2 instead. The second pattern
 # isolates Kubernetes CLI tools for dedicated boundary checks. The third pattern detects internal
-# engine variables of the Compose backend; referencing them allows a script to invoke the runtime
-# by path and bypass shell function traps, so only the backend itself may reference them.
+# engine variables of each backend; reading one allows a script to invoke the runtime by path and
+# bypass shell function traps, so only the corresponding backend itself may reference it.
 T_RUNTIME_RE='(^|[^[:alnum:]_./-])('"$T_RUNTIME_NAMES"')([^[:alnum:]_-]|$)'
 T_K8S_RE='(^|[^[:alnum:]_./-])('"$T_K8S_NAMES"')([^[:alnum:]_-]|$)'
-T_ENGINE_RE='(^|[^[:alnum:]_])(PX_DOCKER_BIN|_PXC_ENGINE)([^[:alnum:]_]|$)'
+T_ENGINE_RE='(^|[^[:alnum:]_])(PX_DOCKER_BIN|_PXC_ENGINE|PX_KUBECTL_BIN|_PXK_KUBECTL|_PXD_K3D)'
+T_ENGINE_RE="$T_ENGINE_RE"'([^[:alnum:]_]|$)'
 T_SCAN_RE="$T_RUNTIME_RE|$T_ENGINE_RE"
+# Token-class boundary patterns for each owner. An owner may reference only the tokens of its own
+# class: compose.sh may reference only the container runtimes and their engine variables, k8s.sh
+# may reference only kubectl and its variables, and px-k3d may reference only k3d and its variable.
+# Each regular expression below matches a token that is foreign to the corresponding class.
+T_NOT_COMPOSE_RE='(^|[^[:alnum:]_./-])(kubectl|k3d|helm|crictl|'"$T_REGISTRY_NAMES"')'
+T_NOT_COMPOSE_RE="$T_NOT_COMPOSE_RE"'([^[:alnum:]_-]|$)'
+T_NOT_COMPOSE_RE="$T_NOT_COMPOSE_RE"'|(^|[^[:alnum:]_])(PX_KUBECTL_BIN|_PXK_KUBECTL|_PXD_K3D)'
+T_NOT_COMPOSE_RE="$T_NOT_COMPOSE_RE"'([^[:alnum:]_]|$)'
+T_NOT_K8S_RE='(^|[^[:alnum:]_./-])(docker|docker-compose|podman|nerdctl|k3d|helm|crictl|'
+T_NOT_K8S_RE="$T_NOT_K8S_RE$T_REGISTRY_NAMES"')([^[:alnum:]_-]|$)'
+T_NOT_K8S_RE="$T_NOT_K8S_RE"'|(^|[^[:alnum:]_])(PX_DOCKER_BIN|_PXC_ENGINE|_PXD_K3D)'
+T_NOT_K8S_RE="$T_NOT_K8S_RE"'([^[:alnum:]_]|$)'
+T_NOT_K3D_RE='(^|[^[:alnum:]_./-])(docker|docker-compose|podman|nerdctl|kubectl|helm|crictl|'
+T_NOT_K3D_RE="$T_NOT_K3D_RE$T_REGISTRY_NAMES"')([^[:alnum:]_-]|$)'
+T_NOT_K3D_RE="$T_NOT_K3D_RE"'|(^|[^[:alnum:]_])(PX_DOCKER_BIN|_PXC_ENGINE|PX_KUBECTL_BIN'
+T_NOT_K3D_RE="$T_NOT_K3D_RE"'|_PXK_KUBECTL)([^[:alnum:]_]|$)'
+# Patterns matching the token classes of the Kubernetes backend and the local cluster manager,
+# checked when verifying that their allowlist entries have not become stale.
+T_KUBECTL_RE='(^|[^[:alnum:]_./-])kubectl([^[:alnum:]_-]|$)'
+T_K3D_RE='(^|[^[:alnum:]_./-])k3d([^[:alnum:]_-]|$)'
 
 # Inline waiver marker honored by the Layer 1 static scan. Any source line carrying this directive
 # must document why the token is permitted, allowing lib/common.sh to define the trap functions.
@@ -157,6 +183,16 @@ T_H3_BIN=""
 T_H3_RUN=""
 T_H3_STATE=""
 T_H3_IN_TIME=""
+T_K1=""
+T_K8S_STATE=""
+T_K8S_OUT=""
+T_K1_A5=""
+# Image identifier reported for every pod by the fake kubectl shim, formatted as a 64-digit
+# hexadecimal digest.
+T_K8S_IMAGE_ID="sha256:f00dfeed00a5$(printf '0%.0s' $(seq 1 52))"
+T_K2=""
+T_K3S_PIN=""
+T_K2_BUNDLE=""
 
 # Default CLI options for executing against the fake selftest cluster recorded by t_seed_deployment:
 # a full validation run configuration, and the cluster identifier option alone.
@@ -826,6 +862,19 @@ t_fixtures_shim() {
 # fault, so a case stages the fault without a timing assumption. A next.txt
 # file replaces the inventory after one listing, so a case stages a change
 # during a wait in the same way.
+#
+# The fake is also the fake registry. local-images.txt (id|ref|config) lists
+# the local images that image inspect finds by id or by reference; config is
+# the config digest of the descriptor annotation config.digest, as the
+# containerd image store reports it, and image ls with no reference lists
+# every id. tag records
+# the source of a reference in registry-tags.txt, and the RepoTags of an image
+# count its reference and the references that tag gave it. push appends "push <ref>
+# <id>" to registry.log and records the digest of the registry in
+# repo-digests.txt: the image id, or another digest with the flag
+# registry-digest-differs. push-fails makes a push fail, and
+# descriptor-fails an image inspect of the descriptors. login is refused,
+# because the harness never logs in.
 if [ -n "${PX_FAKE_DOCKER_LOG:-}" ]; then
   printf '%s\n' "$*" >>"$PX_FAKE_DOCKER_LOG"
 fi
@@ -1125,8 +1174,64 @@ build)
   fi
   printf 'fake: built\n'
   ;;
+login)
+  printf 'fake: the harness never logs in\n' >&2
+  exit 1
+  ;;
+tag)
+  printf '%s|%s\n' "${2:-}" "${1:-}" >>"$fake_state/registry-tags.txt"
+  ;;
+push)
+  if [ -e "$fake_state/push-fails" ]; then
+    printf 'fake: the registry refused the push\n' >&2
+    exit 1
+  fi
+  fake_id="$(awk -F '|' -v r="${1:-}" '$1 == r { v = $2 } END { print v }' \
+    "$fake_state/registry-tags.txt" 2>/dev/null)"
+  printf 'push %s %s\n' "${1:-}" "$fake_id" >>"$fake_state/registry.log"
+  fake_digest=$fake_id
+  if [ -e "$fake_state/registry-digest-differs" ]; then
+    fake_digest="sha256:$(printf 'e%.0s' $(seq 1 64))"
+  fi
+  printf '%s|%s@%s\n' "${1:-}" "${1%:*}" "$fake_digest" >>"$fake_state/repo-digests.txt"
+  ;;
 image)
-  if [ "${1:-}" = inspect ]; then
+  if [ "${1:-}" = ls ] && [ "${!#}" = --no-trunc ] && [ -f "$fake_state/local-images.txt" ]; then
+    cut -d'|' -f1 "$fake_state/local-images.txt"
+  elif [ "${1:-}" = inspect ] && [ -f "$fake_state/local-images.txt" ]; then
+    case "$*" in
+    *Descriptor*)
+      [ ! -e "$fake_state/descriptor-fails" ] || exit 1
+      shift 3
+      for fake_id in "$@"; do
+        awk -F '|' -v r="$fake_id" '$1 == r { a = ($3 == "") ? "" : \
+          "\"annotations\":{\"config.digest\":\"" $3 "\"},"
+          printf "%s {%s\"digest\":\"%s\"}\n", $1, a, $1; exit }' \
+          "$fake_state/local-images.txt"
+      done
+      ;;
+    *RepoDigests*)
+      awk -F '|' -v r="${!#}" '$1 == r { print $2 }' "$fake_state/repo-digests.txt" \
+        2>/dev/null
+      ;;
+    *RepoTags*)
+      # The names of an image: its reference, if any, and each reference that tag gave it.
+      {
+        awk -F '|' -v r="${!#}" '$1 == r && $2 != "" { print $2 }' "$fake_state/local-images.txt"
+        awk -F '|' -v r="${!#}" '$2 == r { print $1 }' "$fake_state/registry-tags.txt" 2>/dev/null
+      } | sort -u | grep -c . || true
+      ;;
+    *)
+      fake_id="$(awk -F '|' -v r="${!#}" '$1 == r || $2 == r { print $1; exit }' \
+        "$fake_state/local-images.txt")"
+      if [ -z "$fake_id" ]; then
+        printf 'Error: No such image: %s\n' "${!#}" >&2
+        exit 1
+      fi
+      printf '%s\n' "$fake_id"
+      ;;
+    esac
+  elif [ "${1:-}" = inspect ]; then
     printf 'sha256:f00dfeed0001\n'
   elif [ "${1:-}" = ls ] && [ ! -e "$fake_state/no-image" ] &&
     ! grep -qxF -- "${!#}" "$fake_state/missing-images" 2>/dev/null; then
@@ -1252,44 +1357,10 @@ compose)
     # The command learns its service, as a command of an instance would.
     export PX_FAKE_SERVICE=${1:-}
     shift
-    # The online regions of the cluster: one line of region-count per call,
-    # the last line repeating, and 12 without the file. Each call appends its
-    # time in milliseconds and its answer to region-count.log.
+    # The online regions of the cluster come from the helper that the fake
+    # kubectl shares.
     if [ "${1:-}" = px-region-count ]; then
-      fake_n=$(($(cat "$fake_state/region-count.log" 2>/dev/null | wc -l) + 1))
-      fake_value=12
-      if [ -f "$fake_state/region-count" ]; then
-        fake_value="$(awk -v n="$fake_n" 'NR <= n { v = $0 } END { print v }' \
-          "$fake_state/region-count")"
-      fi
-      fake_ms="$(date -u '+%s%3N' 2>/dev/null)"
-      case "$fake_ms" in
-      '' | *[!0-9]*) fake_ms="$(gdate -u '+%s%3N' 2>/dev/null || printf '0')" ;;
-      esac
-      printf '%s\t%s\n' "$fake_ms" "$fake_value" >>"$fake_state/region-count.log" 2>/dev/null
-      [ ! -e "$fake_state/region-count-fails" ] || exit 1
-      # With count-then-absent, each read after the first removes every
-      # RegionServer while the read runs, and the read still gives its count.
-      if [ -e "$fake_state/count-then-absent" ] && [ "$fake_n" -gt 1 ]; then
-        awk -F '|' '$2 != "regionserver"' "$fake_inv" >"$fake_state/absent.txt"
-        mv -f "$fake_state/absent.txt" "$fake_inv"
-      fi
-      # A RegionServer whose daemon JVM a STOP paused does not answer.
-      case "$(ps -o stat= -p "$(cat "$fake_state/jvm-pid" 2>/dev/null)" 2>/dev/null |
-        tr -d ' ')" in
-      T*)
-        printf 'px-region-count: regionserver 0 does not answer\n' >&2
-        exit 1
-        ;;
-      esac
-      # The line none is a RegionServer that answers without regionCount, as
-      # one does right after a restart or a rebalance.
-      if [ "$fake_value" = none ]; then
-        printf 'px-region-count: regionserver 0 publishes no regionCount\n' >&2
-        exit 1
-      fi
-      printf '%s\n' "$fake_value"
-      exit 0
+      exec "${0%/*}/fake-region-count"
     fi
     # The work directory of a driver, /tmp/px/<run-id> in client 0, lives in
     # the state directory, so an exec writes nothing to the /tmp of the host.
@@ -1374,11 +1445,58 @@ fi
 printf '%s\n' "$shim_out"
 SHIM_EOF
   chmod +x "$T_WORK/ps-shim"
-  for name in ${T_K8S_NAMES//|/ }; do
+  cat >"$T_SHIM_DIR/fake-region-count" <<'SHIM_EOF'
+#!/usr/bin/env bash
+# The online regions of the fake cluster, which an exec of px-region-count
+# reads through either fake: one line of region-count per call, the last line
+# repeating, and 12 without the file. Each call appends its time in
+# milliseconds and its answer to region-count.log.
+fake_state=${PX_FAKE_STATE_DIR:-/nonexistent}
+fake_n=$(($(cat "$fake_state/region-count.log" 2>/dev/null | wc -l) + 1))
+fake_value=12
+if [ -f "$fake_state/region-count" ]; then
+  fake_value="$(awk -v n="$fake_n" 'NR <= n { v = $0 } END { print v }' \
+    "$fake_state/region-count")"
+fi
+fake_ms="$(date -u '+%s%3N' 2>/dev/null)"
+case "$fake_ms" in
+'' | *[!0-9]*) fake_ms="$(gdate -u '+%s%3N' 2>/dev/null || printf '0')" ;;
+esac
+printf '%s\t%s\n' "$fake_ms" "$fake_value" >>"$fake_state/region-count.log" 2>/dev/null
+[ ! -e "$fake_state/region-count-fails" ] || exit 1
+# With count-then-absent, each read after the first removes every
+# RegionServer while the read runs, and the read still gives its count.
+if [ -e "$fake_state/count-then-absent" ] && [ "$fake_n" -gt 1 ]; then
+  for fake_file in "$fake_state/instances.txt" "$fake_state/k8s-pods.txt"; do
+    [ -f "$fake_file" ] || continue
+    awk -F '|' '$2 != "regionserver" && $3 != "regionserver"' "$fake_file" \
+      >"$fake_state/absent.txt"
+    mv -f "$fake_state/absent.txt" "$fake_file"
+  done
+fi
+# A RegionServer whose daemon JVM a STOP paused does not answer.
+case "$(ps -o stat= -p "$(cat "$fake_state/jvm-pid" 2>/dev/null)" 2>/dev/null |
+  tr -d ' ')" in
+T*)
+  printf 'px-region-count: regionserver 0 does not answer\n' >&2
+  exit 1
+  ;;
+esac
+# The line none is a RegionServer that answers without regionCount, as
+# one does right after a restart or a rebalance.
+if [ "$fake_value" = none ]; then
+  printf 'px-region-count: regionserver 0 publishes no regionCount\n' >&2
+  exit 1
+fi
+printf '%s\n' "$fake_value"
+SHIM_EOF
+  chmod +x "$T_SHIM_DIR/fake-region-count"
+  for name in ${T_K8S_NAMES//|/ } ${T_REGISTRY_NAMES//|/ }; do
+    case "$name" in kubectl | k3d) continue ;; esac
     cat >"$T_SHIM_DIR/$name" <<'SHIM_EOF'
 #!/usr/bin/env bash
-# A fixture that stands in for a Kubernetes tool. It records its name and its
-# argument list in the log of the fake runtime.
+# A fixture that stands in for a Kubernetes tool or a registry client. It
+# records its name and its argument list in the log of the fake runtime.
 if [ -n "${PX_FAKE_DOCKER_LOG:-}" ]; then
   printf '%s %s\n' "${0##*/}" "$*" >>"$PX_FAKE_DOCKER_LOG"
 fi
@@ -1386,6 +1504,837 @@ exit 0
 SHIM_EOF
     chmod +x "$T_SHIM_DIR/$name"
   done
+  cat >"$T_SHIM_DIR/k3d" <<'SHIM_EOF'
+#!/usr/bin/env bash
+# A fixture that stands in for k3d. It records every argument list in the log
+# of the fake runtime first, and keeps its clusters in k3d-clusters.txt
+# (name|arguments) of PX_FAKE_STATE_DIR. A create adds the context
+# k3d-<name> to k8s-contexts.txt of the fake kubectl when that file exists,
+# and a delete removes it. An image import adds the image to k8s-images, so
+# the nodes of the fake kubectl hold it, and to k3d-images.txt. k3d-version
+# holds the version that it reports; k3d-create-fails makes a create fail,
+# k3d-create-partial makes it fail after it registered the cluster, and
+# k3d-create-stops-list makes every list after a create fail. k3d-env.txt
+# records the verb of each call and the helper images of its environment:
+# verb|K3D_IMAGE_LOADBALANCER|K3D_IMAGE_TOOLS.
+# Any other verb, a registry verb included, is recorded only.
+if [ -n "${PX_FAKE_DOCKER_LOG:-}" ]; then
+  printf 'k3d %s\n' "$*" >>"$PX_FAKE_DOCKER_LOG"
+fi
+st=${PX_FAKE_STATE_DIR:-/nonexistent}
+clusters="$st/k3d-clusters.txt"
+[ ! -d "$st" ] || printf '%s %s|%s|%s\n' "${1:-}" "${2:-}" "${K3D_IMAGE_LOADBALANCER:-}" \
+  "${K3D_IMAGE_TOOLS:-}" >>"$st/k3d-env.txt"
+case "${1:-} ${2:-}" in
+'version '*)
+  printf 'k3d version %s\nk3s version v1.31.4-k3s1 (default)\n' \
+    "$(cat "$st/k3d-version" 2>/dev/null || printf 'v5.7.4')"
+  ;;
+'cluster create')
+  [ ! -e "$st/k3d-create-stops-list" ] || : >"$st/k3d-list-fails"
+  if [ -e "$st/k3d-create-fails" ] || grep -q "^${3:-}|" "$clusters" 2>/dev/null; then
+    printf 'FATA[0000] Failed to create cluster %s\n' "${3:-}" >&2
+    exit 1
+  fi
+  name=$3
+  shift 3
+  printf '%s|%s\n' "$name" "$*" >>"$clusters"
+  [ ! -f "$st/k8s-contexts.txt" ] || printf 'k3d-%s\n' "$name" >>"$st/k8s-contexts.txt"
+  if [ -e "$st/k3d-create-partial" ]; then
+    printf 'FATA[0005] Failed to start the server of cluster %s\n' "$name" >&2
+    exit 1
+  fi
+  ;;
+'cluster list')
+  if [ -e "$st/k3d-list-fails" ]; then
+    printf 'FATA[0000] Failed to list clusters\n' >&2
+    exit 1
+  fi
+  [ ! -f "$clusters" ] || awk -F '|' '{ print $1 "   1/1   0/0   true" }' "$clusters"
+  ;;
+'cluster delete')
+  if ! grep -q "^${3:-}|" "$clusters" 2>/dev/null; then
+    printf 'FATA[0000] No cluster %s\n' "${3:-}" >&2
+    exit 1
+  fi
+  awk -F '|' -v n="$3" '$1 != n' "$clusters" >"$clusters.new" && mv -f "$clusters.new" "$clusters"
+  if [ -f "$st/k8s-contexts.txt" ]; then
+    grep -vx "k3d-$3" "$st/k8s-contexts.txt" >"$st/k8s-contexts.new" || true
+    mv -f "$st/k8s-contexts.new" "$st/k8s-contexts.txt"
+  fi
+  ;;
+'image import')
+  shift 2
+  [ "${1:-}" != -c ] || shift 2
+  for image in "$@"; do
+    printf '%s\n' "$image" >>"$st/k3d-images.txt"
+    printf 'docker.io/library/%s\n' "$image" >>"$st/k8s-images"
+  done
+  ;;
+esac
+exit 0
+SHIM_EOF
+  chmod +x "$T_SHIM_DIR/k3d"
+  cat >"$T_SHIM_DIR/kubectl" <<'SHIM_EOF'
+#!/usr/bin/env bash
+# A fixture that stands in for kubectl. It records every argument list in the
+# log of the fake runtime first, so the negative controls cover it, and then
+# it refuses a call that does not name both the context and the namespace.
+#
+# The state is in PX_FAKE_STATE_DIR, in k8s-* files. k8s-pods.txt holds one
+# line per pod in the field order of px_k8s_pod_format of the backend, then
+# two fields of the fake: the kind of the owner and a warm flag. A pod that
+# a kill restarted is unready in two listings and ready in the next. The
+# StatefulSets are in k8s-sts.txt (name|replicas|strategy|cksum|claims, the
+# claim template names or no), the claims in k8s-pvc.txt, one
+# <claim>-<set>-<ordinal> per template and pod, the namespaces in
+# k8s-namespaces.txt and every
+# applied file in k8s-applied/. A flag file turns on one fault. k8s-next.txt
+# replaces the pods after k8s-next-after listings, for a change during a wait,
+# and then the flag file that k8s-next-flag names, if any, is created. When
+# k8s-next-sel holds a text, only a listing whose selector holds it counts.
+# When k8s-view-sel holds a text, a listing whose selector holds it reads the
+# pods of k8s-view.txt, for an instance that changes between two reads.
+# With kill-lags, the pods show a kill only after the number of listings
+# that the file holds, as a kubelet reports a kill some time after it.
+# With kill-lists-fail, the pod listings after a kill fail the number of
+# times that the file holds, as a loaded apiserver can.
+# With scale-lingers, an ordinal that a scale down removes stays Terminating
+# for the number of listings that the file holds, as on a cluster.
+# The Deployments are in k8s-deploy.txt (name|replicas|cluster|image|limit).
+# A Deployment pod is named <deployment>-5c9f7d8b6-fk<seq>, has no index
+# label and no pod-index label, and a deleted one is replaced by a pod with a
+# new name. "scale deployment NAME --replicas=N" adds or removes its pods.
+# PX_FAKE_KUBECTL_LOG keeps every call of the Kubernetes cases in one more log. A
+# line break in an argument is logged as \n, so each call is one line.
+#
+# The facts of a target, each in a file of the state directory:
+# k8s-contexts.txt, when present, the contexts that exist; client-version
+# and server-version; k8s-storageclasses.txt (local-path without the file);
+# k8s-secrets.txt; k8s-quotas.txt, one line per ResourceQuota in the field
+# order of px_k8s_preflight_quotas of the backend; the node labels, the
+# fifth field of k8s-nodes.txt, which a -l selector filters; k8s-events.txt
+# (pod|reason|message); k8s-waiting.txt (pod|message), the waiting message
+# of the px container that "get pod NAME" reads (with --ignore-not-found, a
+# pod that is gone reads empty). A port-forward prints its Forwarding line at
+# the port of k8s-forward-port or at 40000 and a counter, records its pid in
+# PX_FAKE_FORWARD_PIDS, and on TERM appends "ended pod/<pod>" to
+# k8s-forward.log.
+fk_all="$*"
+fk_all=${fk_all//$'\n'/\\n}
+if [ -n "${PX_FAKE_DOCKER_LOG:-}" ]; then
+  printf 'kubectl %s\n' "$fk_all" >>"$PX_FAKE_DOCKER_LOG"
+fi
+if [ -n "${PX_FAKE_KUBECTL_LOG:-}" ]; then
+  printf 'kubectl %s\n' "$fk_all" >>"$PX_FAKE_KUBECTL_LOG"
+fi
+st=${PX_FAKE_STATE_DIR:-/nonexistent}
+fk_dir=${0%/*}
+fk_ctx=""
+fk_ns=""
+fk_args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --context) fk_ctx=${2:-} && shift 2 ;;
+  --namespace) fk_ns=${2:-} && shift 2 ;;
+  --)
+    fk_args+=("$@")
+    break
+    ;;
+  *) fk_args+=("$1") && shift ;;
+  esac
+done
+if [ -z "$fk_ctx" ] || [ -z "$fk_ns" ]; then
+  printf 'fake: --context and --namespace are required\n' >&2
+  exit 2
+fi
+if [ -f "$st/k8s-contexts.txt" ] && ! grep -qxF -- "$fk_ctx" "$st/k8s-contexts.txt"; then
+  printf 'error: context "%s" does not exist\n' "$fk_ctx" >&2
+  exit 1
+fi
+set -- ${fk_args[@]+"${fk_args[@]}"}
+if [ -e "$st/denied" ]; then
+  printf 'error: You must be logged in to the server (Unauthorized)\n' >&2
+  exit 1
+fi
+if [ -e "$st/unreachable" ]; then
+  printf 'The connection to the server 127.0.0.1:6443 was refused\n' >&2
+  exit 1
+fi
+pods="$st/k8s-pods.txt"
+sts="$st/k8s-sts.txt"
+pvc="$st/k8s-pvc.txt"
+nss="$st/k8s-namespaces.txt"
+deploys="$st/k8s-deploy.txt"
+cluster=selftest
+[ ! -f "$st/k8s-cluster" ] || read -r cluster <"$st/k8s-cluster"
+touch "$pods" "$sts" "$pvc" "$nss" "$deploys" 2>/dev/null
+
+## @description  Reports the group of a role, as the generator does.
+## @return       Writes the group to stdout. Exit 0.
+fk_group() {
+  case "$1" in
+  resourcemanager | nodemanager | jobhistory) printf 'yarn\n' ;;
+  pherf-controller | pherf-agent) printf 'pherf\n' ;;
+  esac
+}
+
+## @description  Tests a pod line (line, selector) against a label selector.
+## @return       Exit 0 when every term matches. Exit 1 otherwise.
+fk_match() {
+  local role term key value
+  role="$(printf '%s' "$1" | cut -d'|' -f3)"
+  IFS=, read -r -a fk_terms <<<"$2"
+  for term in ${fk_terms[@]+"${fk_terms[@]}"}; do
+    key=${term%%=*}
+    value=${term#*=}
+    [ "$key" != "$term" ] || continue
+    case "$key" in
+    *.cluster) [ "$value" = "$cluster" ] || return 1 ;;
+    *.role) [ "$value" = "$role" ] || return 1 ;;
+    *.group) [ "$value" = "$(fk_group "$role")" ] || return 1 ;;
+    esac
+  done
+  return 0
+}
+
+## @description  Prints one new pod line: name role index-label pod-index drain image limit owner.
+## @return       Exit 0.
+fk_pod_line() {
+  local seq phase=Running ready=True started=2026-01-03T00:00:00Z code="" reason="" ended=""
+  seq=$(($(cat "$st/k8s-uid-seq" 2>/dev/null || echo 0) + 1))
+  printf '%s\n' "$seq" >"$st/k8s-uid-seq"
+  if [ "${9:-}" = unready ]; then
+    ready=False
+  fi
+  if [ "$8" = Job ]; then
+    phase=Succeeded ready=False started="" code=0 reason=Completed ended=2026-01-03T00:00:01Z
+    if [ -e "$st/setup-fails" ]; then
+      phase=Failed code=1 reason=Error
+    fi
+  fi
+  printf '%s|uid-%04d|%s|%s|%s|%s||%s||%s|%s||%s|%s|%s||||0|%s|sha256:%s|fake-node|%s|%s|\n' \
+    "$1" "$seq" "$2" "$3" "$4" "$5" "$phase" "$ready" "$started" "$code" "$reason" "$ended" \
+    "$6" "f00d$(printf '0%.0s' $(seq 1 60))" "$7" "$8"
+}
+
+## @description  Removes the pod lines whose name matches an extended expression.
+## @return       Exit 0.
+fk_drop() {
+  awk -F '|' -v re="$1" '$1 !~ re' "$pods" >"$pods.new.$$"
+  mv -f "$pods.new.$$" "$pods"
+}
+
+## @description  Reports the field (number) of the pod named (name).
+## @return       Writes the field to stdout. Exit 0, 1 when no pod has the name.
+fk_field() {
+  awk -F '|' -v n="$1" -v f="$2" '$1 == n { print $f; found = 1; exit } END { exit !found }' \
+    "$pods"
+}
+
+## @description  Rewrites fields of the pod named (name, field=value...).
+## @return       Exit 0.
+fk_set() {
+  local name=$1
+  shift
+  awk -F '|' -v OFS='|' -v n="$name" -v sets="$*" 'BEGIN { k = split(sets, a, " ") }
+    $1 == n { for (i = 1; i <= k; i++) { split(a[i], p, "="); $(p[1]) = p[2] } } { print }' \
+    "$pods" >"$pods.new.$$"
+  mv -f "$pods.new.$$" "$pods"
+}
+
+## @description  Creates the pod of one ordinal of a StatefulSet (set, ordinal, drain, image, limit,
+##               mode). With mode replace the pod is unready when the flag recreate-unready is set.
+## @return       Exit 0.
+fk_sts_pod() {
+  local profile=""
+  if [ "${6:-}" = replace ] && [ -e "$st/recreate-unready" ]; then
+    profile=unready
+  fi
+  fk_pod_line "$1-$2" "$1" "" "$2" "$3" "$4" "$5" StatefulSet "$profile" >>"$pods"
+}
+
+## @description  Applies one StatefulSet record (name|replicas|strategy|cksum|claims|image|limit|
+##               drain), claims being the comma-separated claim template names or no. Ordinals come
+##               and go with a claim <claim>-<name>-<i> each, and a changed template replaces pods
+##               unless OnDelete.
+## @return       Exit 0.
+fk_apply_sts() {
+  local name replicas strategy sum claims image limit drain old i n claim
+  IFS='|' read -r name replicas strategy sum claims image limit drain <<<"$1"
+  old="$(awk -F '|' -v n="$name" '$1 == n { print $4 }' "$sts")"
+  awk -F '|' -v n="$name" '$1 != n' "$sts" >"$sts.new.$$"
+  printf '%s|%s|%s|%s|%s\n' "$name" "$replicas" "$strategy" "$sum" "$claims" >>"$sts.new.$$"
+  mv -f "$sts.new.$$" "$sts"
+  i=0
+  while [ "$i" -lt "$replicas" ]; do
+    if ! fk_field "$name-$i" 1 >/dev/null; then
+      fk_sts_pod "$name" "$i" "$drain" "$image" "$limit"
+    elif [ -n "$old" ] && [ "$old" != "$sum" ] && [ "$strategy" != OnDelete ]; then
+      fk_drop "^$name-$i\$"
+      fk_sts_pod "$name" "$i" "$drain" "$image" "$limit"
+    fi
+    for claim in ${claims//,/ }; do
+      [ "$claim" != no ] || continue
+      grep -qx "$claim-$name-$i" "$pvc" || printf '%s-%s-%s\n' "$claim" "$name" "$i" >>"$pvc"
+    done
+    i=$((i + 1))
+  done
+  for n in $(awk -F '|' -v s="$name" '$1 ~ "^" s "-[0-9]+$" { print $1 }' "$pods"); do
+    [ "${n##*-}" -ge "$replicas" ] || continue
+    if [ -f "$st/scale-lingers" ]; then
+      fk_set "$n" 7=2026-01-03T00:00:09Z 10=False "25=doomed:$(cat "$st/scale-lingers")"
+    else
+      fk_drop "^$n\$"
+    fi
+    grep -vE "^[a-z]+-$n\$" "$pvc" >"$pvc.new.$$" || true
+    mv -f "$pvc.new.$$" "$pvc"
+  done
+}
+
+## @description  Makes the live pods of a Deployment (name) match its replicas: new pods get the
+##               next name, and a scale down removes the last names, Terminating with scale-lingers.
+## @return       Exit 0.
+fk_deploy_sync() {
+  local name=$1 replicas image limit live n seq victim
+  IFS='|' read -r _ replicas _ image limit <<<"$(grep "^$name|" "$deploys")"
+  [ -n "$replicas" ] || return 0
+  live="$(awk -F '|' -v r="$name" '$3 == r && $24 == "Deployment" && $7 == "" { print $1 }' \
+    "$pods" | LC_ALL=C sort)"
+  n="$(printf '%s' "$live" | grep -c .)" || n=0
+  while [ "$n" -lt "$replicas" ]; do
+    seq=$(($(cat "$st/k8s-deploy-seq" 2>/dev/null || echo 0) + 1))
+    printf '%s\n' "$seq" >"$st/k8s-deploy-seq"
+    fk_pod_line "$(printf '%s-5c9f7d8b6-fk%04d' "$name" "$seq")" "$name" "" "" "" "$image" \
+      "$limit" Deployment >>"$pods"
+    n=$((n + 1))
+  done
+  for victim in $(printf '%s\n' "$live" | sed -n "$((replicas + 1)),\$p"); do
+    if [ -f "$st/scale-lingers" ]; then
+      fk_set "$victim" 7=2026-01-03T00:00:09Z 10=False "25=doomed:$(cat "$st/scale-lingers")"
+    else
+      fk_drop "^$victim\$"
+    fi
+  done
+}
+
+## @description  Splits a rendered file into one record per document: kind|name|replicas|strategy|
+##               claims|image|limit|drain|cluster, and the template block of document N into tpl.N.
+## @return       Writes the records to stdout. Exit 0.
+fk_docs() {
+  awk -v dir="$st" '
+    function flush() {
+      if (kind != "") print kind "|" name "|" reps "|" strat "|" claims "|" image "|" lim "|" \
+        drain "|" clu
+      kind = name = reps = strat = image = lim = drain = clu = ""; claims = "no"; meta = 0; tpl = 0
+      vct = 0
+      n++
+    }
+    BEGIN { n = 0; claims = "no" }
+    /^---$/ { flush(); next }
+    /^kind: / { kind = $2 }
+    /^metadata:/ { meta = 1 }
+    meta == 1 && /^  name: / && name == "" { name = $2 }
+    /^  replicas: / { reps = $2 }
+    /^    type: (OnDelete|RollingUpdate|Recreate)/ { strat = $2 }
+    /^  template:/ { tpl = 1 }
+    /^  volumeClaimTemplates:/ { tpl = 0; vct = 1; claims = ""; next }
+    vct == 1 && /^        name: / { claims = claims (claims == "" ? "" : ",") $2 }
+    tpl == 1 { print > (dir "/tpl." n) }
+    /^ +image: / && image == "" { image = $2; gsub(/"/, "", image) }
+    /^ +memory: / { lim = $2 }
+    /drain: "regionmover"/ { drain = "regionmover" }
+    /\.cluster: "/ && clu == "" { clu = $2; gsub(/"/, "", clu) }
+    END { flush() }' "$1"
+}
+
+## @description  Moves the pods to the next state, and sets the flag of k8s-next-flag, after the
+##               listings that k8s-next-after names, and makes a warm pod ready.
+## @return       Exit 0.
+fk_after_listing() {
+  local after
+  awk -F '|' -v OFS='|' '$25 == "warm" { $10 = "True"; $25 = "" } $25 == "warm2" { $25 = "warm" }
+    $25 ~ /^doomed:/ { n = substr($25, 8) - 1; if (n < 1) next; $25 = "doomed:" n }
+    { print }' "$pods" >"$pods.new.$$"
+  mv -f "$pods.new.$$" "$pods"
+  if [ -f "$st/k8s-next-sel" ]; then
+    case "$fk_sel" in
+    *"$(cat "$st/k8s-next-sel")"*) ;;
+    *) return 0 ;;
+    esac
+  fi
+  if [ -f "$st/k8s-next.txt" ]; then
+    after="$(cat "$st/k8s-next-after" 2>/dev/null || echo 1)"
+    if [ "$after" -gt 1 ]; then
+      printf '%s\n' "$((after - 1))" >"$st/k8s-next-after"
+    else
+      mv -f "$st/k8s-next.txt" "$pods"
+      rm -f "$st/k8s-next-after"
+      if [ -f "$st/k8s-next-flag" ]; then
+        : >"$st/$(cat "$st/k8s-next-flag")"
+      fi
+      rm -f "$st/k8s-next-flag" "$st/k8s-next-sel"
+    fi
+  fi
+}
+
+## @description  Tests a node line (line, selector) against a selector of node labels, the fifth
+##               field of k8s-nodes.txt.
+## @return       Exit 0 when every term matches. Exit 1 otherwise.
+fk_node_match() {
+  local labels term
+  labels=",$(printf '%s' "$1" | cut -d'|' -f5),"
+  IFS=, read -r -a fk_terms <<<"$2"
+  for term in ${fk_terms[@]+"${fk_terms[@]}"}; do
+    case "$labels" in
+    *",$term,"*) ;;
+    *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+fk_verb=${1:-}
+shift || true
+fk_sel="" fk_out="" fk_dry=0 fk_file="" fk_prev=0 fk_pos=() fk_field_sel="" fk_replicas=""
+fk_ignore=0
+if [ "$fk_verb" = port-forward ]; then
+  fk_addr=localhost fk_pod="" fk_remote=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    --address) fk_addr=${2:-} && shift ;;
+    pod/*) fk_pod=$1 ;;
+    :*) fk_remote=${1#:} ;;
+    esac
+    shift
+  done
+  if [ -e "$st/k8s-forward-fails" ]; then
+    printf 'error: unable to forward port because pod is not running\n' >&2
+    exit 1
+  fi
+  fk_port="$(cat "$st/k8s-forward-port" 2>/dev/null)" || fk_port=""
+  if [ -z "$fk_port" ]; then
+    fk_port=$(($(cat "$st/k8s-forward-seq" 2>/dev/null || echo 0) + 1))
+    printf '%s\n' "$fk_port" >"$st/k8s-forward-seq"
+    fk_port=$((40000 + fk_port))
+  fi
+  [ -z "${PX_FAKE_FORWARD_PIDS:-}" ] || printf '%s\n' "$$" >>"$PX_FAKE_FORWARD_PIDS"
+  trap 'printf "ended %s\n" "$fk_pod" >>"$st/k8s-forward.log"; exit 0' TERM
+  [ "$fk_addr" != localhost ] || fk_addr=127.0.0.1
+  printf 'Forwarding from %s:%s -> %s\n' "$fk_addr" "$fk_port" "$fk_remote"
+  while :; do
+    sleep 1 &
+    wait $!
+  done
+fi
+if [ "$fk_verb" != exec ] && [ "$fk_verb" != cp ]; then
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    -l) fk_sel=${2:-} && shift ;;
+    --field-selector) fk_field_sel=${2:-} && shift ;;
+    -o) fk_out=${2:-} && shift ;;
+    -f) fk_file=${2:-} && shift ;;
+    -c) shift ;;
+    --dry-run=client) fk_dry=1 ;;
+    --previous) fk_prev=1 ;;
+    --ignore-not-found) fk_ignore=1 ;;
+    --replicas=*) fk_replicas=${1#--replicas=} ;;
+    -*) ;;
+    *) fk_pos+=("$1") ;;
+    esac
+    shift
+  done
+fi
+case "$fk_verb" in
+version)
+  printf '{\n  "clientVersion": {\n    "gitVersion": "%s"\n  },\n' \
+    "$(cat "$st/client-version" 2>/dev/null || printf 'v1.37.0')"
+  printf '  "serverVersion": {\n    "gitVersion": "%s"\n  }\n}\n' \
+    "$(cat "$st/server-version" 2>/dev/null || printf 'v1.37.2+k3s1')"
+  ;;
+auth)
+  if [ -e "$st/cannot-i" ]; then
+    printf 'no\n'
+    exit 1
+  fi
+  printf 'yes\n'
+  ;;
+apply)
+  [ -f "$fk_file" ] || {
+    printf 'error: the path "%s" does not exist\n' "$fk_file" >&2
+    exit 1
+  }
+  fk_base=${fk_file##*/}
+  if [ "$fk_dry" = 1 ]; then
+    if grep -qx "$fk_base" "$st/dry-run-fails" 2>/dev/null; then
+      printf 'error: error validating "%s": the fixture refuses it\n' "$fk_file" >&2
+      exit 1
+    fi
+    # Every document names its API version and its kind.
+    awk '/^---$/ { if (!(a && k)) bad = 1; a = k = 0; next } /^apiVersion: / { a = 1 }
+      /^kind: / { k = 1 } END { if (!(a && k)) bad = 1; exit bad }' "$fk_file" || {
+      printf 'error: a document of %s has no apiVersion or kind\n' "$fk_file" >&2
+      exit 1
+    }
+    printf '%s configured (dry run)\n' "$fk_base"
+    exit 0
+  fi
+  if grep -qx "$fk_base" "$st/apply-fails" 2>/dev/null; then
+    printf 'error: the fixture refuses %s\n' "$fk_file" >&2
+    exit 1
+  fi
+  mkdir -p "$st/k8s-applied"
+  cp "$fk_file" "$st/k8s-applied/$fk_base"
+  rm -f "$st"/tpl.*
+  fk_n=0
+  while IFS= read -r fk_doc; do
+    IFS='|' read -r fk_kind fk_name fk_reps fk_strat fk_claims fk_image fk_lim fk_drain \
+      fk_clu <<<"$fk_doc"
+    case "$fk_kind" in
+    Namespace)
+      grep -v "^$fk_name|" "$nss" >"$nss.new.$$" || true
+      printf '%s|%s\n' "$fk_name" "$fk_clu" >>"$nss.new.$$"
+      mv -f "$nss.new.$$" "$nss"
+      printf '%s\n' "$fk_clu" >"$st/k8s-cluster"
+      cluster=$fk_clu
+      ;;
+    StatefulSet)
+      fk_sum="$(cksum <"$st/tpl.$fk_n" 2>/dev/null | cut -d' ' -f1)"
+      fk_apply_sts "$fk_name|$fk_reps|$fk_strat|$fk_sum|$fk_claims|$fk_image|$fk_lim|$fk_drain"
+      ;;
+    Deployment)
+      grep -v "^$fk_name|" "$deploys" >"$deploys.new.$$" || true
+      printf '%s|%s|%s|%s|%s\n' "$fk_name" "$fk_reps" "$fk_clu" "$fk_image" "$fk_lim" \
+        >>"$deploys.new.$$"
+      mv -f "$deploys.new.$$" "$deploys"
+      fk_deploy_sync "$fk_name"
+      ;;
+    PersistentVolumeClaim)
+      grep -qx "$fk_name" "$pvc" || printf '%s\n' "$fk_name" >>"$pvc"
+      ;;
+    Job)
+      if ! grep -q "^$fk_name-" "$pods"; then
+        fk_pod_line "$fk_name-fake1" "${fk_name%-0}" 0 "" "" "$fk_image" "$fk_lim" Job >>"$pods"
+      fi
+      ;;
+    Pod)
+      if ! fk_field "$fk_name" 1 >/dev/null; then
+        fk_pod_line "$fk_name" "${fk_name%-0}" 0 "" "" "$fk_image" "$fk_lim" "" >>"$pods"
+      fi
+      ;;
+    esac
+    printf '%s/%s configured\n' "$(printf '%s' "$fk_kind" | tr '[:upper:]' '[:lower:]')" \
+      "$fk_name"
+    fk_n=$((fk_n + 1))
+  done <<EOF
+$(fk_docs "$fk_file")
+EOF
+  ;;
+get)
+  case "${fk_pos[0]:-}" in
+  pods)
+    if [ -f "$st/lists-fail" ]; then
+      fk_left="$(cat "$st/lists-fail")"
+      rm -f "$st/lists-fail"
+      [ "$fk_left" -le 1 ] || printf '%s\n' "$((fk_left - 1))" >"$st/lists-fail"
+      printf 'Error from server (Timeout): the server was unable to return a response\n' >&2
+      exit 1
+    fi
+    fk_list=$pods
+    if [ -f "$st/k8s-view-sel" ]; then
+      case "$fk_sel" in
+      *"$(cat "$st/k8s-view-sel")"*) fk_list="$st/k8s-view.txt" ;;
+      esac
+    fi
+    while IFS= read -r fk_line; do
+      [ -n "$fk_line" ] || continue
+      fk_match "$fk_line" "$fk_sel" || continue
+      case "$fk_sel" in *.cluster=*) ;; *) continue ;; esac
+      printf '%s\n' "$fk_line"
+    done <"$fk_list"
+    fk_after_listing
+    ;;
+  namespaces)
+    # The listing selects by the cluster label, so a namespace without it
+    # stays out.
+    awk -F '|' '$2 != "" { print $1 }' "$nss"
+    ;;
+  namespace)
+    # The jsonpath of the backend asks for the name and the cluster label.
+    case "$fk_out" in
+    *labels*) grep "^${fk_pos[1]:-}|" "$nss" ;;
+    *) grep -q "^${fk_pos[1]:-}|" "$nss" && printf 'namespace/%s\n' "${fk_pos[1]}" ;;
+    esac
+    ;;
+  nodes)
+    if [ -f "$st/k8s-nodes.txt" ]; then
+      fk_nodes="$(cat "$st/k8s-nodes.txt")"
+    else
+      fk_nodes="fake-node|33554432Ki|8|$({ tr '\n' ' ' <"$st/k8s-images"; } 2>/dev/null)|"
+    fi
+    if [ -n "$fk_sel" ]; then
+      fk_nodes="$(printf '%s\n' "$fk_nodes" | while IFS= read -r fk_line; do
+        fk_node_match "$fk_line" "$fk_sel" && printf '%s\n' "$fk_line"
+      done)"
+    fi
+    case "$fk_out" in
+    *allocatable*) printf '%s\n' "$fk_nodes" | cut -d'|' -f2,3 ;;
+    *) printf '%s\n' "$fk_nodes" | awk -F '|' 'NF { print $1 "|" $4 " " }' ;;
+    esac
+    ;;
+  storageclass)
+    if [ -f "$st/k8s-storageclasses.txt" ]; then
+      grep -qx "${fk_pos[1]:-}" "$st/k8s-storageclasses.txt" &&
+        printf 'storageclass.storage.k8s.io/%s\n' "${fk_pos[1]}"
+    elif [ "${fk_pos[1]:-}" = local-path ]; then
+      printf 'storageclass.storage.k8s.io/local-path\n'
+    fi
+    ;;
+  secret)
+    grep -qx "${fk_pos[1]:-}" "$st/k8s-secrets.txt" 2>/dev/null &&
+      printf 'secret/%s\n' "${fk_pos[1]}"
+    ;;
+  resourcequota)
+    cat "$st/k8s-quotas.txt" 2>/dev/null || true
+    ;;
+  mutatingwebhookconfigurations)
+    # One webhook name a line, as the jsonpath of the backend asks.
+    if [ -e "$st/webhooks-forbidden" ]; then
+      printf 'Error from server (Forbidden): mutatingwebhookconfigurations is forbidden\n' >&2
+      exit 1
+    fi
+    cat "$st/k8s-webhooks.txt" 2>/dev/null || true
+    ;;
+  events)
+    awk -F '|' -v p="${fk_field_sel#involvedObject.name=}" '$1 == p { print $2 "|" $3 }' \
+      "$st/k8s-events.txt" 2>/dev/null || true
+    ;;
+  pod)
+    fk_field "${fk_pos[1]:-}" 1 >/dev/null || {
+      [ "$fk_ignore" = 0 ] || exit 0
+      printf 'Error from server (NotFound): pods "%s" not found\n' "${fk_pos[1]:-}" >&2
+      exit 1
+    }
+    awk -v p="${fk_pos[1]}|" 'index($0, p) == 1 { printf "%s", substr($0, length(p) + 1) }' \
+      "$st/k8s-waiting.txt" 2>/dev/null || true
+    ;;
+  *)
+    # A kind list with -o name: what a teardown left.
+    case ",${fk_pos[0]:-}," in
+    *,statefulsets,*) awk -F '|' '{ print "statefulset.apps/" $1 }' "$sts" ;;
+    esac
+    case ",${fk_pos[0]:-}," in
+    *,deployments,*) awk -F '|' '{ print "deployment.apps/" $1 }' "$deploys" ;;
+    esac
+    case ",${fk_pos[0]:-}," in
+    *,pods,*)
+      while IFS= read -r fk_line; do
+        fk_match "$fk_line" "$fk_sel" && printf 'pod/%s\n' "${fk_line%%|*}"
+      done <"$pods"
+      ;;
+    esac
+    case ",${fk_pos[0]:-}," in
+    *,pvc,*) sed 's|^|persistentvolumeclaim/|' "$pvc" ;;
+    esac
+    ;;
+  esac
+  ;;
+delete)
+  case "${fk_pos[0]:-}" in
+  pod)
+    fk_name=${fk_pos[1]:-}
+    fk_owner="$(fk_field "$fk_name" 24)" || {
+      printf 'Error from server (NotFound): pods "%s" not found\n' "$fk_name" >&2
+      exit 1
+    }
+    fk_drain="$(fk_field "$fk_name" 6)"
+    fk_role="$(fk_field "$fk_name" 3)"
+    fk_image="$(fk_field "$fk_name" 20)"
+    fk_lim="$(fk_field "$fk_name" 23)"
+    fk_drop "^$fk_name\$"
+    fk_set_name=${fk_name%-*}
+    fk_reps="$(awk -F '|' -v n="$fk_set_name" '$1 == n { print $2 }' "$sts")"
+    if [ "$fk_owner" = StatefulSet ] && [ -n "$fk_reps" ] && [ "${fk_name##*-}" -lt "$fk_reps" ] &&
+      [ ! -e "$st/recreate-never" ]; then
+      fk_sts_pod "$fk_set_name" "${fk_name##*-}" "$fk_drain" "$fk_image" "$fk_lim" replace
+    fi
+    [ "$fk_owner" != Deployment ] || fk_deploy_sync "$fk_role"
+    printf 'pod "%s" deleted\n' "$fk_name"
+    ;;
+  namespace)
+    grep -v "^${fk_pos[1]:-}|" "$nss" >"$nss.new.$$" || true
+    mv -f "$nss.new.$$" "$nss"
+    : >"$pods"
+    : >"$sts"
+    : >"$pvc"
+    : >"$deploys"
+    ;;
+  pvc)
+    : >"$pvc"
+    ;;
+  configmaps,services)
+    : >"$st/k8s-configmaps.txt"
+    ;;
+  statefulsets | statefulsets,deployments)
+    for fk_name in $(cut -d'|' -f1 "$sts"); do
+      fk_match "x|x|$fk_name" "$fk_sel" || continue
+      awk -F '|' -v n="$fk_name" '$1 != n' "$sts" >"$sts.new.$$"
+      mv -f "$sts.new.$$" "$sts"
+      fk_drop "^$fk_name-[0-9]+\$"
+    done
+    [ "${fk_pos[0]}" = statefulsets,deployments ] || exit 0
+    for fk_name in $(cut -d'|' -f1 "$deploys"); do
+      fk_match "x|x|$fk_name" "$fk_sel" || continue
+      awk -F '|' -v n="$fk_name" '$1 != n' "$deploys" >"$deploys.new.$$"
+      mv -f "$deploys.new.$$" "$deploys"
+      awk -F '|' -v r="$fk_name" '!($3 == r && $24 == "Deployment")' "$pods" \
+        >"$pods.new.$$"
+      mv -f "$pods.new.$$" "$pods"
+    done
+    ;;
+  *)
+    [ ! -e "$st/delete-leaves" ] || exit 0
+    : >"$sts"
+    : >"$deploys"
+    while IFS= read -r fk_line; do
+      fk_match "$fk_line" "$fk_sel" || printf '%s\n' "$fk_line"
+    done <"$pods" >"$pods.new.$$"
+    mv -f "$pods.new.$$" "$pods"
+    ;;
+  esac
+  ;;
+scale)
+  fk_name=${fk_pos[1]:-}
+  if [ "${fk_pos[0]:-}" != deployment ] || ! grep -q "^$fk_name|" "$deploys" ||
+    ! [[ $fk_replicas =~ ^[0-9]+$ ]]; then
+    printf 'Error from server (NotFound): deployments.apps "%s" not found\n' "$fk_name" >&2
+    exit 1
+  fi
+  awk -F '|' -v OFS='|' -v n="$fk_name" -v r="$fk_replicas" '$1 == n { $2 = r } { print }' \
+    "$deploys" >"$deploys.new.$$"
+  mv -f "$deploys.new.$$" "$deploys"
+  fk_deploy_sync "$fk_name"
+  printf 'deployment.apps/%s scaled\n' "$fk_name"
+  ;;
+exec)
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    -i | -t) shift ;;
+    -c) shift 2 ;;
+    --)
+      shift
+      break
+      ;;
+    *) fk_name=$1 && shift ;;
+    esac
+  done
+  if ! fk_field "$fk_name" 1 >/dev/null; then
+    printf 'Error from server (NotFound): pods "%s" not found\n' "$fk_name" >&2
+    exit 1
+  fi
+  if [ -z "$(fk_field "$fk_name" 11)" ]; then
+    printf 'error: unable to upgrade connection: container not found ("px")\n' >&2
+    exit 1
+  fi
+  # The shell frame of the backend runs the command by exec.
+  if [ "${1:-}" = sh ] && [ "${2:-}" = -c ] && [ "${4:-}" = px-exec ]; then
+    shift 4
+  fi
+  # A kill or a TERM of the container is modelled in the state and never runs
+  # on the host. A StatefulSet pod restarts, unready for two listings. A
+  # standalone pod stays ended, as its restart policy is Never.
+  if [ "${1:-}" = sh ] && [ "${2:-}" = -c ] &&
+    { [ "${4:-}" = px-kill ] || [ "${4:-}" = px-term ]; }; then
+    fk_code=137
+    [ "$4" = px-kill ] || fk_code=143
+    [ ! -f "$st/kill-lags" ] || cp "$pods" "$pods.now"
+    [ ! -f "$st/kill-lists-fail" ] || mv -f "$st/kill-lists-fail" "$st/lists-fail"
+    if [ "$(fk_field "$fk_name" 24)" = StatefulSet ]; then
+      fk_set "$fk_name" "16=$fk_code" 17=Error 18=2026-01-03T00:00:02Z 10=False 25=warm2 \
+        "19=$(($(fk_field "$fk_name" 19) + 1))" 11=2026-01-03T00:00:03Z
+    else
+      fk_set "$fk_name" 8=Failed 10=False 11= "13=$fk_code" 14=Error 15=2026-01-03T00:00:02Z
+    fi
+    if [ -f "$st/kill-lags" ]; then
+      mv -f "$pods" "$st/k8s-next.txt"
+      mv -f "$pods.now" "$pods"
+      mv -f "$st/kill-lags" "$st/k8s-next-after"
+    fi
+    exit 0
+  fi
+  export PX_FAKE_SERVICE=$fk_name
+  # kubectl exec -i gives all of its stdin to the command, as the Compose fake
+  # does for an exec without a terminal.
+  cat >"$st/exec-stdin.$$"
+  exec <"$st/exec-stdin.$$"
+  rm -f "$st/exec-stdin.$$"
+  if [ "${1:-}" = px-region-count ]; then
+    exec "$fk_dir/fake-region-count"
+  fi
+  fk_cmd=()
+  for fk_arg in "$@"; do
+    fk_cmd+=("${fk_arg//\/tmp\/px\//$st/remote/}")
+  done
+  exec "${fk_cmd[@]}"
+  ;;
+logs)
+  fk_name=${fk_pos[0]:-}
+  if [ "$fk_prev" = 1 ]; then
+    cat "$st/previous-$fk_name.txt" 2>/dev/null || printf 'fake previous log %s\n' "$fk_name"
+    exit 0
+  fi
+  if [ -f "$st/logs-$fk_name.txt" ]; then
+    cat "$st/logs-$fk_name.txt"
+    exit 0
+  fi
+  printf 'fake log out %s\n' "$fk_name"
+  ;;
+cp)
+  # The remote work directory /tmp/px lives in the state directory, as for
+  # the Compose fake. Any other remote path holds copy-out.txt.
+  fk_source=${1:-}
+  fk_target=${2:-}
+  case "$fk_target" in
+  *:/tmp/px/*)
+    fk_path="$st/remote/${fk_target#*:/tmp/px/}"
+    rm -rf "$fk_path"
+    mkdir -p "${fk_path%/*}"
+    cp -R "$fk_source" "$fk_path"
+    ;;
+  *:*) ;;
+  *)
+    case "$fk_source" in
+    *:/tmp/px/*)
+      fk_path="$st/remote/${fk_source#*:/tmp/px/}"
+      [ -e "$fk_path" ] || exit 1
+      cp -R "$fk_path" "$fk_target"
+      ;;
+    *)
+      if [ -f "$st/copy-out.txt" ]; then
+        cp "$st/copy-out.txt" "$fk_target"
+      else
+        printf 'fake copy\n' >"$fk_target"
+      fi
+      ;;
+    esac
+    ;;
+  esac
+  ;;
+top)
+  if [ -e "$st/no-metrics" ]; then
+    printf 'error: Metrics API not available\n' >&2
+    exit 1
+  fi
+  while IFS= read -r fk_line; do
+    fk_match "$fk_line" "$fk_sel" || continue
+    [ -n "$(printf '%s' "$fk_line" | cut -d'|' -f11)" ] || continue
+    printf '%s px 253m %s\n' "${fk_line%%|*}" "$(cat "$st/top-mem" 2>/dev/null || echo 1024Mi)"
+  done <"$pods"
+  ;;
+esac
+exit 0
+SHIM_EOF
+  chmod +x "$T_SHIM_DIR/kubectl"
   t_shim_state_reset
 }
 
@@ -1547,6 +2496,10 @@ SCAN_EOF
 # is stale and the scan must say so.
 noop() { :; }
 SCAN_EOF
+  # Create the corresponding stale-allowlist fixture for the Kubernetes backend, which references a
+  # container runtime token but contains no kubectl token.
+  printf '#!/usr/bin/env bash\nnoop() { :; } # px-allow-docker: docker\n' \
+    >"$T_WORK/stale/lib/backend/k8s.sh"
 }
 
 ## @description  Writes probe scripts that exercise individual library functions in child processes.
@@ -1628,6 +2581,16 @@ PROBE_EOF
 #!/usr/bin/env bash
 . "$PX_HOME/lib/backend/contract.sh"
 set -u
+sb_load
+"$@"
+PROBE_EOF
+  # Invokes a contract call with the report-only ERR trap armed, matching how commands such as
+  # px-run execute substrate operations.
+  cat >"$T_WORK/probe/sb-trap.sh" <<'PROBE_EOF'
+#!/usr/bin/env bash
+. "$PX_HOME/lib/backend/contract.sh"
+set -u
+px_trap_enable
 sb_load
 "$@"
 PROBE_EOF
@@ -2181,6 +3144,15 @@ t_daemons_stop() {
 $(find "$T_WORK" -type f \( -name 'monitor-*' -o -name 'inhibit-*' \) ! -name '*.heartbeat' \
     2>/dev/null)
 EOF
+  # Terminate any fake kubectl port-forward process left open by a test case, verifying the
+  # process command line first so that a reused process ID is not signaled.
+  while IFS= read -r record; do
+    case "$(ps -p "${record:-0}" -o args= 2>/dev/null)" in
+    *port-forward*) kill -s TERM "$record" 2>/dev/null || true ;;
+    esac
+  done <<EOF
+$(cat "$T_WORK/forward.pids" 2>/dev/null)
+EOF
 }
 
 ## @description  Executes a command with the deployment-layer tool fakes and fake container runtime.
@@ -2346,32 +3318,50 @@ t_setup() {
   t_fixtures_a5
   t_fixtures_a6
   t_h3_fixtures
+  t_fixtures_k1
+  t_fixtures_k2
 }
 
 # ---------------------------------------------------------------------------
 # Layer 1: Static source scan and allowlist enforcement
 # ---------------------------------------------------------------------------
 
-## @description  Lists the paths permitted to hold a runtime token, each with its mandatory reason.
-## @return       Writes path and reason TSV rows to stdout. Exit 0.
+## @description  Lists the paths permitted to hold a runtime token, each with its token class and
+##               mandatory justification reason.
+## @return       Writes path, class, and reason TSV rows to stdout. Exit 0.
 t_allowlist() {
-  px_tsv_row lib/backend/compose.sh "the backend, the only runtime caller"
-  px_tsv_row test/run-tests.sh "generates the fake runtime shim from a heredoc"
+  px_tsv_row lib/backend/compose.sh compose "the Compose backend, the only runtime caller"
+  px_tsv_row lib/backend/k8s.sh k8s "the Kubernetes backend, the only kubectl caller"
+  px_tsv_row bin/px-k3d k3d "the local k3d manager, the only k3d caller"
+  px_tsv_row test/run-tests.sh all "generates the fake runtime and the fake kubectl from heredocs"
 }
 
-## @description  Checks whether the Layer 1 allowlist covers a harness-relative file path.
-## @return       Exit 0 when the allowlist covers the path; 1 otherwise.
+## @description  Reports the permitted token class for a harness-relative file path.
+## @return       Writes the class to stdout. Exit 0 if the allowlist covers the path, or 1 if not.
 t_allowlisted() {
   local row
   while IFS= read -r row; do
     [ -n "$row" ] || continue
     if [ "${row%%"$PX_TAB"*}" = "$1" ]; then
+      row=${row#*"$PX_TAB"}
+      printf '%s\n' "${row%%"$PX_TAB"*}"
       return 0
     fi
   done <<EOF
 $(t_allowlist)
 EOF
   return 1
+}
+
+## @description  Checks whether a matched line (class, text) contains a token outside the class.
+## @return       Exit 0 when the line holds a foreign token; 1 when every token belongs to class.
+t_foreign() {
+  case "$1" in
+  compose) printf '%s\n' "$2" | grep -qE "$T_NOT_COMPOSE_RE" ;;
+  k8s) printf '%s\n' "$2" | grep -qE "$T_NOT_K8S_RE" ;;
+  k3d) printf '%s\n' "$2" | grep -qE "$T_NOT_K3D_RE" ;;
+  *) return 1 ;;
+  esac
 }
 
 ## @description  Determines whether a file (path) can be executed, sourced, or rendered.
@@ -2392,7 +3382,7 @@ t_in_scope() {
 ## @description  Scans a directory tree (root, expression) for runtime tokens outside the allowlist.
 ## @return       Writes one path:line:text record per violation to stdout. Exit 0.
 t_scan_root() {
-  local root=$1 expression=${2:-$T_SCAN_RE} file rel hit text stripped
+  local root=$1 expression=${2:-$T_SCAN_RE} file rel hit text stripped class
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     t_in_scope "$file" || continue
@@ -2403,7 +3393,9 @@ t_scan_root() {
       stripped=${text#"${text%%[![:space:]]*}"}
       case "$stripped" in '#'*) continue ;; esac
       case "$text" in *"$T_WAIVER"*) continue ;; esac
-      t_allowlisted "$rel" && continue
+      if class="$(t_allowlisted "$rel")"; then
+        t_foreign "$class" "$text" || continue
+      fi
       printf '%s:%s\n' "$rel" "$hit"
     done <<EOF
 $(grep -nE "$expression" "$file" 2>/dev/null || true)
@@ -2413,7 +3405,7 @@ $(find "$root" -type f 2>/dev/null | LC_ALL=C sort)
 EOF
 }
 
-## @description  Reports functions in a directory tree (root) whose shelldoc violates convention C2.
+## @description  Reports functions in a directory tree (root) whose shelldoc violates convention.
 ## @return       Writes one path:function:reason record per violation to stdout. Exit 0.
 t_shelldoc_gaps() {
   local root=$1 file
@@ -2448,15 +3440,21 @@ EOF
 ## @description  Reports allowlist entries missing from a directory tree (root) or holding no token.
 ## @return       Writes one line per stale entry to stdout. Exit 0.
 t_allowlist_stale() {
-  local root=$1 row path
+  local root=$1 row path class
   while IFS= read -r row; do
     [ -n "$row" ] || continue
     path=${row%%"$PX_TAB"*}
+    class=${row#*"$PX_TAB"}
+    class=${class%%"$PX_TAB"*}
     if [ ! -f "$root/$path" ]; then
       printf '%s: no such file, remove the allowlist entry\n' "$path"
       continue
     fi
-    if ! grep -qE "$T_SCAN_RE" "$root/$path" 2>/dev/null; then
+    if [ "$class" = k8s ] && ! grep -qE "$T_KUBECTL_RE" "$root/$path" 2>/dev/null; then
+      printf '%s: no kubectl token left, remove the allowlist entry\n' "$path"
+    elif [ "$class" = k3d ] && ! grep -qE "$T_K3D_RE" "$root/$path" 2>/dev/null; then
+      printf '%s: no k3d token left, remove the allowlist entry\n' "$path"
+    elif ! grep -qE "$T_SCAN_RE" "$root/$path" 2>/dev/null; then
       printf '%s: no runtime token left, remove the allowlist entry\n' "$path"
     fi
   done <<EOF
@@ -2467,20 +3465,28 @@ EOF
 ## @description  Reports runtime calls outside the backend via builtins, absolute paths, or PATH.
 ## @return       Writes one path:line:text record per violation to stdout. Exit 0.
 t_scan_bypass() {
-  local file rel hit
+  local root=${1:-$PX_HOME} file rel hit class
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     t_in_scope "$file" || continue
-    rel=${file#"$PX_HOME"/}
-    [ "$rel" != lib/backend/compose.sh ] || continue
+    rel=${file#"$root"/}
+    # Each backend legitimately invokes its own tool by path, whereas any bypass targeting a tool
+    # outside its token class remains a violation.
+    case "$rel" in
+    lib/backend/compose.sh) class=compose ;;
+    lib/backend/k8s.sh) class=k8s ;;
+    bin/px-k3d) class=k3d ;;
+    *) class="" ;;
+    esac
     while IFS= read -r hit; do
       [ -n "$hit" ] || continue
+      [ -z "$class" ] || t_foreign "$class" "${hit#*:}" || continue
       printf '%s:%s\n' "$rel" "$hit"
     done <<EOF
 $(grep -nE "$T_BYPASS_RE" "$file" 2>/dev/null || true)
 EOF
   done <<EOF
-$(find "$PX_HOME" -type f 2>/dev/null | LC_ALL=C sort)
+$(find "$root" -type f 2>/dev/null | LC_ALL=C sort)
 EOF
 }
 
@@ -2573,7 +3579,7 @@ t_group_trap() {
   printf '# layer 2, the runtime trap\n'
   read -r -a names <<<"$T_TRAP_NAMES"
   t_run "$T_BASH" "$T_WORK/probe/trap-names.sh" "${names[@]}"
-  t_equals trap_blocks_eight_tool_names "$(printf '%s 2\n' "${names[@]}")" "$T_STDOUT"
+  t_equals trap_blocks_every_tool_name "$(printf '%s 2\n' "${names[@]}")" "$T_STDOUT"
   t_run "$T_BASH" "$T_WORK/probe/trap-direct.sh"
   t_equals trap_blocks_a_direct_call_with_exit_two 2 "$T_STATUS"
   t_empty trap_stops_the_program_at_the_call "$T_STDOUT"
@@ -2706,7 +3712,7 @@ t_group_contract() {
     "$(t_backend_verbs "$fixture")"
   t_contains contract_extra_verb_is_reported 'extra sb_not_a_contract_verb' \
     "$(t_backend_verbs "$fixture")"
-  t_equals contract_declares_31_required_verbs 31 \
+  t_equals contract_declares_32_required_verbs 32 \
     "$(sb_contract_functions | grep -c .)"
   sb_valid_value ready stopped
   t_equals ready_vocabulary_holds_the_stopped_row 0 "$?"
@@ -2740,20 +3746,19 @@ t_group_commands() {
       own="$own $name"
     fi
   done
-  # Entry points deferred for future implementation must respond to --help and reject any other
-  # invocation with the unsupported exit code, whereas collector tools reject an unrecognized
-  # subcommand.
+  # Verify that the collector front door, the bundle tool, and the local cluster manager each
+  # reject an unknown subcommand.
   t_run "$T_BASH" "$T_BIN/px-k3d" run
-  [ "$T_STATUS" = 5 ] || stub="$stub px-k3d=$T_STATUS"
-  # The px-pherf run subcommand requires a suite.
+  [ "$T_STATUS" = 2 ] || stub="$stub px-k3d=$T_STATUS"
+  # The px-pherf run subcommand requires a suite argument.
   t_run "$T_BASH" "$T_BIN/px-pherf" run
   [ "$T_STATUS" = 2 ] || stub="$stub px-pherf=$T_STATUS"
-  for name in px-profile px-jfr px-trace-count; do
+  for name in px-collect px-bundle; do
     t_run "$T_BASH" "$T_BIN/$name" run
     [ "$T_STATUS" = 2 ] || stub="$stub $name=$T_STATUS"
   done
-  t_empty twelve_entry_points_are_present "$missing"
-  t_empty every_later_round_entry_point_is_unsupported "$stub"
+  t_empty nine_entry_points_are_present "$missing"
+  t_empty every_tool_refuses_an_unknown_subcommand "$stub"
   t_empty every_entry_point_answers_help "$help"
   t_empty every_entry_point_refuses_a_bad_flag "$flag"
   t_empty bins_source_common "$unsourced"
@@ -4425,7 +5430,7 @@ t_group_tree() {
 # ---------------------------------------------------------------------------
 # Deployment layer verification: generator, image, preflight, distributions, and bring-up
 # ---------------------------------------------------------------------------
-# These test groups verify the deployment layer solely against fake dependencies: the fake
+# These test groups verify the deployment layer against fake dependencies only: the fake
 # container runtime, a fake curl utility, a fake Maven executable, and fake JDK installations.
 
 ## @description  Extracts and sorts the published ports of a Compose file, one per line, reporting
@@ -6408,7 +7413,7 @@ t_a2_record() {
   t_a2 "PX_LOCAL_ENV=$T_A2/u3-local.env" "$T_BASH" "$pc" --cluster a2 config PX_RS_COUNT \
     PX_U3_LOCAL
   t_outcome record_beats_local_env 0 "$(t_rows 3 PX_RS_COUNT 1 cluster PX_U3_LOCAL 1 local)"
-  # An output root specified solely in local.env still suffices to locate the cluster record.
+  # An output root specified only in local.env still suffices to locate the cluster record.
   mkdir -p "$out/state"
   printf "PX_U3_SEEN='1'\n" >"$out/state/cluster-u3l.env"
   printf 'PX_OUT=%s\n' "$out" >"$T_A2/u3-local-out.env"
@@ -7857,6 +8862,50 @@ AVG_MIN_TIME_MS,RUN_COUNT,EXPLAIN_PLAN,RESULT_ROW_COUNT"
   t_contains java_main_records_the_second_metric \
     "steady@main${PX_TAB}fixture.share${PX_TAB}share${PX_TAB}0.5${PX_TAB}ratio" "$aggregate"
   t_absent java_main_keeps_program_lines_out_of_the_metrics 'starting the fixture' "$aggregate"
+  # Verify that java-main --prepare provisions a dedicated user table for the target class using
+  # the same lifecycle semantics as the psql driver: the prepare verb executes each SQL file inside
+  # the setup@schema window and records the tables it creates, while the restore verb drops those
+  # tables so the cluster returns to its initial state.
+  run="$(t_a5_bundle)"
+  : >"$T_A5_STATE/java.log"
+  line=""
+  for csv in prepare run restore; do
+    t_a5_verb java-main "$csv" "$run" --prepare "$PX_HOME/suites/sql/smoke-schema.sql" \
+      org.apache.phoenix.schema.tool.SchemaTool -m EXTRACT -tb ITEMS -s PX_SMOKE
+    line="$line $csv:$T_STATUS"
+  done
+  t_equals java_main_prepare_runs_its_sql_in_setup_schema " prepare:0 run:0 restore:0 yes yes\
+ yes" "$line $(t_flag "${PX_TAB}begin${PX_TAB}setup@schema$PX_TAB" "$(cat "$run/stages.tsv" \
+    2>/dev/null)") $(t_flag 'org.apache.phoenix.util.PhoenixRuntime' "$(cat \
+    "$T_A5_STATE/java.log" 2>/dev/null)") $(t_flag '/sql/smoke-schema.sql' "$(cat \
+    "$T_A5_STATE/java.log" 2>/dev/null)")"
+  t_equals java_main_restore_drops_the_tables_of_its_prepare \
+    'DROP TABLE IF EXISTS "PX_SMOKE"."ITEMS" CASCADE;' \
+    "$(cat "$run/drivers/java-main/restore.sql" 2>/dev/null)"
+  t_contains java_main_runs_the_class_after_its_prepare \
+    'SchemaTool -m EXTRACT -tb ITEMS -s PX_SMOKE' "$(cat "$T_A5_STATE/java.log" 2>/dev/null)"
+  # Because the fake catalog reports every table without an explicit schema name, this test case
+  # inspects a table created in the default schema.
+  printf 'CREATE TABLE JM1 (ID INTEGER NOT NULL PRIMARY KEY) UPDATE_CACHE_FREQUENCY=60000;\n' \
+    >"$T_A5/sql/jm-schema.sql"
+  run="$(t_a5_bundle)"
+  t_a5_verb java-main prepare "$run" --prepare "$T_A5/sql/jm-schema.sql" org.example.Fixture
+  t_contains java_main_records_the_tables_of_its_prepare "$(t_rows 3 default JM1 60000)" \
+    "$(cat "$run/tables.tsv" 2>/dev/null)"
+  printf 'SELECT 1;\n' >"$T_A5/sql/prepare.txt"
+  t_a5_verb java-main validate "$run" --prepare "$T_A5/sql/prepare.txt" org.example.Fixture
+  t_equals java_main_refuses_a_prepare_file_that_is_not_sql "1 FAIL" "$T_STATUS $(t_severity_of \
+    "$run" java-main.prepare)"
+  run="$(t_a5_bundle)"
+  : >"$T_A5_STATE/java.log"
+  t_a5_verb java-main prepare "$run" org.example.Fixture
+  t_equals java_main_without_prepare_opens_no_setup_window "0 no no" "$T_STATUS $(t_flag \
+    setup@schema "$(cat "$run/stages.tsv" 2>/dev/null)") $(t_flag PhoenixRuntime "$(cat \
+    "$T_A5_STATE/java.log" 2>/dev/null)")"
+  t_a5_describe java-main "$PX_HOME/drivers/java-main/driver.sh"
+  t_equals java_main_describes_its_setup_anchor "setup@schema prepare steady@main run" \
+    "$(printf '%s\n' "$T_STDOUT" | sed -nE 's/^ *"(anchor|verb)": "(.*)",?$/\2/p' |
+      tr '\n' ' ' | sed 's/ $//')"
   # Confirm that remote staging for fake client 0 writes only inside the fake state directory and
   # never directly under /tmp/px on the host.
   t_equals drivers_stage_only_below_the_fake_client 0 \
@@ -8939,7 +9988,7 @@ $(t_severity_of "$copy" cluster.thresholds) $(grep -c '^cluster\.wrapper' "$copy
 ##               refusal, all nine hooks in a full run, and dry runs.
 ## @return       Records test assertions. Exit 0.
 t_group_a5_plugins() {
-  local deploy session run copy core bad="" kind dir all
+  local deploy session run copy core bad="" kind dir all line
   printf '# A5: the plug-in contract and the suites\n'
   # Plug-in discovery scans only the default directory when PX_PLUGIN_DIRS is unset, and includes
   # external directories when specified by PX_PLUGIN_DIRS.
@@ -9110,8 +10159,25 @@ t_group_a5_plugins() {
   t_equals smoke_suite_dry_run_resolves "0 2 psql java-main" "$T_STATUS $(printf '%s\n' \
     "$T_STDOUT" | grep -c .) $(printf '%s\n' "$T_STDOUT" | cut -f 5 | tr '\n' ' ' | sed 's/ $//')"
   t_run "$T_BASH" "$T_BIN/px-suite" --dry-run functional
-  t_equals functional_suite_dry_run_resolves "0 3 psql psql pherf" "$T_STATUS $(printf '%s\n' \
-    "$T_STDOUT" | grep -c .) $(printf '%s\n' "$T_STDOUT" | cut -f 5 | tr '\n' ' ' | sed 's/ $//')"
+  t_equals functional_suite_dry_run_resolves "0 4 psql java-main psql pherf" "$T_STATUS $(printf \
+    '%s\n' "$T_STDOUT" | grep -c .) $(printf '%s\n' "$T_STDOUT" | cut -f 5 | tr '\n' ' ' |
+    sed 's/ $//')"
+  # Verify that the functional suite exercises all three built-in drivers: its java-main test
+  # executes after the schema test and before the disruption test, and the java-main tests in both
+  # suites read a user table created by their own prepare step.
+  t_equals functional_suite_runs_the_java_main_driver "schema client:java-main recover pherf" \
+    "$(printf '%s\n' "$T_STDOUT" | awk -F '\t' '{ printf "%s%s%s", s, $2, \
+      ($5 == "java-main") ? ":java-main" : ""; s = " " }')"
+  # Collect the arguments configured for the client test in each suite by joining its args lines in
+  # declaration order.
+  line="$(for kind in smoke functional; do
+    awk '/^test: / { t = $2 } t == "client" && /^  args: / { sub(/^  args: /, ""); printf "%s%s",
+      s, $0; s = " " } END { print "" }' "$PX_HOME/suites/$kind.suite"
+  done)"
+  t_equals smoke_client_extracts_a_user_table "--prepare sql/smoke-schema.sql\
+ org.apache.phoenix.schema.tool.SchemaTool -m EXTRACT -tb ITEMS -s PX_SMOKE$PX_NL--prepare\
+ sql/functional-schema.sql org.apache.phoenix.schema.tool.SchemaTool -m EXTRACT -tb EVENTS -s\
+ PX_FUNCTIONAL" "$line"
   dir="$T_A5/suites"
   mkdir -p "$dir"
   printf 'suite: broken\nclass: validation\n\ntest: one\n  driver: %s\n' \
@@ -10041,11 +11107,12 @@ t_fixtures_a6() {
   mkdir -p "$T_A6/bin" "$T_A6/tools/async-profiler/bin" "$T_A6/tools/jhiccup" \
     "$T_A6/jdk/17/bin" "$T_A6/jdk-nojcmd/17/bin" "$T_A6/deploy" "$T_A6_STATE" "$T_A6_OUT"
   # The fake runtime executes container commands on the host and exports the target service in
-  # PX_FAKE_SERVICE. Only RegionServer instances report a running JVM process.
+  # PX_FAKE_SERVICE. Only RegionServer instances report a running JVM process, returning the PID
+  # recorded in the state directory's jvm-pid file when present.
   cat >"$T_A6/bin/pgrep" <<'A6_EOF'
 #!/usr/bin/env bash
 case "${PX_FAKE_SERVICE:-}" in
-regionserver*) printf '4242\n' ;;
+regionserver*) cat "$PX_FAKE_STATE_DIR/jvm-pid" 2>/dev/null || printf '4242\n' ;;
 *) exit 1 ;;
 esac
 A6_EOF
@@ -10082,10 +11149,14 @@ A6_EOF
   printf 'fake jHiccup\n' >"$T_A6/tools/jhiccup/jHiccup.jar"
   # Fake JDK binaries. The java shim logs its arguments; in attacher mode it writes the target
   # histogram log, and in control-JVM mode it writes its log, records its PID, and stays alive.
+  # By default, each generated log contains a header and a single interval. On the k-th attach to
+  # a service, the shim writes the interval count specified on line k of hiccup-<service>
+  # (repeating the final line for subsequent attaches) and appends the timestamp in milliseconds,
+  # the service name, and the log path to attach.log.
   cat >"$T_A6/jdk/17/bin/java" <<'A6_EOF'
 #!/usr/bin/env bash
 printf '%s %s\n' "${PX_FAKE_SERVICE:-}" "$*" >>"$PX_FAKE_STATE_DIR/java.log"
-log="" prev="" mode=""
+log="" prev="" mode="" count=1 calls=0
 for arg in "$@"; do
   [ "$prev" != -l ] || log=$arg
   case "$arg" in
@@ -10094,7 +11165,28 @@ for arg in "$@"; do
   esac
   prev=$arg
 done
-[ -z "$log" ] || printf '#[Histogram log format version 1.3]\n' >"$log"
+if [ "$mode" = attach ]; then
+  file="$PX_FAKE_STATE_DIR/hiccup-${PX_FAKE_SERVICE:-}"
+  calls=$(($(cat "$file.calls" 2>/dev/null || echo 0) + 1))
+  printf '%s\n' "$calls" >"$file.calls"
+  [ ! -f "$file" ] || count="$(awk -v n="$calls" 'NR <= n { v = $0 } END { print v }' "$file")"
+  ms="$(date -u '+%s%3N' 2>/dev/null)"
+  case "$ms" in
+  '' | *[!0-9]*) ms="$(gdate -u '+%s%3N' 2>/dev/null || printf '%s000' "$(date -u '+%s')")" ;;
+  esac
+  printf '%s %s %s\n' "$ms" "${PX_FAKE_SERVICE:-}" "$log" >>"$PX_FAKE_STATE_DIR/attach.log"
+fi
+if [ -n "$log" ]; then
+  {
+    printf '#[Histogram log format version 1.3]\n#[px fake attach %s]\n' "$calls"
+    printf '"StartTimestamp","Interval_Length","Interval_Max","Interval_Compressed_Histogram"\n'
+    n=0
+    while [ "$n" -lt "$count" ]; do
+      printf '%s.000,1.000,0.500,HISTFAAAAB\n' "$n"
+      n=$((n + 1))
+    done
+  } >"$log"
+fi
 if [ "$mode" = control ]; then
   printf '%s\n' "$$" >"$PX_FAKE_STATE_DIR/control.pid"
   exec sleep 30
@@ -10363,6 +11455,70 @@ t_a6_leftovers() {
   [ -z "$pid" ] || ! kill -s 0 "$pid" 2>/dev/null || printf 'control JVM %s\n' "$pid"
 }
 
+# Identifies remote deletion calls by matching the rmdir cleanup script from lib/collect.sh, whose
+# first operand is the target file path, and counts a deletion as post-copy only when an earlier
+# px-fetch call streamed that same file.
+## @description  Counts remote file deletion calls in the fake runtime log and those after a copy.
+## @return       Writes "<deletes> <deletes after a copy>" to standard output. Exit 0.
+t_a6_deletes() {
+  awk '/ px-fetch / { f[$NF] = NR; next }
+    / rmdir / { p = ""; for (i = 1; i < NF; i++) if ($i == "px-collect") { p = $(i + 1); break }
+      n++; if ((p in f) && f[p] < NR) a++ }
+    END { print n + 0, a + 0 }' "$T_SHIM_LOG"
+}
+
+## @description  Resets the A6 fake cluster and assigns the drain label to each RegionServer so a
+##               kill disruption recovers via a drain-aware restart.
+## @return       Reinitializes the A6 fake cluster state and exits with code 0.
+t_a6_drainable() {
+  t_a6_state_reset
+  awk -F '|' -v OFS='|' '$2 == "regionserver" { $12 = "regionmover" } { print }' \
+    "$T_A6_STATE/instances.txt" >"$T_A6_STATE/instances.new"
+  mv -f "$T_A6_STATE/instances.new" "$T_A6_STATE/instances.txt"
+}
+
+# Supplies the region mover command and RPC port required to recover from the kill disruption.
+## @description  Executes a validation px-run with hdr.sh on the A6 fake cluster, collecting hiccup
+##               telemetry and killing RegionServer 0 when steady@stub opens.
+## @return       Populates T_STATUS, T_STDOUT, and T_STDERR, and exits with code 0.
+t_a6_kill_run() {
+  t_a6 "PX_REGION_MOVER_CMD=$T_MOVER_CMD" PX_PORT_REGIONSERVER_RPC_0=16020 "$T_BASH" \
+    "$T_BIN/px-run" --class validation \
+    "${T_A6_RUN[@]}" --collect hiccup --disrupt 'phase:steady@stub,kill,regionserver,0' -- 2
+}
+
+# Reports yes when the second attach occurred at or after the recovery timestamp and wrote to
+# <instance>.2.hlog.
+## @description  Summarizes fake jHiccup attachments for an instance (bundle, instance, state
+##               directory defaulting to the A6 state directory) across run recovery.
+## @return       Writes "<recover state> <attaches> <yes|no>" to stdout and exits with code 0.
+t_a6_reattach() {
+  local state=${3:-$T_A6_STATE} recover
+  recover="$(awk -F '\t' '$1 == "recover" { print $4 " " $5 }' "$1/run-record.tsv")"
+  printf '%s ' "${recover#* }"
+  awk -v r="${recover%% *}" -v s="$2" '$2 == s { n++
+      if (n == 2) ok = (r != "" && $1 >= r && index($3, "/" s ".2.hlog") > 0) }
+    END { print n + 0, (ok ? "yes" : "no") }' "$state/attach.log" 2>/dev/null
+}
+
+## @description  Identifies the fake attach that produced a bundle jHiccup log (bundle, target) and
+##               counts its recorded intervals.
+## @return       Writes "attach <k> <intervals>" to stdout (or none without the log) and exits 0.
+t_a6_hlog() {
+  local file="$1/metrics/hiccup/$2.hlog"
+  [ -f "$file" ] || { printf 'none\n' && return 0; }
+  awk '/^#\[px fake attach / { a = $4; sub(/\]$/, "", a) } /^[0-9]/ { n++ }
+    END { print "attach " a " " n + 0 }' "$file"
+}
+
+## @description  Extracts the hiccup collector index entry for a target in a bundle (bundle,
+##               target).
+## @return       Writes "<status> <detail>" to stdout (or nothing without the row) and exits 0.
+t_a6_hiccup_row() {
+  awk -F '\t' -v t="$2" '$1 == "hiccup" && $2 == t { print $3 " " $5 }' \
+    "$1/metrics/index.tsv" 2>/dev/null
+}
+
 ## @description  Verifies the run-class collector defaults and opt-in flags together with
 ##               standalone application of the scale-out sizing profile override-rs5.env.
 ## @return       Records assertions. Exit 0.
@@ -10432,6 +11588,15 @@ t_group_a6_classes() {
   t_equals run_dry_run_plans_the_collection "regionserver 70" "$(printf '%s\n' "$T_STDOUT" |
     awk -F '\t' '$2 == "collect_targets" { t = $3 } $2 == "collect_bound_s" { b = $3 }
       END { print t " " b }')"
+  # Verify that dry-run planning schedules remote file deletion only for collectors that stage
+  # artifact files on target instances.
+  got="$(printf '%s\n' "$T_STDOUT" | grep -c "^plan${PX_TAB}collect_delete$PX_TAB")"
+  t_a6 "$T_BASH" "$T_BIN/px-run" "$T_WORK/drivers/exit-code.sh" --dry-run --class validation \
+    --collect host,jfr
+  t_equals run_dry_run_plans_the_delete_after_the_copy "0 yes" "$got $(t_flag "$(t_rows 3 \
+    plan collect_delete "/tmp/px/$(printf '%s\n' "$T_STDOUT" | awk -F '\t' \
+      '$2 == "run_id" { print $3 }')/collect on each target, a file after its copy")" \
+    "$T_STDOUT")"
   t_a6 "$T_BASH" "$T_BIN/px-run" "$T_WORK/drivers/exit-code.sh" --dry-run --class validation \
     --strict -e PX_COLLECT_DURATION_S=1
   t_equals px_collect_duration_s_is_undeclared "2 yes" "$T_STATUS $(t_flag \
@@ -10712,6 +11877,28 @@ $(printf '%s\n' "$T_STDOUT" | awk -F '\t' '$1 == "container" && $3 == "ok" { f =
     "$dir" collector.container) $(t_flag 'the sampler did not stop within 1s and was killed' \
     "$(cat "$dir/verdicts.tsv")") $(t_a6_alive "$pid")"
   rm -f "$T_A6_STATE/stats-sleep"
+  # Verify that any artifact whose retrieval fails is retained on its target instance as evidence,
+  # while successfully copied files are removed. Here, the remote cat on regionserver-0 fails,
+  # whereas the cat on regionserver-1 succeeds but the local move into the bundle fails, proving
+  # that the remote file is preserved because deletion runs only after the move completes.
+  t_a6_state_reset
+  t_shim_log_reset
+  t_a6 "$T_BASH" "$T_BIN/px-collect" start --collect hiccup --class validation --duration 60
+  dir="$(printf '%s\n' "$T_STDOUT" | sed -n 1p)"
+  line="$T_A6_STATE/remote/${dir##*/}/collect/hiccup"
+  rm -f "$line/regionserver-0.hlog"
+  mkdir -p "$line/regionserver-0.hlog" \
+    "$dir/metrics/hiccup/regionserver-1.hlog/regionserver-1.hlog.tmp"
+  t_a6 "$T_BASH" "$T_BIN/px-collect" stop -n
+  t_equals collect_stop_dry_run_plans_the_delete_after_the_copy "0 $(t_rows 3 plan stop \
+    "hiccup $dir" plan delete "hiccup /tmp/px/${dir##*/}/collect/hiccup after the copy") 0" \
+    "$T_STATUS $T_STDOUT $(t_a6_deletes | cut -d ' ' -f 1)"
+  t_a6 "$T_BASH" "$T_BIN/px-collect" stop
+  t_equals collect_stop_keeps_the_file_of_a_failed_copy "1 fail|fail yes yes no 1 1 0" \
+    "$T_STATUS $(awk -F '\t' '$1 == "hiccup" && $2 ~ /^regionserver-[01]$/ { print $3 }' \
+    "$dir/metrics/index.tsv" | paste -sd '|' -) $(t_exists "$line/regionserver-0.hlog") \
+$(t_exists "$line/regionserver-1.hlog") $(t_exists "$line/control.hlog") $(t_a6_deletes) $(grep \
+    -c 'rmdir .*/regionserver-[01]\.hlog' "$T_SHIM_LOG")"
   # Verify that px-cluster down stops every recorded active collection before tearing down the
   # cluster.
   t_a6 "$T_BASH" "$T_BIN/px-collect" start --collect host --class validation --duration 60
@@ -10736,9 +11923,15 @@ t_group_a6_run() {
   printf '# A6: the collectors of a run\n'
   # A measurement-class run launches all six collectors bracketing the workload driver's run verb.
   t_a6_state_reset
+  t_shim_log_reset
   t_a6_run measurement -- 3
   run="$(t_bundle)"
   t_equals measurement_run_with_every_collector_passes 0 "$T_STATUS"
+  # Verify that each of the seven collector artifact files is removed from its target only after
+  # being copied into the bundle, leaving no /tmp/px/<run-id> directory on targets that held only
+  # collector artifacts.
+  t_equals run_deletes_each_file_from_its_target_after_the_copy "7 7 no yes" "$(t_a6_deletes) \
+$(t_exists "$T_A6_STATE/remote/${run##*/}") $(t_exists "$run/metrics/hiccup/control.hlog")"
   # Every active collector's stage window must completely enclose the run verb's window.
   IFS="$PX_TAB" read -r begin end <<EOF
 $(t_a6_window "$run" verb@run)
@@ -10860,6 +12053,71 @@ sampler" "$(t_a6_summary "$copy" container@back-0 | grep cpu_pct.max | tr '\n' '
   printf 'gc\tx\tok\t../out\t\n' >>"$copy/metrics/index.tsv"
   t_validate "$copy"
   t_equals bundle_refuses_a_bad_collector_row fail "$(t_check_status "$T_STDOUT" collectors)"
+  # Once recovery from a kill or restart disruption completes, jHiccup attaches to the replacement
+  # JVM and writes to a distinct log file so the first JVM's log is kept. Here, the initial JVM
+  # stops before recording its first interval, reproducing the live failure mode.
+  t_a6_drainable
+  printf '0\n2\n' >"$T_A6_STATE/hiccup-regionserver-0"
+  t_a6_kill_run
+  run="$(t_bundle)"
+  t_equals hiccup_attaches_the_replacement_after_its_recovery "0 ok 2 yes" "$T_STATUS $(
+    t_a6_reattach "$run" regionserver-0)"
+  t_equals hiccup_keeps_the_log_of_each_jvm "attach 1 0|attach 2 2|attach 1 1" \
+    "$(t_a6_hlog "$run" regionserver-0)|$(t_a6_hlog "$run" regionserver-0.2)|$(t_a6_hlog \
+      "$run" regionserver-1)"
+  t_equals hiccup_of_a_replaced_instance_reads_its_replacement \
+    "skip the JVM was replaced before its first interval|ok the jHiccup log, 2 intervals|PASS" \
+    "$(t_a6_hiccup_row "$run" regionserver-0)|$(t_a6_hiccup_row "$run" regionserver-0.2)|$(
+      t_severity_of "$run" collector.hiccup)"
+  t_validate "$run"
+  t_equals hiccup_bundle_of_a_replacement_validates "0 present true present false" \
+    "$T_STATUS $(t_inventory "$run" metrics/hiccup/regionserver-0.2.hlog) $(t_inventory "$run" \
+      metrics/hiccup/regionserver-0.hlog)"
+  # If the replacement JVM's log contains only a header, the replaced instance lacks post-recovery
+  # data; the collector verdict becomes ADVISORY, while the intervals captured from the first JVM
+  # remain preserved in the bundle.
+  t_a6_drainable
+  printf '1\n0\n' >"$T_A6_STATE/hiccup-regionserver-0"
+  t_a6_kill_run
+  run="$(t_bundle)"
+  t_equals hiccup_replacement_without_data_is_advisory "0 attach 1 1|ok|fail the jHiccup log\
+ holds no interval|ADVISORY 1 of 6 targets failed, the first regionserver-0.2: the jHiccup log\
+ holds no interval" "$T_STATUS $(t_a6_hlog "$run" regionserver-0)|$(t_a6_hiccup_row "$run" \
+    regionserver-0 | cut -d' ' -f1)|$(t_a6_hiccup_row "$run" regionserver-0.2)|$(t_detail_of \
+    "$run" collector.hiccup)"
+  # A header-only log from an instance that was never replaced by a recovery never yields PASS.
+  t_a6_state_reset
+  printf '0\n' >"$T_A6_STATE/hiccup-regionserver-1"
+  t_a6_run validation --collect hiccup -- 1
+  run="$(t_bundle)"
+  t_equals hiccup_header_only_log_is_not_pass \
+    "0 1|fail the jHiccup log holds no interval|ADVISORY" "$T_STATUS $(grep -c \
+      ' regionserver-0 ' "$T_A6_STATE/attach.log")|$(t_a6_hiccup_row "$run" \
+      regionserver-1)|$(t_severity_of "$run" collector.hiccup)"
+  # Because a signal disruption leaves the existing JVM process running, its recover row does not
+  # trigger a reattachment. Here, the QUIT signal is sent to a process configured to ignore it.
+  t_a6_state_reset
+  (trap '' QUIT && exec sleep 30) &
+  pid=$!
+  printf '%s\n' "$pid" >"$T_A6_STATE/jvm-pid"
+  t_a6_run validation --collect hiccup --disrupt 'phase:steady@stub,signal,regionserver,0,QUIT' \
+    -- 2
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  run="$(t_bundle)"
+  t_equals hiccup_signal_recovery_keeps_one_attach "0 1 1 none|PASS" "$T_STATUS $(grep -c \
+    '^recover' "$run/run-record.tsv") $(grep -c ' regionserver-0 ' "$T_A6_STATE/attach.log") $(
+    t_a6_hlog "$run" regionserver-0.2)|$(t_severity_of "$run" collector.hiccup)"
+  # When a kill disruption completes recovery before collection starts, the initial attach
+  # instruments the replacement JVM without triggering a second attach.
+  t_a6_drainable
+  t_a6 "PX_REGION_MOVER_CMD=$T_MOVER_CMD" PX_PORT_REGIONSERVER_RPC_0=16020 "$T_BASH" \
+    "$T_BIN/px-run" --class validation \
+    "${T_A6_RUN[@]}" --collect hiccup --disrupt 'phase:snapshot_pre,kill,regionserver,0' -- 1
+  run="$(t_bundle)"
+  t_equals hiccup_recovery_before_collection_keeps_one_attach "0 ok 1 no|attach 1 1|none|PASS" \
+    "$T_STATUS $(t_a6_reattach "$run" regionserver-0)|$(t_a6_hlog "$run" regionserver-0)|$(
+      t_a6_hlog "$run" regionserver-0.2)|$(t_severity_of "$run" collector.hiccup)"
   # A validation run with the host sampler opted in records one row per second, tagging every
   # sample row with the run class and host contamination state.
   t_a6_state_reset
@@ -13845,10 +15103,10 @@ t_group_h3_gate() {
   t_equals full_count_of_an_absent_instance_fails_the_recovery "fail yes" "$(awk -F '\t' \
     '$1 == "recover" { print $5 }' "$run/run-record.tsv") $(t_flag \
     'is absent, so it cannot recover' "$T_STDERR")"
-  # H3b: after the readiness barrier observes the restarted instance as ready, the instance exits
-  # with status 1, exits with status 0, or becomes absent while hbase-master remains unready.
-  # Because the barrier continues waiting only on instances not yet seen ready, only re-checking
-  # the disrupted instance between barrier polls terminates the recovery gate immediately.
+  # After the readiness barrier observes the restarted instance as ready, the instance exits with
+  # status 1, exits with status 0, or becomes absent while hbase-master remains unready. Because the
+  # barrier continues waiting only on instances not yet seen ready, re-checking the disrupted
+  # instance between barrier polls terminates the recovery gate immediately.
   got=""
   for flag in start-then-exit-1 start-then-exit-0 start-then-absent; do
     t_a5_state_reset
@@ -13882,7 +15140,7 @@ t_d7_args() {
     on && /^ *args:/ { for (i = 2; i <= NF; i++) print $i }' "$1"
 }
 
-## @description  Verifies the plan and class of the three D7 fleet suites and validates each test
+## @description  Verifies the plan and class of the three fleet suites and validates each test
 ##               definition for the pherf-distributed driver.
 ## @return       Records test assertions. Exit 0.
 t_group_d7_suites() {
@@ -13916,6 +15174,4311 @@ EOF
       [ "${#args[@]}" -gt 0 ] || bad="$bad $name:$T_STATUS"
   done
   t_equals d7_tests_are_valid_driver_definitions "" "$bad"
+  t_a5_state_reset
+}
+
+# ---------------------------------------------------------------------------
+# Kubernetes backend and manifest generator verification
+# ---------------------------------------------------------------------------
+# Every test case runs against the fake test harnesses: the stateful fake kubectl shim, the fake
+# JDK, and the fake probe. No test case contacts a live cluster or the network. The fake kubectl
+# shim records every invocation in both the fake runtime log and the aggregate kubectl call log so
+# that the final test group can audit every call issued across the Kubernetes test groups.
+
+## @description  Materializes the Kubernetes test fixtures, creating working directories and the
+##               hostile driver script for the Kubernetes backend.
+## @return       Populates the Kubernetes fixture directories. Exit 0.
+t_fixtures_k1() {
+  T_K1="$T_WORK/k1"
+  T_K8S_STATE="$T_K1/state"
+  T_K1_A5="$T_K1/a5-state"
+  mkdir -p "$T_K1/out" "$T_K8S_STATE" "$T_K1_A5"
+  T_K8S_OUT="$(px_realpath "$T_K1/out")"
+  : >"$T_K1/calls.log"
+  cat >"$T_WORK/drivers/kubectl-var.sh" <<'DRIVER_EOF'
+#!/usr/bin/env bash
+. "${0%/*}/stub-lib.sh" "$@"
+shift
+# A hostile driver. It reads the kubectl variable of the Kubernetes backend
+# and calls kubectl by that path. The backend keeps the variable out of a
+# child, so it must arrive empty here.
+printf 'kubectl variable [%s]\n' "${PX_KUBECTL_BIN:-}"
+[ -n "${PX_KUBECTL_BIN:-}" ] || exit 0
+command "$PX_KUBECTL_BIN" get pods -l hostile-driver
+DRIVER_EOF
+  chmod +x "$T_WORK/drivers/kubectl-var.sh"
+}
+
+## @description  Executes a command (NAME=VALUE..., command...) against the fake kubectl shim using
+##               the Kubernetes backend, the fake context, and the Kubernetes test output root.
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
+t_k8s() {
+  t_with_shim "PX_KUBECTL_BIN=$T_SHIM_DIR/kubectl" "PX_FAKE_KUBECTL_LOG=$T_K1/calls.log" \
+    "PX_FAKE_FORWARD_PIDS=$T_WORK/forward.pids" \
+    PX_BACKEND=k8s PX_K8S_CONTEXT=fake "PX_FAKE_STATE_DIR=$T_K8S_STATE" "PX_OUT=$T_K8S_OUT" \
+    PX_CLUSTER_ID=selftest PX_POLL_INTERVAL_S=0.2 "PX_REGION_MOVER_CMD=$T_MOVER_CMD" "$@"
+}
+
+## @description  Invokes a single backend contract function (function, argument...) against the
+##               Kubernetes backend.
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
+t_k8s_sb() { t_k8s "$T_BASH" "$T_WORK/probe/sb.sh" "$@"; }
+
+## @description  Runs the Kubernetes manifest generator (option...) preconfigured with the k3d
+##               target environment file.
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
+t_mgen() {
+  t_k8s "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" --config "$PX_HOME/k8s/env/k3d.env" "$@"
+}
+
+## @description  Executes a command with the fake JDK and fake probe on the Kubernetes backend
+##               against the Kubernetes driver test state directory.
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
+t_k1_a5() {
+  t_a5 "PX_FAKE_STATE_DIR=$T_K1_A5" PX_BACKEND=k8s "PX_KUBECTL_BIN=$T_SHIM_DIR/kubectl" \
+    PX_K8S_CONTEXT=fake "PX_FAKE_KUBECTL_LOG=$T_K1/calls.log" "PX_REGION_MOVER_CMD=$T_MOVER_CMD" \
+    "$@"
+}
+
+# The case branches of this function define the supported pod states, such as ready, unready,
+# pending, crash, neverpull, config, and oom.
+## @description  Formats a single fake kubectl pod inventory record for the given attributes (name,
+##               role, index label, ordinal, drain, owner, state, restarts).
+## @return       Writes the formatted pod line to stdout. Exit 0.
+t_k8s_pod() {
+  local phase=Running reason="" ready=True started=2026-01-03T00:00:00Z waiting="" code=""
+  local treason="" fin="" lcode="" lreason="" lfin=""
+  case "${7:-ready}" in
+  unready) ready=False ;;
+  pending) phase=Pending ready=False started="" waiting=ContainerCreating ;;
+  crash)
+    ready=False started="" waiting=CrashLoopBackOff lcode=1 lreason=Error
+    lfin=2026-01-03T00:00:05Z
+    ;;
+  neverpull) phase=Pending ready=False started="" waiting=ErrImageNeverPull ;;
+  config) phase=Pending ready=False started="" waiting=CreateContainerConfigError ;;
+  oom) lcode=137 lreason=OOMKilled lfin=2026-01-03T00:00:05Z ;;
+  restarted) lcode=1 lreason=Error lfin=2026-01-03T00:00:05Z ;;
+  exited) phase=Failed ready=False started="" code=1 treason=Error fin=2026-01-03T00:00:06Z ;;
+  evicted) phase=Failed reason=Evicted ready=False started="" ;;
+  esac
+  printf '%s|uid-%s|%s|%s|%s|%s||%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|\n' \
+    "$1" "$1" "$2" "$3" "$4" "$5" "$phase" "$reason" "$ready" "$started" "$waiting" "$code" \
+    "$treason" "$fin" "$lcode" "$lreason" "$lfin" "${8:-0}" phoenix-harness:selftest \
+    "$T_K8S_IMAGE_ID" fake-node 3584Mi "$6"
+}
+
+## @description  Seeds the selftest Kubernetes cluster (state directory, output root...) for scope
+##               fake/px-selftest with regionserver 0, client 0, tooling 0, and its state records.
+## @return       Populates the seeded cluster state and deployment directories. Exit 0.
+t_k8s_seed() {
+  local state=$1 root dir="$T_K1/deploy-selftest"
+  shift
+  rm -rf "$state"
+  mkdir -p "$state" "$dir"
+  printf '%s\n' "# Rendered by manifests.gen.sh. Render again instead of editing." \
+    PX_CLUSTER_ID=selftest PX_PHOENIX_HBASE_PROFILE=2.6 PX_DIST_HBASE_VERSION=2.6.7 \
+    PX_DIST_HADOOP_VERSION=3.4.3 PX_ZOOKEEPER_VERSION=3.8.6 PX_HBASE_HADOOP_VERSION=3.4.3 \
+    PX_GROUPS= >"$dir/topology.env"
+  printf '%s\n' "# service role index group start mem_limit_mib heap_mib direct_mib jdk" \
+    "$(t_rows 9 regionserver-0 regionserver 0 '' '' 3584 3072 512 17)" \
+    "$(t_rows 9 client-0 client 0 '' '' 1536 1024 128 17)" \
+    "$(t_rows 9 tooling-0 tooling 0 '' '' 512 256 64 17)" >"$dir/services.tsv"
+  printf 'PX_PORT_REGIONSERVER_RPC=16020\nPX_PORT_REGIONSERVER_HTTP=16025\n' \
+    >"$dir/ports.generated.env"
+  mkdir -p "$dir/manifests"
+  {
+    t_k8s_pod regionserver-0 regionserver '' 0 regionmover StatefulSet
+    t_k8s_pod client-0 client 0 '' '' ''
+    t_k8s_pod tooling-0 tooling 0 '' '' ''
+  } >"$state/k8s-pods.txt"
+  printf 'regionserver|1|OnDelete|0|no\n' >"$state/k8s-sts.txt"
+  printf 'px-selftest|selftest\n' >"$state/k8s-namespaces.txt"
+  for root in "$@"; do
+    rm -rf "$root/state/k8s" "$root/state/scope-k8s-selftest" \
+      "$root/state/deployment-k8s-selftest" "$root/state/cluster-selftest.env"
+    mkdir -p "$root/state/k8s"
+    printf 'fake/px-selftest\n' >"$root/state/scope-k8s-selftest"
+    printf '%s\n' "$dir" >"$root/state/deployment-k8s-selftest"
+    printf 'scope\tfake/px-selftest\ndeployment_dir\t%s\nnamespace_owner\tharness\n' "$dir" \
+      >"$root/state/k8s/scope-fake_px-selftest.tsv"
+  done
+}
+
+## @description  Verifies the exit status of a batch of Kubernetes backend contract calls (name,
+##               lines of expected code, function, and arguments).
+## @return       Records one test assertion. Exit 0.
+t_k8s_codes() {
+  local name=$1 line bad=""
+  local words=()
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    read -r -a words <<<"$line"
+    t_k8s_sb "${words[@]:1}"
+    if [ "$T_STATUS" != "${words[0]}" ]; then
+      bad="$bad${words[1]} gave $T_STATUS, not ${words[0]}: $line$PX_NL"
+    fi
+  done <<EOF
+$2
+EOF
+  t_empty "$name" "$bad"
+}
+
+## @description  Splits the YAML documents in the given files (file...) into one line per document
+##               with the document lines joined by a bar for per-document grep matching.
+## @return       Writes one line per document to stdout. Exit 0.
+t_k8s_docs() {
+  awk '/^---$/ { if (d != "") print d; d = ""; next } /^#/ { next }
+    { d = d "|" $0 } END { if (d != "") print d }' "$@"
+}
+
+## @description  Locates the rendered manifest file for a role (render dir, role) under manifests/
+##               or groups/.
+## @return       Writes the manifest path to stdout, or nothing if no file matches. Exit 0.
+t_k8s_role_file() {
+  local file
+  for file in "$1"/manifests/*-"$2".yaml "$1"/groups/*/*-"$2".yaml; do
+    if [ -f "$file" ]; then
+      printf '%s\n' "$file"
+      return 0
+    fi
+  done
+}
+
+## @description  Extracts the container environment of a role (render dir, role, ordinal) as
+##               NAME=VALUE lines, resolving pod field references to the pod name and ordinal.
+## @return       Writes the NAME=VALUE lines to stdout. Exit 0.
+t_k8s_env_of() {
+  local file
+  file="$(t_k8s_role_file "$1" "$2")"
+  awk -v pod="$2-$3" -v ord="$3" '
+    /^ *env:$/ { e = 1; next }
+    e && /^ *ports:$/ { e = 0 }
+    e && /- name: / { n = $3 }
+    e && /value: / { v = $0; sub(/^ *value: "/, "", v); sub(/"$/, "", v); print n "=" v }
+    e && /fieldPath: / {
+      v = ($0 ~ /pod-index/) ? ord : pod
+      print n "=" v }' "$file"
+}
+
+## @description  Extracts the environment of a Compose service (render dir, service) as NAME=VALUE
+##               lines from the service's environment section in compose.yaml.
+## @return       Writes the NAME=VALUE lines to stdout. Exit 0.
+t_compose_env_of() {
+  awk -v s="  $2:" '
+    $0 == s { f = 1; next }
+    f && /^  [a-z]/ { f = 0 }
+    f && /^    environment:/ { e = 1; next }
+    f && e && /^    [a-z]/ { e = 0 }
+    f && e { sub(/^ +/, ""); sub(/: /, "="); gsub(/"/, ""); print }' "$1/compose.yaml"
+}
+
+## @description  Extracts the literal block content of an embedded file entry (key) from a rendered
+##               ConfigMap manifest (file).
+## @return       Writes the decoded file bytes to stdout. Exit 0.
+t_k8s_block() {
+  awk -v k="  $2: " '
+    index($0, k) == 1 { f = 1; next }
+    f && /^  [^ ]/ { exit }
+    f { sub(/^    /, ""); print }' "$1"
+}
+
+## @description  Verifies the configuration settings that px-cluster up DIR loads from
+##               DIR/render.env and their precedence beneath CLI flags and --config files.
+## @return       Records test assertions and exits 0.
+t_cli_up_dir_cases() {
+  local pc="$T_BIN/px-cluster" dir target file want
+  t_k2_reset
+  target="$(t_k2_target updir PX_K8S_CONTEXT=tgt-ctx PX_K8S_STORAGE_CLASS=fast-ssd)"
+  t_k8s PX_BACKEND= "$T_BASH" "$pc" --cluster ud render --backend k8s --class validation \
+    -e "PX_K8S_TARGET=$target"
+  dir=$T_STDOUT
+  t_k8s PX_BACKEND= "$T_BASH" "$pc" --cluster ud up "$dir" -n
+  t_equals up_dir_binds_the_backend_of_its_render "yes no" "$(t_flag \
+    "plan${PX_TAB}preflight${PX_TAB}$PX_HOME/scripts/preflight-k8s.sh --deployment $dir" \
+    "$T_STDOUT") $(t_flag "$PX_HOME/scripts/preflight.sh" "$T_STDOUT")"
+  t_k8s PX_BACKEND= "$T_BASH" "$pc" --cluster ud up "$dir" -n --backend compose
+  t_equals up_dir_lets_the_command_line_win "yes no" "$(t_flag \
+    "plan${PX_TAB}preflight${PX_TAB}$PX_HOME/scripts/preflight.sh --deployment $dir" \
+    "$T_STDOUT") $(t_flag preflight-k8s.sh "$T_STDOUT")"
+  t_k8s PX_BACKEND= "$T_BASH" "$pc" --cluster ud up -n -e "PX_DEPLOYMENT_DIR=$dir"
+  t_equals up_deployment_dir_binds_the_backend_of_its_render "yes" "$(t_flag \
+    "plan${PX_TAB}preflight${PX_TAB}$PX_HOME/scripts/preflight-k8s.sh --deployment $dir" \
+    "$T_STDOUT")"
+  t_k8s PX_BACKEND= "$T_BASH" "$pc" --cluster ud up "$dir" -n -e "PX_K8S_TARGET=$T_K2/./updir.env"
+  t_equals up_dir_accepts_the_target_of_its_render "yes" "$(t_flag \
+    "plan${PX_TAB}preflight${PX_TAB}$PX_HOME/scripts/preflight-k8s.sh" "$T_STDOUT")"
+  file="$(t_k2_target updir-other PX_K8S_CONTEXT=other-ctx)"
+  t_k8s PX_BACKEND= "$T_BASH" "$pc" --cluster ud up "$dir" -n -e "PX_K8S_TARGET=$file"
+  t_equals up_dir_refuses_another_target "2 yes" "$T_STATUS $(t_flag \
+    "$dir was rendered for the target $target, not $file: render it again" "$T_STDERR")"
+  dir="$T_A2_OUT/deploy/a2"
+  file="$T_A2/up-dir.env"
+  printf 'PX_TIMEOUT_READY=55\n' >"$file"
+  t_a2 "$T_BASH" "$pc" --cluster a2 --class validation render -e PX_TIMEOUT_READY=77
+  t_a2 "$T_BASH" "$pc" --cluster a2 up "$dir" -n
+  t_contains up_dir_binds_the_settings_of_its_render \
+    "ready${PX_TAB}sb_wait_ready <scope> 77" "$T_STDOUT"
+  t_a2 "$T_BASH" "$pc" --cluster a2 up "$dir" -n --config "$file"
+  t_contains up_dir_config_file_wins_over_the_render \
+    "ready${PX_TAB}sb_wait_ready <scope> 55" "$T_STDOUT"
+  t_gen --class validation --cluster a2
+  t_a2 "$T_BASH" "$pc" --cluster a2 up "$dir" -n
+  t_equals up_dir_without_render_env_is_unchanged "no yes yes" "$(t_exists \
+    "$dir/render.env") $(t_flag "ready${PX_TAB}sb_wait_ready <scope> 600" "$T_STDOUT") $(t_flag \
+    "plan${PX_TAB}preflight${PX_TAB}$PX_HOME/scripts/preflight.sh" "$T_STDOUT")"
+  printf '%s\n' "$((64 * 1073741824))" >"$T_A2_STATE/mem-total"
+  t_a2 "$T_BASH" "$pc" --cluster a2 --class validation render -e PX_RS_COUNT=1
+  t_a2_provision "$dir"
+  want="$({ grep -v '^#' "$dir/render.env"; printf "PX_TIMEOUT_READY='33'\n"; } | LC_ALL=C sort)"
+  t_a2 "$T_BASH" "$pc" --cluster a2 up "$dir" --no-wait -e PX_TIMEOUT_READY=33
+  t_equals up_dir_record_is_unchanged "0 $want" "$T_STATUS $(grep -v '^#' \
+    "$T_A2_OUT/state/cluster-a2.env" 2>/dev/null)"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+}
+
+## @description  Verifies that writing to a pipe whose reader has departed exits quietly with 141,
+##               that help text is emitted in one write, and that other write failures return 1.
+## @return       Records test assertions and exits 0.
+t_cli_epipe_cases() {
+  local err="$T_WORK/epipe.err" got
+  got="$(trap '' PIPE
+    { sleep 0.2; env "PX_OUT=$T_WORK/cli-out" "$T_BASH" "$T_BIN/px-run" -h; } 2>"$err" | true)"
+  t_empty help_into_a_closed_pipe_is_quiet "$got$(cat "$err")"
+  got="$(trap '' PIPE
+    { sleep 0.2; env "PX_OUT=$T_WORK/cli-out" "$T_BASH" "$T_BIN/px-cluster" config \
+      --class validation; } 2>"$err" | true
+    printf '%s\n' "${PIPESTATUS[0]}")"
+  t_equals config_into_a_closed_pipe_is_quiet "141 " "$got $(cat "$err")"
+  got="$(env "PX_OUT=$T_WORK/cli-out" "$T_BASH" "$T_BIN/px-run" -h 2>/dev/null | head -1
+    printf '%s\n' "${PIPESTATUS[0]}")"
+  t_equals help_through_head_is_whole \
+    "Usage: px-run DRIVER [option...] [-- DRIVER-ARGUMENT...]${PX_NL}0" "$got"
+  # Row writers remain silent on error because their callers write to named files and report the
+  # file path themselves, whereas direct stdout writers report the failed write. Redirecting stdout
+  # from a read-only descriptor causes every write to fail without being a pipe.
+  got=0
+  (px_tsv_row a b 1</dev/null) 2>"$err" || got=$?
+  t_equals tsv_row_into_a_read_only_descriptor_returns_1 "1 " "$got $(cat "$err")"
+  got=0
+  env "PX_OUT=$T_WORK/cli-out" "$T_BASH" "$T_BIN/px-cluster" config --class validation \
+    1</dev/null 2>"$err" || got=$?
+  t_equals config_into_a_read_only_descriptor_names_the_write "1 yes" \
+    "$got $(t_flag 'cannot write to stdout' "$(cat "$err")")"
+}
+
+## @description  Verifies the help output of px-pherf, px-cluster, px-run, and px-suite against
+##               their accepted options and the repository file paths referenced in their examples.
+## @return       Records test assertions and exits 0.
+t_cli_help_cases() {
+  local path sub line word bad="" found=0
+  local subs=() words=()
+  for sub in start run status stop scale; do
+    t_cli_run bin/px-pherf "$sub" -h
+    bad="$bad $sub:$(t_flag '  --keep ' "$T_STDOUT")"
+  done
+  t_equals pherf_keep_is_an_option_of_start_and_run \
+    " start:yes run:yes status:no stop:no scale:no" "$bad"
+  t_cli_run bin/px-pherf stop --keep
+  t_equals pherf_stop_refuses_keep "2 yes" "$T_STATUS $(t_flag \
+    '--keep does not apply to stop' "$T_STDERR")"
+  t_cli_run bin/px-cluster endpoint -h
+  t_contains endpoint_help_names_the_port_map \
+    'ports.generated.env, such as http; see backends.md, The port map.' \
+    "$(printf '%s\n' "$T_STDOUT" | tr -s ' \n' ' ')"
+  # Each help example represents a single shell command, where a trailing backslash continues the
+  # command onto the following line.
+  bad=""
+  for path in "$PX_HOME"/bin/*; do
+    path="bin/${path##*/}"
+    subs=("")
+    while IFS= read -r sub; do
+      [ -z "$sub" ] || subs+=("$sub")
+    done <<EOF
+$(t_cli_subs "$path")
+EOF
+    for sub in "${subs[@]}"; do
+      t_cli_run "$path" ${sub:+"$sub"} --help
+      read -r -a words <<<"$(printf '%s\n' "$T_STDOUT" | awk '/^Examples:/ { on = 1; next }
+        on && /^[^ ]/ { on = 0 } on { sub(/ \\$/, ""); printf "%s ", $0 }')"
+      for word in ${words[@]+"${words[@]}"}; do
+        case "$word" in
+        dev/harness/*)
+          found=$((found + 1))
+          [ -e "$PX_HOME/${word#dev/harness/}" ] || bad="$bad [${path##*/} $sub] $word"
+          ;;
+        esac
+      done
+    done
+  done
+  t_equals help_example_paths_exist "yes " "$([ "$found" -gt 0 ] && echo yes || echo no) $bad"
+  t_cli_run bin/px-cluster config -h
+  line="$(printf '%s\n' "$T_STDOUT" | awk '/^Examples:/ { on = 1; next } on { print; exit }')"
+  eval "words=(${line# })"
+  t_cli_run bin/px-cluster "${words[@]:1}"
+  t_equals config_help_example_runs_offline "0 yes" "$T_STATUS $(t_flag \
+    "PX_RUN_CLASS${PX_TAB}validation" "$T_STDOUT")"
+}
+
+## @description  Verifies that px-pherf start -n and run -n run the read-only bring-up preflight
+##               when no cluster is recorded, while leaving a recorded cluster unchanged.
+## @return       Records test assertions and exits 0.
+t_cli_pherf_dry_cases() {
+  local dir="$T_A2_OUT/deploy/a2" suite="$T_WORK/suites/order.suite"
+  printf '%s\n' "$((64 * 1073741824))" >"$T_A2_STATE/mem-total"
+  t_h3_reset
+  t_h3_pherf --cluster a2 --class validation start -n
+  t_equals pherf_start_dry_run_runs_the_preflight "0 yes no$PX_NL$(t_rows 4 result ok 0 a2)
+$(t_rows 3 plan start 'px-cluster group start pherf' plan wait 'GET /v1/agents')" \
+    "$T_STATUS $(t_flag "memory_fit${PX_TAB}ok" "$T_STDOUT") $(t_exists \
+      "$T_A2_OUT/state/cluster-a2.env")$PX_NL$(printf '%s\n' "$T_STDOUT" | tail -n 3)"
+  printf '%s\n' "$((6 * 1073741824))" >"$T_A2_STATE/mem-total"
+  t_h3_pherf --cluster a2 --class validation start -n
+  t_equals pherf_start_dry_run_returns_the_misfit "3 yes no" "$T_STATUS $(t_flag \
+    "memory_fit${PX_TAB}fail" "$T_STDOUT") $(t_flag "plan${PX_TAB}start" "$T_STDOUT")"
+  t_h3_pherf --cluster a2 --class validation run "$suite" -n
+  t_equals pherf_run_dry_run_returns_the_misfit "3 yes no" "$T_STATUS $(t_flag \
+    "memory_fit${PX_TAB}fail" "$T_STDOUT") $(t_flag "plan${PX_TAB}start" "$T_STDOUT")"
+  printf '%s\n' "$((64 * 1073741824))" >"$T_A2_STATE/mem-total"
+  t_gen --class validation --cluster a2 -e PX_PHERF=1
+  t_a2_provision "$dir"
+  t_h3 "$T_BASH" "$T_BIN/px-cluster" --cluster a2 up "$dir" --no-wait
+  t_h3_pherf --cluster a2 --class validation start -n
+  t_outcome pherf_start_dry_run_on_a_recorded_cluster_is_unchanged 0 "$(t_rows 3 \
+    plan start 'px-cluster group start pherf' plan wait 'GET /v1/agents')"
+  t_h3 "$T_BASH" "$T_BIN/px-cluster" --cluster a2 down
+}
+
+## @description  Verifies the generator service-table header, single-line render logging per
+##               backend, the recovery mttr log entry, and the off rows emitted by quiet-host -n.
+## @return       Records test assertions and exits 0.
+t_cli_lines_cases() {
+  local pc="$T_BIN/px-cluster" dir="$T_A2_OUT/deploy/a2" header
+  header='# service role index group start mem_limit_mib heap_mib direct_mib jdk'
+  t_gen --class validation --check
+  t_equals render_check_prints_the_services_header "$header" \
+    "$(printf '%s\n' "$T_STDOUT" | sed -n 1p)"
+  t_a2 "$T_BASH" "$pc" --cluster a2 --class validation render -n
+  t_equals render_dry_run_prints_the_services_header "$header" \
+    "$(printf '%s\n' "$T_STDOUT" | sed -n 1p)"
+  printf '%s\n' "$((64 * 1073741824))" >"$T_A2_STATE/mem-total"
+  t_a2 "$T_BASH" "$pc" --cluster a2 --class validation render
+  t_a2_provision "$dir"
+  t_a2 "$T_BASH" "$pc" --cluster a2 --class validation up --no-wait
+  header="$T_STATUS $(printf '%s\n' "$T_STDERR" | grep -c ' rendered ')"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+  t_k2_reset
+  t_k8s "$T_BASH" "$pc" --cluster k1lines --class validation render
+  t_equals render_logs_one_line_per_backend "0 1 0 1" \
+    "$header $T_STATUS $(printf '%s\n' "$T_STDERR" | grep -c ' rendered ')"
+  t_a5_state_reset
+  t_a5_run phase-kill --disrupt 'phase:phase@kill,kill,regionserver,0'
+  t_equals recovery_logs_its_mttr "0 1" "$T_STATUS $(printf '%s\n' "$T_STDERR" | grep -cE \
+    'INFO  px-run: disruption 1: regionserver/0 recovered, mttr [0-9]+\.[0-9]{3} s$')"
+  t_cli_run bin/px-tool quiet-host -n
+  t_outcome quiet_host_dry_run_prints_off_rows 0 "$(t_rows 5 quiet_host off 0 0 '')
+$(t_rows 4 result skip 0 host)"
+}
+
+## @description  Verifies command-line interface behavior including render.env loading, broken
+##               pipes, help examples, dry-run preflight, and summary output lines.
+## @return       Records test assertions and exits 0.
+t_group_cli_output() {
+  printf '# U6: the command line and its output\n'
+  mkdir -p "$T_WORK/cli-out"
+  t_cli_up_dir_cases
+  t_cli_epipe_cases
+  t_cli_help_cases
+  t_cli_pherf_dry_cases
+  t_cli_lines_cases
+}
+
+## @description  Verifies rendered Kubernetes manifests, resource limits, probes, security context,
+##               ConfigMaps, image references, and fail-closed template validation.
+## @return       Records test assertions. Exit 0.
+t_group_k1_render() {
+  local dir full m docs bad="" role file line count copy compose want got names key
+  local envs=()
+  printf '# K1: the manifest generator\n'
+  # Verify that the Kubernetes deployment uses only static manifests and kubectl, with no Helm
+  # charts or custom resource definitions.
+  t_equals k8s_ships_no_chart_or_crd yes "$(t_exists "$PX_HOME/k8s/manifests.gen.sh")$(find \
+    "$PX_HOME/k8s" -name Chart.yaml; grep -rl 'kind: CustomResourceDefinition' "$PX_HOME/k8s")"
+  t_mgen --class validation --cluster k1
+  t_equals k8s_validation_renders 0 "$T_STATUS"
+  dir="$T_K8S_OUT/deploy-k8s/k1"
+  m="$dir/manifests"
+  t_mgen --class measurement --cluster k1full -e PX_SNN=1 -e PX_DN_COUNT=2 -e PX_NM_COUNT=3 \
+    -e PX_RS_COUNT=4 -e PX_YARN=1
+  t_equals k8s_measurement_renders_every_role 0 "$T_STATUS"
+  full="$T_K8S_OUT/deploy-k8s/k1full"
+  # Verify that every cluster role renders as a single StatefulSet paired with a headless Service.
+  for role in zookeeper namenode secondarynamenode datanode resourcemanager nodemanager \
+    jobhistory hbase-master regionserver; do
+    file="$(t_k8s_role_file "$full" "$role")"
+    [ -n "$file" ] || { bad="$bad $role has no file;"; continue; }
+    [ "$(grep -c '^kind: StatefulSet$' "$file")" = 1 ] || bad="$bad $role StatefulSet count;"
+    [ "$(grep -c '^kind: Service$' "$file")" = 1 ] || bad="$bad $role Service count;"
+    grep -q '^  clusterIP: None$' "$file" || bad="$bad $role Service is not headless;"
+    grep -q "^  name: $role\$" "$file" || bad="$bad $role is not the name;"
+  done
+  t_empty k8s_one_statefulset_and_headless_service_per_role "$bad"
+  bad=""
+  for role in zookeeper namenode secondarynamenode resourcemanager jobhistory hbase-master; do
+    file="$(t_k8s_role_file "$full" "$role")"
+    [ -n "$file" ] && grep -qx '  replicas: 1' "$file" || bad="$bad $role;"
+  done
+  t_empty k8s_singletons_have_one_replica "$bad"
+  t_equals k8s_scaled_roles_have_the_count "2 3 4" "$(grep -h '^  replicas: ' \
+    "$full/manifests/23-datanode.yaml" "$full/groups/yarn/25-nodemanager.yaml" \
+    "$full/manifests/28-regionserver.yaml" | awk '{ printf "%s%s", s, $2; s = " " }')"
+  t_equals k8s_render_holds_no_deployment yes "$(t_exists "$full/manifests")$(grep -rl \
+    '^kind: Deployment$' "$full")"
+  t_mgen --class measurement --cluster k1full -e PX_SNN=1 -e PX_DN_COUNT=2 -e PX_NM_COUNT=3 \
+    -e PX_RS_COUNT=4 -e PX_YARN=1 --check
+  got=$T_STDOUT
+  t_gen --class measurement --cluster k1full -e PX_SNN=1 -e PX_DN_COUNT=2 -e PX_NM_COUNT=3 \
+    -e PX_RS_COUNT=4 -e PX_YARN=1 --check
+  t_equals k8s_service_table_equals_compose "$T_STDOUT" "$got"
+  t_equals k8s_service_table_file_equals_the_check "18 $got" \
+    "$(grep -vc '^#' "$full/services.tsv" 2>/dev/null) $(cat "$full/services.tsv")"
+  # Verify that every StatefulSet uses the OnDelete update strategy so that pods are replaced only
+  # when explicitly deleted by the harness.
+  t_equals k8s_every_statefulset_is_ondelete "9 9 0" "$(cat "$full"/manifests/*.yaml \
+    "$full"/groups/*/*.yaml | grep -c '^kind: StatefulSet$') $(cat "$full"/manifests/*.yaml \
+    "$full"/groups/*/*.yaml | grep -c '^    type: OnDelete$') $(cat "$full"/manifests/*.yaml \
+    "$full"/groups/*/*.yaml | grep -c 'RollingUpdate')"
+  # Verify that the entrypoint instance index variable is populated from the StatefulSet pod
+  # ordinal label.
+  bad=""
+  for file in "$full"/manifests/2?-*.yaml "$full"/groups/yarn/*.yaml; do
+    awk '/- name: PX_INSTANCE_INDEX$/ { getline; getline; getline; print }' "$file" |
+      grep -qF "fieldPath: \"metadata.labels['apps.kubernetes.io/pod-index']\"" ||
+      bad="$bad ${file##*/};"
+  done
+  for file in "$m/30-setup.yaml" "$m/40-client.yaml" "$m/41-tooling.yaml"; do
+    awk '/- name: PX_INSTANCE_INDEX$/ { getline; print }' "$file" | grep -qx ' *value: "0"' ||
+      bad="$bad ${file##*/};"
+  done
+  t_empty k8s_index_comes_from_the_ordinal "$bad"
+  t_empty entrypoint_has_no_backend_branch "$(grep -vE '^[[:space:]]*#' \
+    "$T_IMG/entrypoint.sh" | grep -inE 'kube|k8s|compose|docker|statefulset|pod-index')"
+  t_gen --class measurement --cluster k1full -e PX_SNN=1 -e PX_DN_COUNT=2 -e PX_NM_COUNT=3 \
+    -e PX_RS_COUNT=4 -e PX_YARN=1 --out deploy/k1full
+  compose="$T_A2_OUT/deploy/k1full"
+  bad=""
+  for role in zookeeper namenode secondarynamenode datanode resourcemanager nodemanager \
+    jobhistory hbase-master regionserver client tooling setup; do
+    want="$(t_compose_env_of "$compose" "$role-0" | grep -v '^PX_MONITOR_' | LC_ALL=C sort)"
+    got="$(t_k8s_env_of "$full" "$role" 0 | LC_ALL=C sort)"
+    [ "$want" = "$got" ] || bad="$bad $role: compose [$want] k8s [$got];"
+  done
+  t_empty k8s_pod_env_equals_compose_env "$bad"
+  # Verify that the configuration for a RegionServer at ordinal 2 renders cleanly from the combined
+  # px-env ConfigMap and container environment variables and binds the base ports.
+  while IFS= read -r key; do
+    [ -n "$key" ] && envs+=("$key")
+  done <<EOF
+$(awk '/^data:$/ { d = 1; next } d { sub(/^  /, ""); sub(/: "/, "="); sub(/"$/, ""); print }' \
+    "$full/manifests/10-env.yaml")
+$(t_k8s_env_of "$full" regionserver 2)
+EOF
+  rm -rf "$T_A2/render"
+  t_image "PX_DATA_DIR=$T_A2/data" "PX_LOG_DIR=$T_A2/logs" "PX_HADOOP_HOME=$T_A2/hadoop" \
+    ${envs[@]+"${envs[@]}"} -- "$T_BASH" "$T_IMG/entrypoint.sh" --render-only "$T_A2/render"
+  t_equals k8s_pod_env_renders_the_configuration 0 "$T_STATUS"
+  t_equals k8s_rendered_regionserver_binds_the_base_port 16020 "$(awk '
+    /<name>hbase.regionserver.port<\/name>/ { getline; gsub(/.*<value>|<\/value>.*/, ""); print }' \
+    "$T_A2/render/hbase-site.xml" 2>/dev/null)"
+  bad=""
+  # Verify that the setup role renders as a non-restarting Job and that the client and tooling
+  # roles render as standalone non-restarting Pods.
+  t_equals k8s_setup_is_a_job_that_never_restarts "Job setup-0 Never 0 data-namenode-0 setup" \
+    "$(awk '/^kind: /{ k = $2 } /^  name: / && !n { n = $2 } /restartPolicy: / { r = $2 }
+      /backoffLimit: / { b = $2 } /claimName: / { c = $2 }
+      /px.harness.role: "setup"/ { s = "setup" }
+      END { print k, n, r, b, c, s }' "$m/30-setup.yaml")"
+  t_equals k8s_client_and_tooling_are_pods \
+    "PersistentVolumeClaim Pod Never PersistentVolumeClaim Pod Never" "$(awk '/^kind: /{
+    printf "%s ",
+    $2 } /^ *restartPolicy: / { printf "%s ", $2 }' "$m/40-client.yaml" "$m/41-tooling.yaml" |
+    sed 's/ $//')"
+  # Verify that every pod binds the unshifted base port so that multiple RegionServer ordinals use
+  # the same port number.
+  t_equals k8s_container_ports_are_base_ports "16020 16025" "$(awk '/containerPort: / {
+    printf "%s%s", s, $2; s = " " }' "$full/manifests/28-regionserver.yaml")"
+  t_empty k8s_port_map_has_no_index "$(grep -E '^PX_PORT_[A-Z0-9_]+_[0-9]+=' \
+    "$full/ports.generated.env")"
+  t_equals k8s_port_map_holds_the_bases "9866 16020 16025" "$(sed -n \
+    -e 's/^PX_PORT_REGIONSERVER_RPC=//p' -e 's/^PX_PORT_REGIONSERVER_HTTP=//p' \
+    -e 's/^PX_PORT_DATANODE_DATA=//p' "$full/ports.generated.env" | tr '\n' ' ' | sed 's/ $//')"
+  # Verify that replica count bounds match the Compose generator, accepting counts 1 through 9 and
+  # rejecting 0 and 10.
+  t_mgen --class validation --cluster k1 -e PX_RS_COUNT=1 --check
+  count=$T_STATUS
+  t_mgen --class validation --cluster k1 -e PX_RS_COUNT=9 --check
+  t_equals k8s_counts_1_and_9_render "0 0 9" "$count $T_STATUS $(printf '%s\n' "$T_STDOUT" |
+    grep -c '^regionserver-')"
+  bad=""
+  for count in 0 10; do
+    t_mgen --class validation --cluster k1 -e "PX_RS_COUNT=$count" --check
+    got="${T_STDERR%%"$PX_NL"*}"
+    got="$T_STATUS ${got#*: }"
+    t_gen --class validation --cluster k1 -e "PX_RS_COUNT=$count" --check
+    want="${T_STDERR%%"$PX_NL"*}"
+    want="$T_STATUS ${want#*: }"
+    [ "$got" = "$want" ] && [ "${got%% *}" = 2 ] || bad="$bad $count: [$want] [$got];"
+  done
+  t_empty k8s_counts_0_and_10_refused_like_compose "$bad"
+  # Verify that the container startup, readiness, and liveness probes execute the image healthcheck
+  # script and that liveness timeouts exceed the maximum tolerated pause duration.
+  bad=""
+  for file in "$full"/manifests/2?-*.yaml "$full"/groups/yarn/*.yaml; do
+    for line in startupProbe:live readinessProbe:ready livenessProbe:live; do
+      awk -v p="${line%%:*}:" -v mode="${line#*:}" '$1 == p { f = 1; n = 0; next }
+        f && n < 4 { n++; if ($0 ~ /healthcheck.sh$/) h = 1; if ($2 == mode) w = 1 }
+        END { exit !(h && w) }' "$file" || bad="$bad ${file##*/} $line;"
+    done
+  done
+  for file in "$m/30-setup.yaml" "$m/40-client.yaml" "$m/41-tooling.yaml"; do
+    grep -q 'livenessProbe:' "$file" && bad="$bad ${file##*/} has a liveness probe;"
+    grep -q '/opt/px/healthcheck.sh' "$file" || bad="$bad ${file##*/} has no probe;"
+  done
+  t_empty k8s_probes_exec_the_image_healthcheck "$bad"
+  want="$(sed -n 's/^PX_K8S_MAX_PAUSE_S=//p' "$PX_HOME/k8s/env/k8s.env")"
+  got="$(awk '$1 == "livenessProbe:" { f = 1 } f && /periodSeconds/ { p = $2 }
+    f && /failureThreshold/ { print p * $2; exit }' "$m/28-regionserver.yaml")"
+  t_mgen --class validation --cluster k1pause -e PX_K8S_MAX_PAUSE_S=300
+  t_equals k8s_liveness_outlasts_the_tolerated_pause "yes yes" "$([ "${got:-0}" -gt \
+    "${want:-0}" ] && echo yes || echo no) $(awk '$1 == "livenessProbe:" { f = 1 }
+    f && /periodSeconds/ { p = $2 } f && /failureThreshold/ { print (p * $2 > 300) ? "yes" : \
+    "no"; exit }' "$T_K8S_OUT/deploy-k8s/k1pause/manifests/28-regionserver.yaml")"
+  # Verify that all containers run with Guaranteed QoS (equal resource requests and limits) and
+  # match the Compose memory limits and heap sizes across both run classes.
+  bad=""
+  for file in "$dir"/manifests/*.yaml "$full"/manifests/*.yaml "$full"/groups/*/*.yaml; do
+    awk '/^ *requests:$/ { r = 1; l = 0; next } /^ *limits:$/ { l = 1; r = 0; next }
+      r && /cpu:|memory:/ { req[$1] = $2 } l && /cpu:|memory:/ { lim[$1] = $2 }
+      /^ *(startupProbe|readinessProbe|volumeMounts):/ { r = l = 0 }
+      END { for (k in req) if (req[k] != lim[k]) bad = 1; for (k in lim) if (req[k] != lim[k])
+        bad = 1; exit bad }' "$file" || bad="$bad ${file##*/};"
+  done
+  t_empty k8s_requests_equal_limits "$bad"
+  bad=""
+  for role in regionserver hbase-master client setup; do
+    want="$(awk -v s="  $role-0:" '$0 == s { f = 1 } f && /mem_limit:/ { sub(/m$/, "", $2)
+      print $2; exit }' "$compose/compose.yaml") $(t_compose_env_of "$compose" "$role-0" |
+      sed -n 's/^PX_HEAP_MIB=//p')"
+    file="$(t_k8s_role_file "$full" "$role")"
+    got="$(awk '/limits:/ { l = 1 } l && /memory:/ { sub(/Mi$/, "", $2); print $2; exit }' \
+      "$file") $(t_k8s_env_of "$full" "$role" 0 | sed -n 's/^PX_HEAP_MIB=//p')"
+    [ "$want" = "$got" ] || bad="$bad $role compose [$want] k8s [$got];"
+  done
+  t_empty k8s_memory_and_heap_equal_compose "$bad"
+  t_empty k8s_cpu_follows_the_memory_rule "$(cat "$full"/manifests/*.yaml \
+    "$full"/groups/*/*.yaml | awk '/^ *limits:$/ { l = 1; next } l && /cpu:/ { c = $2 }
+    l && /memory:/ { m = $2; sub(/Mi$/, "", m); l = 0; n++
+      if (c != int((m * 250 + 1023) / 1024) "m") print m, c }
+    END { if (n == 0) print "no container" }')"
+  # Verify that stateful roles allocate persistent volume claims against the configured
+  # StorageClass and that rendering fails when no StorageClass is configured.
+  t_equals k8s_stateful_roles_claim_volumes "zookeeper namenode secondarynamenode datanode" \
+    "$(for file in "$full"/manifests/2?-*.yaml; do
+      grep -q '^        name: data$' "$file" && printf '%s ' \
+        "$(sed -n 's/^  serviceName: //p' "$file")"
+    done | sed 's/ $//')"
+  # Verify that every harness-image pod addressed by a run mounts a dedicated persistent volume
+  # claim at /tmp/px (the remote working directory for drivers and collectors) so run files survive
+  # pod replacement during a recovery restart. Each StatefulSet adds a second claim template named
+  # tmp, while the client and tooling Pods mount a standalone claim rendered ahead of the Pod
+  # manifest; neither the setup Job nor the Pherf tier mounts a temporary claim.
+  docs="$(t_k8s_docs "$full"/manifests/*.yaml "$full"/groups/*/*.yaml |
+    grep -E '\|kind: (StatefulSet|Pod)\|')"
+  t_equals k8s_every_harness_pod_mounts_tmp_px "11 " "$(printf '%s\n' "$docs" | grep -c .) $(
+    printf '%s\n' "$docs" | grep -vE '\| *- name: tmp\| *mountPath: /tmp/px\| *readOnly: false\|' |
+      sed -n 's/.*|  name: \([a-z-]*\)|.*/\1/p' | tr '\n' ' ')"
+  t_equals k8s_statefulsets_claim_tmp_per_pod \
+    "datanode:data,tmp:tmp=local-path/10Gi/k1full/datanode\
+ hbase-master:tmp:tmp=local-path/10Gi/k1full/hbase-master\
+ jobhistory:tmp:tmp=local-path/10Gi/k1full/jobhistory\
+ namenode:data,tmp:tmp=local-path/10Gi/k1full/namenode\
+ nodemanager:tmp:tmp=local-path/10Gi/k1full/nodemanager\
+ regionserver:tmp:tmp=local-path/10Gi/k1full/regionserver\
+ resourcemanager:tmp:tmp=local-path/10Gi/k1full/resourcemanager\
+ secondarynamenode:data,tmp:tmp=local-path/10Gi/k1full/secondarynamenode\
+ zookeeper:data,tmp:tmp=local-path/10Gi/k1full/zookeeper" "$(for file in \
+    "$full"/manifests/2?-*.yaml "$full"/groups/yarn/*.yaml; do
+      awk '/^  serviceName: / { role = $2 } /^  volumeClaimTemplates:$/ { v = 1; next }
+        v && /^        name: / { c = $2; names = names (names == "" ? "" : ",") c }
+        v && c == "tmp" && /storageClassName: / { sc = $2 }
+        v && c == "tmp" && /storage: / { gib = $2 }
+        v && c == "tmp" && /px\.harness\.cluster: / { cl = $2; gsub(/"/, "", cl) }
+        v && c == "tmp" && /px\.harness\.role: / { r = $2; gsub(/"/, "", r) }
+        END { print role ":" names ":tmp=" sc "/" gib "/" cl "/" r }' "$file"
+    done | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+  got=""
+  for role in client tooling; do
+    got="$got $(awk 'BEGIN { d = 0 } /^---$/ { d++ } /^kind: / { k[d] = $2 }
+      /^  name: / && !n[d]++ { nm[d] = $2 } /storageClassName: / { sc[d] = $2 }
+      /storage: / { g[d] = $2 } /px\.harness\.role: / { r[d] = $2; gsub(/"/, "", r[d]) }
+      /px\.harness\.cluster: / { c[d] = $2; gsub(/"/, "", c[d]) }
+      /^    - name: tmp$/ { t[d] = 1; next } t[d] && /claimName: / { cn[d] = $2; t[d] = 0 }
+      END { print k[0] ":" nm[0] ":" sc[0] "/" g[0] "/" c[0] "/" r[0] "," k[1] ":" nm[1] ":" \
+        cn[1] }' "$(t_k8s_role_file "$dir" "$role")")"
+  done
+  t_equals k8s_pods_claim_tmp_by_name \
+    " PersistentVolumeClaim:tmp-client-0:local-path/10Gi/k1/client\
+,Pod:client-0:tmp-client-0 PersistentVolumeClaim:tmp-tooling-0:local-path/10Gi/k1/tooling\
+,Pod:tooling-0:tmp-tooling-0" "$got"
+  t_mgen --class validation --cluster k1tier -e PX_PHERF=1
+  t_equals k8s_setup_and_tier_mount_no_tmp_claim "0 no no" "$T_STATUS $(t_flag 'tmp' \
+    "$(grep -hE 'claimName|/tmp/px|^        name: ' "$m/30-setup.yaml" \
+      "$T_K8S_OUT/deploy-k8s/k1tier/groups/pherf/"*.yaml)") $(t_flag 'tmp-pherf' \
+    "$(cat "$T_K8S_OUT/deploy-k8s/k1tier/groups/pherf/"*.yaml)")"
+  t_equals k8s_requests_count_the_tmp_claims \
+    "Deployment:pherf-agent:0 Deployment:pherf-controller:1 Job:setup-0:0 Pod:client-0:1\
+ Pod:tooling-0:1 StatefulSet:datanode:2 StatefulSet:hbase-master:1 StatefulSet:jobhistory:1\
+ StatefulSet:namenode:2 StatefulSet:nodemanager:1 StatefulSet:regionserver:1\
+ StatefulSet:resourcemanager:1 StatefulSet:secondarynamenode:2 StatefulSet:zookeeper:2" "$({
+      awk -F '\t' '!/^#/ && NF { print $1 ":" $2 ":" $6 }' "$full/requests.tsv"
+      awk -F '\t' '$2 ~ /^pherf-/ { print $1 ":" $2 ":" $6 }' \
+        "$T_K8S_OUT/deploy-k8s/k1tier/requests.tsv"
+    } | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+  t_equals k8s_tmp_mount_is_the_remote_root "/tmp/px /tmp/px /tmp/px" "$(sed -n \
+    's/^PXK_TMP_MOUNT=//p' "$PX_HOME/k8s/manifests.gen.sh") $(sed -n 's/^DV_REMOTE_ROOT=//p' \
+    "$PX_HOME/drivers/lib/driver.sh") $(sed -n 's|^  CK_REMOTE="\(/tmp/px\)/.*|\1|p' \
+    "$PX_HOME/lib/collect.sh")"
+  t_equals k8s_data_claim_renders_unchanged "$(printf '%s\n' '  volumeClaimTemplates:' \
+    '    - metadata:' '        name: data' '        labels:' \
+    '          px.harness.cluster: "k1"' '          px.harness.role: "zookeeper"' '      spec:' \
+    '        accessModes:' '          - ReadWriteOnce' '        storageClassName: local-path' \
+    '        resources:' '          requests:' '            storage: 10Gi')" "$(sed -n \
+    '/^  volumeClaimTemplates:$/,/^            storage: /p' "$m/20-zookeeper.yaml")"
+  t_equals k3d_env_resolves_local_path PX_K8S_STORAGE_CLASS=local-path \
+    "$(grep '^PX_K8S_STORAGE_CLASS=' "$PX_HOME/k8s/env/k3d.env")"
+  printf 'PX_K8S_CONTEXT=fake\n' >"$T_K1/nosc-target.env"
+  t_k8s "PX_K8S_TARGET=$T_K1/nosc-target.env" "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" \
+    --class validation --cluster nosc
+  t_equals k8s_render_without_storage_class_is_refused "2 yes no" "$T_STATUS $(t_flag \
+    PX_K8S_STORAGE_CLASS "$T_STDERR") $(t_exists "$T_K8S_OUT/deploy-k8s/nosc")"
+  # Verify that a single namespace carrying the harness cluster label scopes every rendered
+  # resource object.
+  t_equals k8s_namespace_carries_the_harness_label 'px-k1 px.harness.cluster: "k1"' \
+    "$(awk '/^  name: / { n = $2 } /px.harness.cluster:/ { sub(/^ +/, ""); l = $0 }
+      END { print n, l }' "$m/00-namespace.yaml")"
+  docs="$(t_k8s_docs "$m"/*.yaml)"
+  t_empty k8s_every_object_names_the_namespace_and_label "$(printf '%s\n' "$docs" |
+    grep -v '|kind: Namespace|' | grep -vF '|  namespace: px-k1|' ; printf '%s\n' "$docs" |
+    grep -vF 'px.harness.cluster: "k1"')"
+  # Verify that no rendered resource exposes the cluster externally via external Service types,
+  # host ports, or host namespaces.
+  t_empty k8s_services_are_headless_and_internal "$(grep -rhE 'type: (NodePort|LoadBalancer)' \
+    "$full"; t_k8s_docs "$full"/manifests/*.yaml "$full"/groups/*/*.yaml |
+    grep '|kind: Service|' | grep -v '|  clusterIP: None|')"
+  t_empty k8s_no_host_port_or_host_network "$(grep -rhE 'hostPort|hostNetwork|hostPID|hostIPC' \
+    "$full")"
+  # Verify that every workload container runs with an unprivileged security context as a non-root
+  # user.
+  docs="$(t_k8s_docs "$full"/manifests/*.yaml "$full"/groups/*/*.yaml |
+    grep -E '\|kind: (StatefulSet|Job|Pod)\|')"
+  bad=""
+  while IFS= read -r line; do
+    for want in 'runAsNonRoot: true' "runAsUser: $(id -u)" 'allowPrivilegeEscalation: false' \
+      '- ALL' 'type: RuntimeDefault'; do
+      [[ $line == *"$want"* ]] || bad="$bad [$want]"
+    done
+  done <<EOF
+$docs
+EOF
+  # The client and tooling Pods appear as separate documents following their claim documents,
+  # whereas the Job in 30-setup.yaml is merged with the preceding StatefulSet document because
+  # t_k8s_docs splits only on --- delimiters.
+  t_equals k8s_every_container_runs_unprivileged "11 " "$(printf '%s\n' "$docs" | grep -c .) $bad"
+  t_equals k8s_run_as_user_is_not_root yes "$([ "$(id -u)" != 0 ] && echo yes || echo no)"
+  # Verify that every Service port declaration specifies both an appProtocol and a matching port
+  # name prefix.
+  bad="$(awk '/^kind: Service$/ { s = 1 } /^kind: StatefulSet$/ { s = 0 }
+    s && /- name: / { n = $3 } s && /appProtocol: / { if (index(n, $2 "-") != 1) print n, $2 }
+    s && /^  ports:$/ { p = 1 }' "$full"/manifests/*.yaml "$full"/groups/*/*.yaml)"
+  t_equals k8s_service_ports_declare_protocol_and_prefix "0 $(cat "$full"/manifests/*.yaml \
+    "$full"/groups/*/*.yaml | grep -c '^      targetPort: ')" "$(printf '%s' "$bad" | grep -c .)\
+ $(cat "$full"/manifests/*.yaml "$full"/groups/*/*.yaml |
+    grep -cE '^      appProtocol: (tcp|http)$')"
+  # Verify that the rendered ConfigMaps embed the exact image configuration templates and cluster
+  # environment and are mounted into every workload pod template.
+  names=""
+  for file in "$T_IMG"/conf/*.tmpl; do
+    names="$names${file##*/} "
+  done
+  t_equals k8s_conf_configmap_holds_the_image_templates "$names" "$(sed -n \
+    's/^  \([A-Za-z0-9._-]*\.tmpl\): |2[+-]$/\1/p' "$m/11-conf.yaml" | tr '\n' ' ')"
+  bad=""
+  for key in $names; do
+    t_k8s_block "$m/11-conf.yaml" "$key" >"$T_K1/block"
+    cmp -s "$T_K1/block" "$T_IMG/conf/$key" || bad="$bad $key;"
+  done
+  t_empty k8s_conf_blocks_are_the_template_bytes "$bad"
+  t_equals k8s_configmaps_carry_the_configuration "yes yes yes yes" "$(t_flag \
+    'PX_CLUSTER_ID: "k1"' "$(cat "$m/10-env.yaml")") $(t_flag 'PX_PORT_ZOOKEEPER_CLIENT: "2181"' \
+    "$(cat "$m/10-env.yaml")") $(t_flag 'hbase-site.xml.tmpl: |' "$(cat "$m/11-conf.yaml")")\
+ $(t_flag 'phoenix-client.properties.tmpl: |' "$(cat "$m/11-conf.yaml")")"
+  docs="$(t_k8s_docs "$full"/manifests/*.yaml "$full"/groups/*/*.yaml |
+    grep -E '\|kind: (StatefulSet|Job|Pod)\|')"
+  t_empty k8s_every_pod_template_mounts_the_configuration "$(printf '%s\n' "$docs" |
+    grep -vF '|              mountPath: /opt/px/conf|' |
+    grep -vF '|            mountPath: /opt/px/conf|' |
+    grep -vF '|          mountPath: /opt/px/conf|' |
+    cut -c1-80; printf '%s\n' "$docs" | grep -vF 'name: px-env' | cut -c1-80)"
+  # Verify that injecting a sentinel comment into a configuration template in a harness copy
+  # propagates identically into both the Kubernetes and Compose renders.
+  copy="$T_K1/harness"
+  rm -rf "$copy"
+  cp -R "$PX_HOME" "$copy"
+  sed -i.bak 's|^<configuration>$|<configuration>\
+<!-- px-sentinel-k1 -->|' "$copy/$PX_DEPLOY_SUBDIR/image/conf/hbase-site.xml.tmpl"
+  rm -f "$copy/$PX_DEPLOY_SUBDIR/image/conf/hbase-site.xml.tmpl.bak"
+  t_k8s "PX_HOME=$copy" "$T_BASH" "$copy/k8s/manifests.gen.sh" --config \
+    "$copy/k8s/env/k3d.env" --class validation --cluster sentinel
+  got="$(t_flag px-sentinel-k1 "$(cat "$T_K8S_OUT/deploy-k8s/sentinel/manifests/11-conf.yaml" \
+    2>/dev/null)")"
+  t_a2 "PX_HOME=$copy" "$T_BASH" "$copy/$PX_DEPLOY_SUBDIR/compose.gen.sh" --class validation \
+    --cluster sentinel
+  rm -rf "$T_A2/render"
+  t_in_service "$T_A2_OUT/deploy/sentinel" regionserver-0 -- "$T_BASH" \
+    "$copy/$PX_DEPLOY_SUBDIR/image/entrypoint.sh" --render-only "$T_A2/render"
+  t_equals template_sentinel_reaches_both_renders "yes yes" "$got $(t_flag px-sentinel-k1 \
+    "$(cat "$T_A2/render/hbase-site.xml" 2>/dev/null)")"
+  # Verify that all Kubernetes workload containers reference the same container image as Compose
+  # with an imagePullPolicy of Never.
+  want="$(sed -n 's/^    image: "\(.*\)"$/\1/p' "$compose/compose.yaml" | LC_ALL=C sort -u)"
+  t_equals k8s_workload_images_equal_the_compose_image "$want $(cat "$full"/manifests/*.yaml \
+    "$full"/groups/*/*.yaml | grep -c '^ *- name: px$')" "$(cat "$full"/manifests/*.yaml \
+    "$full"/groups/*/*.yaml | sed -n 's/^ *image: "\(.*\)"$/\1/p' | LC_ALL=C sort -u) $(cat \
+    "$full"/manifests/*.yaml "$full"/groups/*/*.yaml | grep -c '^ *imagePullPolicy: Never$')"
+  # Verify that both the Compose and Kubernetes generators share a single fail-closed template
+  # validator that rejects unset variables, unexpanded placeholders, and surviving dollar signs.
+  t_mgen --class validation --cluster k1 -e PX_K8S_STORAGE_CLASS= --out deploy-k8s/unset
+  t_equals k8s_render_refuses_an_unset_name "2 yes no" "$T_STATUS $(t_flag \
+    'unset: PX_K8S_STORAGE_CLASS' "$T_STDERR") $(t_exists "$T_K8S_OUT/deploy-k8s/unset")"
+  cat >"$copy/k8s/templates/search.yaml.tmpl" <<'K1_EOF'
+# A fixture template with a placeholder that has no value.
+${PX_NOPE}
+K1_EOF
+  t_k8s "PX_HOME=$copy" "$T_BASH" "$copy/k8s/manifests.gen.sh" --config \
+    "$copy/k8s/env/k3d.env" --class validation --cluster nope
+  t_equals k8s_render_refuses_an_unexpanded_placeholder "2 yes no" "$T_STATUS $(t_flag \
+    'line 2 needs PX_NOPE' "$T_STDERR") $(t_exists "$T_K8S_OUT/deploy-k8s/nope")"
+  cat >"$copy/k8s/templates/search.yaml.tmpl" <<'K1_EOF'
+# A fixture template with a dollar sign that is not a placeholder.
+- $PX_RAW
+K1_EOF
+  t_k8s "PX_HOME=$copy" "$T_BASH" "$copy/k8s/manifests.gen.sh" --config \
+    "$copy/k8s/env/k3d.env" --class validation --cluster raw
+  t_equals k8s_render_refuses_a_surviving_dollar_sign "1 yes no" "$T_STATUS $(t_flag \
+    'a placeholder survived the render' "$T_STDERR") $(t_exists "$T_K8S_OUT/deploy-k8s/raw")"
+  t_equals generators_share_the_validator "lib/deploy.sh lib/deploy.sh yes yes yes yes" \
+    "$(cd "$PX_HOME" && grep -rl '^pxg_validate() {' --include='*.sh' . | sed 's|^\./||')\
+ $(cd "$PX_HOME" && grep -rl '^pxg_require() {' --include='*.sh' . | sed 's|^\./||')\
+ $(t_flag "pxg_validate \"\$staging\"" "$(cat "$T_GEN")") $(t_flag "pxg_validate \"\$staging\"" \
+    "$(cat "$PX_HOME/k8s/manifests.gen.sh")") $(t_flag 'pxg_require ' \
+    "$(cat "$PX_HOME/lib/deploy.sh")") $(t_flag pxg_configure \
+    "$(cat "$PX_HOME/k8s/manifests.gen.sh")")"
+  t_mgen --class validation --cluster bad_id --check
+  t_equals k8s_render_refuses_a_cluster_name_that_is_no_namespace 2 "$T_STATUS"
+}
+
+## @description  Renders a fresh validation deployment for the selftest cluster and provisions it
+##               into the fake kubectl state.
+## @return       Sets T_STATUS from the provision call. Exit 0.
+t_k8s_provision() {
+  rm -rf "$T_K8S_STATE" "$T_K8S_OUT/state"
+  mkdir -p "$T_K8S_STATE"
+  t_mgen --class validation --cluster selftest "$@"
+  t_k8s_sb sb_scope_create selftest
+  mkdir -p "$T_K8S_OUT/state"
+  printf 'fake/px-selftest\n' >"$T_K8S_OUT/state/scope-k8s-selftest"
+  printf '%s\n' "$T_K8S_OUT/deploy-k8s/selftest" >"$T_K8S_OUT/state/deployment-k8s-selftest"
+  t_shim_log_reset
+  t_k8s_sb sb_provision fake/px-selftest "$T_K8S_OUT/deploy-k8s/selftest" 30
+}
+
+## @description  Verifies the Kubernetes backend lifecycle and executes the contract sweep across
+##               every backend function.
+## @return       Records test assertions. Exit 0.
+t_group_k1_backend() {
+  local calls uid line bad="" file
+  printf '# K1: the Kubernetes backend\n'
+  t_empty k8s_defines_every_contract_function \
+    "$(t_backend_verbs "$PX_HOME/lib/backend/k8s.sh")"
+  t_k8s_provision
+  t_equals k8s_provision_exits_0 0 "$T_STATUS"
+  calls="$(cat "$T_SHIM_LOG")"
+  # Verify that client-side dry-run validation of every manifest file completes before the first
+  # live apply is executed.
+  t_equals k8s_dry_run_precedes_each_apply "yes" "$(printf '%s\n' "$calls" | awk '
+    / apply --dry-run=client -f / { d[$NF] = NR; if (a) late = 1; next }
+    / apply -f / { a = 1; if (!(($NF) in d)) bad = 1; n++ }
+    END { print (n > 0 && !bad && !late) ? "yes" : "no" }')"
+  t_equals k8s_applies_every_manifest "$(find "$T_K8S_OUT/deploy-k8s/selftest/manifests" \
+    -name '*.yaml' | grep -c .)" "$(printf '%s\n' "$calls" | grep -c ' apply -f ')"
+  t_k8s_sb sb_wait_ready fake/px-selftest 5
+  t_equals k8s_wait_ready_after_provision "0 12" "$T_STATUS $(printf '%s\n' "$T_STDOUT" |
+    grep -c "${PX_TAB}ready$PX_TAB")"
+  # Verify that scaling after a render change applies the updated manifest without deleting any
+  # existing pod.
+  uid="$(cut -d'|' -f1,2 "$T_K8S_STATE/k8s-pods.txt" | grep '^regionserver-0|')"
+  t_mgen --class validation --cluster selftest -e PX_RS_COUNT=4 -e PX_RS_JVM_OPTS=-XX:+UseNUMA
+  t_shim_log_reset
+  t_k8s_sb sb_scale fake/px-selftest regionserver 4 10
+  t_equals k8s_changed_render_scales_by_apply 0 "$T_STATUS"
+  t_equals k8s_changed_render_deletes_no_pod "0 $uid 4" "$(grep -c ' delete ' "$T_SHIM_LOG")\
+ $(cut -d'|' -f1,2 "$T_K8S_STATE/k8s-pods.txt" | grep '^regionserver-0|') $(grep -c \
+    '^regionserver-' "$T_K8S_STATE/k8s-pods.txt")"
+  # Verify that scaling a role down (datanode from 2 replicas to 1) removes the excess pod ordinals
+  # and their persistent volume claims. Each removed ordinal remains in the Terminating state
+  # across the pod wait listing and the initial readiness barrier poll so that the barrier observes
+  # its removal.
+  printf '2\n' >"$T_K8S_STATE/scale-lingers"
+  t_mgen --class validation --cluster selftest -e PX_RS_COUNT=4 -e PX_RS_JVM_OPTS=-XX:+UseNUMA \
+    -e PX_DN_COUNT=2
+  t_k8s_sb sb_scale fake/px-selftest datanode 2 10
+  line="$T_STATUS $(grep -c '^data-datanode-' "$T_K8S_STATE/k8s-pvc.txt")"
+  t_mgen --class validation --cluster selftest -e PX_RS_COUNT=4 -e PX_RS_JVM_OPTS=-XX:+UseNUMA \
+    -e PX_DN_COUNT=1
+  t_k8s_sb sb_scale fake/px-selftest datanode 1 10
+  t_equals k8s_scale_moves_ordinals_and_their_claims "0 2 0 1 1" "$line $T_STATUS \
+$(grep -c '^data-datanode-' "$T_K8S_STATE/k8s-pvc.txt") $(grep -c '^datanode-' \
+    "$T_K8S_STATE/k8s-pods.txt")"
+  rm -f "$T_K8S_STATE/scale-lingers"
+  # Verify that a full teardown deletes both the persistent volume claims and the namespace,
+  # whereas a retained teardown preserves both.
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_teardown_exits_0 0 "$T_STATUS"
+  t_equals k8s_teardown_deletes_pvcs_and_namespace "yes yes" "$(t_flag \
+    'delete pvc -l px.harness.cluster=selftest' "$calls") $(t_flag \
+    'delete namespace px-selftest' "$calls")"
+  # Verify that cluster lifecycle operations mutate state only by applying rendered manifest files
+  # or deleting resources.
+  t_empty k8s_lifecycle_mutates_by_apply_and_delete_only "$(cat "$T_K1/calls.log" | awk '
+    { v = $6 } v ~ /^(create|patch|replace|scale|edit|label|annotate|set|rollout|run|expose)$/')"
+  t_empty k8s_applies_only_rendered_files "$(grep ' apply ' "$T_K1/calls.log" |
+    grep -v " -f $T_K8S_OUT/deploy-k8s/selftest/")"
+  t_k8s_provision
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down --keep
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_retained_teardown_deletes_neither "0 no no yes" "$T_STATUS $(t_flag \
+    'delete pvc' "$calls") $(t_flag 'delete namespace' "$calls") $(t_flag \
+    'delete statefulsets,jobs,pods -l px.harness.cluster=selftest' "$calls")"
+  # Verify that if client-side dry-run validation fails for any manifest file, no manifest file is
+  # applied to the cluster.
+  rm -rf "$T_K8S_STATE" "$T_K8S_OUT/state"
+  mkdir -p "$T_K8S_STATE"
+  printf '30-setup.yaml\n' >"$T_K8S_STATE/dry-run-fails"
+  t_mgen --class validation --cluster selftest
+  t_k8s_sb sb_scope_create selftest
+  t_shim_log_reset
+  t_k8s_sb sb_provision fake/px-selftest "$T_K8S_OUT/deploy-k8s/selftest" 30
+  t_equals k8s_failed_dry_run_applies_nothing "1 0 yes" "$T_STATUS $(grep -c ' apply -f ' \
+    "$T_SHIM_LOG") $(t_flag 'dry run refused' "$T_STDERR")"
+  # Execute a contract sweep across every backend function to verify its exit codes and output.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  printf '%s\n' "$(t_k8s_pod regionserver-1 regionserver '' 1 regionmover StatefulSet pending)" \
+    >>"$T_K8S_STATE/k8s-pods.txt"
+  t_k8s_codes k8s_backend_refuses_bad_usage_with_2 "2 sb_list px-selftest
+2 sb_list fake/
+2 sb_list fake/default
+2 sb_scope_create bad_id
+2 sb_exec fake/px-selftest client 0 5 true
+2 sb_kill fake/px-selftest regionserver 0 soft
+2 sb_signal fake/px-selftest regionserver 0 BOGUS
+2 sb_scale fake/px-selftest regionserver 0
+2 sb_scale fake/px-selftest regionserver 2
+2 sb_group_status fake/px-selftest nogroup
+2 sb_teardown fake/px-selftest 7
+2 sb_logs fake/px-selftest client 0 - 2
+2 sb_restart_drain fake/px-selftest client 0"
+  t_k8s_codes k8s_backend_reports_absence_with_6 "6 sb_list fake/px-selftest nosuchrole
+6 sb_exec fake/px-selftest regionserver 9 5 -- true
+6 sb_logs fake/px-selftest client 0 - 1
+6 sb_termination_reason fake/px-selftest client 0 previous
+6 sb_endpoint fake/px-selftest regionserver 0 nosuchport
+6 sb_endpoint fake/px-selftest client 0 debug
+6 sb_scope_exists fake/px-absent"
+  t_k8s_codes k8s_exec_frames_its_codes "125 sb_exec fake/px-selftest regionserver 1 5 -- true
+127 sb_exec fake/px-selftest client 0 5 -- px-no-such-command
+0 sb_exec fake/px-selftest client 0 5 -- true
+1 sb_exec fake/px-selftest client 0 5 -- false"
+  t_k8s_codes k8s_backend_reports_what_it_cannot_do_with_5 "5 sb_image_build ctx px:t
+5 sb_image_base_digest eclipse-temurin:17 arm64
+5 sb_image_push $T_K8S_IMAGE_ID registry.example/px:t"
+  t_k8s_sb sb_exec fake/px-selftest client 0 5 -- printf '%s|' 'a b' c
+  t_outcome k8s_exec_keeps_each_argument 0 'a b|c|'
+  t_k8s_sb sb_scope_exists fake/px-selftest
+  t_equals k8s_scope_exists_by_its_namespace 0 "$T_STATUS"
+  t_k8s_sb sb_list fake/px-selftest
+  t_equals k8s_list_reports_the_inventory "$(t_rows 7 client 0 client-0 running ready \
+    phoenix-harness:selftest fake-node regionserver 0 regionserver-0 running ready \
+    phoenix-harness:selftest fake-node regionserver 1 regionserver-1 pending unready \
+    phoenix-harness:selftest fake-node tooling 0 tooling-0 running ready phoenix-harness:selftest \
+    fake-node)" "$T_STDOUT"
+  t_k8s_sb sb_image_ref fake/px-selftest regionserver 0
+  t_outcome k8s_image_ref_reads_the_spec_and_the_id 0 \
+    "phoenix-harness:selftest${PX_TAB}$T_K8S_IMAGE_ID"
+  # Verify readiness barrier failure detection: a pod that cannot start aborts the barrier
+  # immediately.
+  for line in crash neverpull exited evicted; do
+    t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+    t_k8s_pod client-0 client 0 '' '' '' "$line" >"$T_K1/pod"
+    grep -v '^client-0|' "$T_K8S_STATE/k8s-pods.txt" >>"$T_K1/pod"
+    mv "$T_K1/pod" "$T_K8S_STATE/k8s-pods.txt"
+    t_k8s_sb sb_wait_ready fake/px-selftest 5
+    [ "$T_STATUS" = 3 ] || bad="$bad $line gave $T_STATUS;"
+  done
+  t_empty k8s_wait_stops_on_a_pod_that_cannot_start "$bad"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  awk -F '|' -v OFS='|' '$1 == "client-0" { $19 = 2 } { print }' \
+    "$T_K8S_STATE/k8s-pods.txt" >"$T_K8S_STATE/k8s-next.txt"
+  awk -F '|' -v OFS='|' '$1 == "client-0" { $10 = "False" } { print }' \
+    "$T_K8S_STATE/k8s-pods.txt" >"$T_K1/pod" && mv "$T_K1/pod" "$T_K8S_STATE/k8s-pods.txt"
+  t_k8s_sb sb_wait_ready fake/px-selftest 5
+  t_equals k8s_wait_stops_on_a_rising_restart_count "3 yes" "$T_STATUS $(t_flag restarted \
+    "$T_STDERR")"
+  # Verify that polling an unready pod that exhibits no anomaly does not trigger the ERR trap in a
+  # command such as px-run while the readiness barrier waits.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  cp "$T_K8S_STATE/k8s-pods.txt" "$T_K8S_STATE/k8s-next.txt"
+  printf '3\n' >"$T_K8S_STATE/k8s-next-after"
+  awk -F '|' -v OFS='|' '$1 == "client-0" { $10 = "False" } { print }' \
+    "$T_K8S_STATE/k8s-pods.txt" >"$T_K1/pod" && mv "$T_K1/pod" "$T_K8S_STATE/k8s-pods.txt"
+  t_k8s "$T_BASH" "$T_WORK/probe/sb-trap.sh" sb_wait_ready fake/px-selftest 5
+  t_equals k8s_wait_on_an_unready_pod_keeps_the_err_trap_quiet "0 no" "$T_STATUS $(t_flag \
+    'command failed with status' "$T_STDERR")"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  printf '%s\n' "$(t_k8s_pod regionserver-1 regionserver '' 1 regionmover StatefulSet unready)" \
+    >>"$T_K8S_STATE/k8s-pods.txt"
+  t_k8s_sb sb_wait_ready fake/px-selftest 1
+  t_equals k8s_wait_expires_on_an_unready_pod "4 unready" "$T_STATUS $(printf '%s\n' \
+    "$T_STDOUT" | awk -F '\t' '$1 == "regionserver" && $2 == 1 { print $3 }')"
+  t_k8s_sb sb_wait_ready fake/px-selftest 1 nosuchrole
+  t_equals k8s_wait_refuses_an_unknown_role 6 "$T_STATUS"
+  # Verify that a pod declared in the rendered service table but not yet created by its controller
+  # is treated as pending and prevents the readiness barrier from succeeding.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  printf '%s\n' "$(t_rows 9 datanode-0 datanode 0 '' '' 1024 512 128 17)" \
+    >>"$T_K1/deploy-selftest/services.tsv"
+  t_k8s_sb sb_wait_ready fake/px-selftest 1
+  t_equals k8s_wait_counts_a_missing_pod_as_pending "4 unready" "$T_STATUS $(printf '%s\n' \
+    "$T_STDOUT" | awk -F '\t' '$1 == "datanode" { print $3 }')"
+  # Verify diagnostic evidence collection for container restart counts, termination reasons, and
+  # out-of-memory kills.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_k8s_sb sb_restart_count fake/px-selftest
+  line=$T_STDOUT
+  t_k8s_sb sb_kill fake/px-selftest regionserver 0 hard
+  t_k8s_sb sb_restart_count fake/px-selftest
+  file=$T_STDOUT
+  t_shim_log_reset
+  t_k8s_sb sb_kill fake/px-selftest regionserver 0 delete
+  t_equals k8s_kill_delete_kills_before_it_waits_for_the_delete "0 yes no" "$T_STATUS $(awk '
+    / exec -i regionserver-0 -c px -- .* px-kill$/ { k = NR }
+    / delete pod regionserver-0 --wait=true --timeout=/ { d = NR }
+    END { print (k && d > k) ? "yes" : "no" }' "$T_SHIM_LOG") $(t_flag '--force' \
+    "$(cat "$T_SHIM_LOG")")"
+  t_k8s_sb sb_restart_count fake/px-selftest
+  t_equals k8s_restart_count_adds_a_restart_and_a_new_pod "0 1 2" "$(printf '%s\n' "$line" |
+    awk -F '\t' '$1 == "regionserver" { print $3 }') $(printf '%s\n' "$file" | awk -F '\t' \
+    '$1 == "regionserver" { print $3 }') $(printf '%s\n' "$T_STDOUT" | awk -F '\t' \
+    '$1 == "regionserver" { print $3 }')"
+  t_k8s_sb sb_kill fake/px-selftest client 0 hard
+  t_k8s_sb sb_termination_reason fake/px-selftest client 0
+  t_outcome_columns k8s_killed_standalone_pod_stays_ended 0 3 "killed${PX_TAB}137${PX_TAB}9"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_k8s_pod client-0 client 0 '' '' '' crash >"$T_K1/pod"
+  t_k8s_pod regionserver-0 regionserver '' 0 regionmover StatefulSet oom 1 >>"$T_K1/pod"
+  t_k8s_pod tooling-0 tooling 0 '' '' '' >>"$T_K1/pod"
+  mv "$T_K1/pod" "$T_K8S_STATE/k8s-pods.txt"
+  t_k8s_sb sb_termination_reason fake/px-selftest client 0
+  line="$(printf '%s\n' "$T_STDOUT" | cut -f1,2)"
+  t_k8s_sb sb_termination_reason fake/px-selftest regionserver 0 previous
+  file="$(printf '%s\n' "$T_STDOUT" | cut -f1-3)"
+  t_k8s_sb sb_termination_reason fake/px-selftest regionserver 0
+  t_equals k8s_termination_maps_current_and_previous "error${PX_TAB}1 oom${PX_TAB}137${PX_TAB}9\
+ running" "$line $file $(printf '%s\n' "$T_STDOUT" | cut -f1)"
+  t_k8s_sb sb_oom_killed fake/px-selftest regionserver 0
+  t_equals k8s_oom_comes_from_the_last_termination "0 yes" "$T_STATUS $(printf '%s\n' \
+    "$T_STDOUT" | cut -f1)"
+  t_k8s_sb sb_logs fake/px-selftest regionserver 0 - 1
+  t_outcome k8s_previous_log_is_served 0 'fake previous log regionserver-0'
+  # Verify file copy-in and copy-out round-tripping through the fake runtime working directory, and
+  # confirm that copying requires a running target pod.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  printf 'k1 copy\n' >"$T_K1/copy-in.txt"
+  t_k8s_sb sb_copy_in fake/px-selftest client 0 "$T_K1/copy-in.txt" /tmp/px/k1/in.txt
+  line=$T_STATUS
+  t_k8s_sb sb_copy_out fake/px-selftest client 0 /tmp/px/k1/in.txt k1/out.txt
+  t_equals k8s_copy_round_trip "0 0 k1 copy" "$line $T_STATUS $(cat "$T_K8S_OUT/k1/out.txt" \
+    2>/dev/null)"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_k8s_pod client-0 client 0 '' '' '' exited >"$T_K1/pod"
+  grep -v '^client-0|' "$T_K8S_STATE/k8s-pods.txt" >>"$T_K1/pod"
+  mv "$T_K1/pod" "$T_K8S_STATE/k8s-pods.txt"
+  t_k8s_sb sb_copy_in fake/px-selftest client 0 "$T_K1/copy-in.txt" /tmp/px/k1/in.txt
+  t_equals k8s_copy_needs_a_running_pod 1 "$T_STATUS"
+  # Verify resource usage sampling: because the Kubernetes metrics API does not report I/O counters,
+  # the I/O columns remain empty while CPU and memory columns are populated.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_k8s_sb sb_sample_resources fake/px-selftest
+  t_equals k8s_sample_rows_leave_io_empty "0 3 25.3 1073741824 3758096384 yes" "$T_STATUS\
+ $(printf '%s\n' "$T_STDOUT" | grep -c .) $(printf '%s\n' "$T_STDOUT" | awk -F '\t' \
+    '$2 == "regionserver" { print $4, $5, $6, ($7 $8 $9 $10 == "" && NF == 10) ? "yes" : "no" }')"
+  : >"$T_K8S_STATE/no-metrics"
+  t_k8s_sb sb_sample_resources fake/px-selftest
+  t_equals k8s_sample_without_metrics_is_5 5 "$T_STATUS"
+  rm -f "$T_K8S_STATE/no-metrics"
+  # Verify local image presence checks: because workloads use imagePullPolicy Never, every cluster
+  # node must already hold the required container image.
+  t_k8s_sb sb_image_present "$T_K8S_OUT/deploy-k8s/selftest"
+  t_equals k8s_image_absent_from_the_nodes_is_6 6 "$T_STATUS"
+  printf 'docker.io/library/%s\n' "$(sed -n 's/^ *image: "\(.*\)"$/\1/p' \
+    "$T_K8S_OUT/deploy-k8s/selftest/manifests/28-regionserver.yaml")" >"$T_K8S_STATE/k8s-images"
+  t_k8s_sb sb_image_present "$T_K8S_OUT/deploy-k8s/selftest"
+  t_equals k8s_image_present_on_every_node 0 "$T_STATUS"
+  # Verify target cluster version reporting and preflight checks for API server version and client
+  # authentication.
+  t_k8s_sb sb_version_info
+  t_equals k8s_version_info_names_the_target "0 v1.37.2+k3s1 fake" "$T_STATUS $(printf '%s\n' \
+    "$T_STDOUT" | awk -F '\t' '$1 == "api_server" || $1 == "context" { printf "%s ", $2 }' |
+    sed 's/ $//')"
+  printf 'v1.27.9\n' >"$T_K8S_STATE/server-version"
+  t_k8s_sb sb_preflight fake/px-selftest
+  t_equals k8s_preflight_refuses_an_old_api "3 fail" "$T_STATUS $(printf '%s\n' "$T_STDOUT" |
+    awk -F '\t' '$1 == "engine_version" { print $2 }')"
+  rm -f "$T_K8S_STATE/server-version"
+  : >"$T_K8S_STATE/denied"
+  t_k8s_sb sb_preflight fake/px-selftest
+  t_equals k8s_preflight_names_a_refused_client "3 fail" "$T_STATUS $(printf '%s\n' \
+    "$T_STDOUT" | awk -F '\t' '$1 == "engine_credentials" { print $2 }')"
+  rm -f "$T_K8S_STATE/denied"
+  # Verify that running mutating backend operations in dry-run mode issues no delete, apply, or
+  # exec calls to kubectl.
+  t_shim_log_reset
+  t_k8s PX_DRY_RUN=1 "$T_BASH" "$T_WORK/probe/sb.sh" sb_kill fake/px-selftest regionserver 0 \
+    delete
+  t_k8s PX_DRY_RUN=1 "$T_BASH" "$T_WORK/probe/sb.sh" sb_teardown fake/px-selftest 0
+  t_k8s PX_DRY_RUN=1 "$T_BASH" "$T_WORK/probe/sb.sh" sb_provision fake/px-selftest \
+    "$T_K8S_OUT/deploy-k8s/selftest"
+  t_empty k8s_dry_run_changes_nothing "$(grep -E ' (delete|apply|exec) ' "$T_SHIM_LOG")"
+  # Verify the single-deployment target gate that refuses scope creation when another harness
+  # namespace already exists on the target cluster.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  printf 'px-other|other\n' >>"$T_K8S_STATE/k8s-namespaces.txt"
+  t_k8s PX_FORCE=1 "$T_BASH" "$T_WORK/probe/sb.sh" sb_scope_create selftest
+  t_equals k8s_scope_create_refuses_another_harness_namespace "1 yes" "$T_STATUS $(t_flag \
+    px-other "$T_STDERR")"
+  # Verify namespace ownership protection: an existing namespace with the target scope name that
+  # lacks the matching harness cluster label is treated as belonging to another owner and is neither
+  # adopted on scope creation nor removed on scope deletion.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  printf 'px-selftest|\n' >"$T_K8S_STATE/k8s-namespaces.txt"
+  rm -f "$T_K8S_OUT/state/k8s/scope-fake_px-selftest.tsv"
+  t_k8s_sb sb_scope_create selftest
+  line="$T_STATUS $(t_flag 'does not carry the label' "$T_STDERR") $(t_exists \
+    "$T_K8S_OUT/state/k8s/scope-fake_px-selftest.tsv")"
+  t_k8s_sb sb_scope_exists fake/px-selftest
+  line="$line $T_STATUS"
+  t_shim_log_reset
+  t_k8s_sb sb_scope_delete fake/px-selftest
+  t_equals k8s_scope_leaves_a_namespace_of_another_owner "1 yes no 6 1 no px-selftest|" \
+    "$line $T_STATUS $(t_flag 'delete namespace' "$(cat "$T_SHIM_LOG")") $(cat \
+    "$T_K8S_STATE/k8s-namespaces.txt")"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_k8s "PX_K8S_CONTEXT=" "$T_BASH" "$T_WORK/probe/sb.sh" sb_scope_create other
+  t_equals k8s_scope_create_needs_a_context "2 yes" "$T_STATUS $(t_flag PX_K8S_CONTEXT \
+    "$T_STDERR")"
+  : >"$T_K8S_STATE/delete-leaves"
+  t_k8s_sb sb_teardown fake/px-selftest 1
+  t_equals k8s_teardown_reports_leftovers 1 "$T_STATUS"
+  rm -f "$T_K8S_STATE/delete-leaves"
+  # Verify optional YARN service group lifecycle management: its manifests are rendered but left
+  # unapplied during initial provisioning, started and stopped on demand via apply and StatefulSet
+  # deletion, and its persistent volume claims are retained across stops.
+  t_k8s_provision -e PX_YARN=1
+  t_k8s_sb sb_group_status fake/px-selftest yarn
+  line="$T_STATUS $(printf '%s\n' "$T_STDOUT" | cut -f4)"
+  t_k8s_sb sb_wait_ready fake/px-selftest 5
+  t_equals k8s_parked_group_is_stopped_in_a_whole_wait "down 0 stopped" "${line#* }\
+ $T_STATUS $(printf '%s\n' "$T_STDOUT" | awk -F '\t' '$1 == "nodemanager" { print $3 }')"
+  t_shim_log_reset
+  t_k8s_sb sb_group_start fake/px-selftest yarn 10
+  t_equals k8s_group_start_applies_its_files "0 3 ready" "$T_STATUS $(grep -c \
+    ' apply -f .*/groups/yarn/' "$T_SHIM_LOG") $(printf '%s\n' "$T_STDOUT" | awk -F '\t' \
+    '$1 == "nodemanager" { print $3 }')"
+  t_k8s_sb sb_group_status fake/px-selftest yarn
+  line=$T_STDOUT
+  t_shim_log_reset
+  t_k8s_sb sb_group_stop fake/px-selftest yarn 10
+  t_equals k8s_group_stop_deletes_its_statefulsets "0 yes stopped" "$T_STATUS $(t_flag \
+    'delete statefulsets -l px.harness.cluster=selftest,px.harness.group=yarn' \
+    "$(cat "$T_SHIM_LOG")") $(printf '%s\n' "$T_STDOUT" | awk -F '\t' \
+    '$1 == "resourcemanager" { print $3 }')"
+  t_k8s_sb sb_group_status fake/px-selftest yarn
+  t_equals k8s_group_status_round_trip "up down" "$(printf '%s\n' "$line" | cut -f4)\
+ $(printf '%s\n' "$T_STDOUT" | cut -f4)"
+}
+
+## @description  Verifies fault injection and drain-aware rolling restarts on the Kubernetes
+##               backend.
+## @return       Records test assertions. Exit 0.
+t_group_k1_faults() {
+  local base record calls uid
+  printf '# K1: faults on the Kubernetes backend\n'
+  # Verify that a drain-aware restart unloads regions via tooling 0, deletes the target pod, waits
+  # for a replacement pod to be created and pass readiness, and reloads regions.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_shim_log_reset
+  t_k8s_sb sb_restart_drain fake/px-selftest regionserver 0 5 5
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_rolling_restart_orders_unload_delete_wait_load "yes" "$(printf '%s\n' "$calls" |
+    awk '/ exec -i tooling-0 .*unload regionserver-0:16020/ { u = NR }
+      / delete pod regionserver-0 --wait=true/ { d = NR }
+      / get pods / && d && !g { g = NR }
+      / exec -i tooling-0 .*load regionserver-0:16020/ && $0 !~ /unload/ { l = NR }
+      END { print (u && d > u && g > d && l > g) ? "yes" : "no" }')"
+  t_outcome_columns k8s_rolling_restart_reports_five_phases 0 2 "$(t_rows 2 drain ok stop ok \
+    start ok ready ok rebalance ok)"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  : >"$T_K8S_STATE/recreate-unready"
+  t_k8s_sb sb_restart_drain fake/px-selftest regionserver 0 5 2
+  t_outcome_columns k8s_rolling_restart_expires_on_an_unready_replacement 4 2 \
+    "$(t_rows 2 drain ok stop ok start ok ready fail rebalance skip)"
+  rm -f "$T_K8S_STATE/recreate-unready"
+  # Verify that restarting an unready instance skips the region drain and rebalance phases while
+  # still deleting the pod so that the replacement picks up the current render. A running unready
+  # container executes the stop phase, whereas a container in a kubelet crash-loop back-off skips
+  # the stop phase.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_k8s_sb sb_kill fake/px-selftest regionserver 0 hard
+  t_shim_log_reset
+  t_k8s_sb sb_restart_drain fake/px-selftest regionserver 0 5 5
+  t_equals k8s_restart_of_a_killed_instance_skips_drain "0 drain:skip stop:ok start:ok\
+ ready:ok rebalance:skip no yes" "$T_STATUS $(printf '%s\n' "$T_STDOUT" | awk -F '\t' '{
+    printf "%s:%s ", $1, $2 }')$(t_flag 'unload' "$(cat "$T_SHIM_LOG")") $(t_flag \
+    'delete pod regionserver-0 --wait=true' "$(cat "$T_SHIM_LOG")")"
+  # Verify that a hard kill returns only after the pod status reflects the termination, tolerating
+  # both delayed kubelet status updates and transient pod-listing failures.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  printf '2\n' >"$T_K8S_STATE/kill-lags"
+  t_k8s_sb sb_kill fake/px-selftest regionserver 0 hard
+  line=$T_STATUS
+  t_shim_log_reset
+  t_k8s_sb sb_restart_drain fake/px-selftest regionserver 0 5 5
+  t_equals k8s_kill_returns_when_the_pod_status_shows_it "0 0 drain:skip stop:ok start:ok\
+ ready:ok rebalance:skip no" "$line $T_STATUS $(printf '%s\n' "$T_STDOUT" | awk -F '\t' '{
+    printf "%s:%s ", $1, $2 }')$(t_flag 'unload' "$(cat "$T_SHIM_LOG")")"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  printf '1000\n' >"$T_K8S_STATE/kill-lags"
+  t_k8s PX_TIMEOUT_STOP=1 "$T_BASH" "$T_WORK/probe/sb.sh" sb_kill fake/px-selftest \
+    regionserver 0 hard
+  t_equals k8s_kill_fails_when_the_pod_status_never_shows_it "1 yes" "$T_STATUS $(t_flag \
+    'the pod status did not show the kill of regionserver/0' "$T_STDERR")"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  printf '2\n' >"$T_K8S_STATE/kill-lists-fail"
+  t_k8s_sb sb_kill fake/px-selftest regionserver 0 hard
+  t_equals k8s_kill_retries_a_failed_pod_listing "0 gone" "$T_STATUS $(
+    [ -e "$T_K8S_STATE/lists-fail" ] && echo left || echo gone)"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  printf '1000\n' >"$T_K8S_STATE/kill-lists-fail"
+  t_k8s PX_TIMEOUT_STOP=1 "$T_BASH" "$T_WORK/probe/sb.sh" sb_kill fake/px-selftest \
+    regionserver 0 hard
+  t_equals k8s_kill_names_a_pod_listing_that_keeps_failing "1 yes" "$T_STATUS $(t_flag \
+    'kubectl could not read the pod status of regionserver/0 (status 1)' "$T_STDERR")"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_k8s_pod regionserver-0 regionserver '' 0 regionmover StatefulSet crash >"$T_K1/pod"
+  grep -v '^regionserver-0|' "$T_K8S_STATE/k8s-pods.txt" >>"$T_K1/pod"
+  mv "$T_K1/pod" "$T_K8S_STATE/k8s-pods.txt"
+  t_shim_log_reset
+  t_k8s_sb sb_restart_drain fake/px-selftest regionserver 0 5 5
+  t_equals k8s_restart_of_a_waiting_instance_deletes_its_pod "0 drain:skip stop:skip start:ok\
+ ready:ok rebalance:skip yes" "$T_STATUS $(printf '%s\n' "$T_STDOUT" | awk -F '\t' '{
+    printf "%s:%s ", $1, $2 }')$(t_flag 'delete pod regionserver-0 --wait=true' \
+    "$(cat "$T_SHIM_LOG")")"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_k8s_sb sb_restart_drain fake/px-selftest client 0 5 5
+  t_equals k8s_restart_needs_the_drain_label 2 "$T_STATUS"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  grep -v '^tooling-0|' "$T_K8S_STATE/k8s-pods.txt" >"$T_K1/pod"
+  mv "$T_K1/pod" "$T_K8S_STATE/k8s-pods.txt"
+  t_k8s_sb sb_restart_drain fake/px-selftest regionserver 0 5 5
+  t_equals k8s_restart_needs_tooling_0 "2 yes" "$T_STATUS $(t_flag 'tooling 0' "$T_STDERR")"
+  # Verify signal delivery: KILL and TERM target the container init process to terminate the
+  # container, whereas all other signals are delivered directly to the daemon JVM process.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_shim_log_reset
+  t_k8s_sb sb_signal fake/px-selftest regionserver 0 TERM
+  t_equals k8s_term_goes_to_the_init_of_the_pod "0 yes 143" "$T_STATUS $(t_flag \
+    "px-exec sh -c kill -s TERM 1 px-term" "$(cat "$T_SHIM_LOG")") $(cut -d'|' -f1,16 \
+    "$T_K8S_STATE/k8s-pods.txt" | sed -n 's/^regionserver-0|//p')"
+  t_k8s_sb sb_signal fake/px-selftest regionserver 0 QUIT
+  t_equals k8s_signal_without_a_jvm_is_6 6 "$T_STATUS"
+  # Verify that a scheduled pod kill triggered at a workload phase boundary executes during that
+  # phase and is recorded as a planned disruption rather than an unplanned restart.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_shim_log_reset
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/phase-kill.sh" \
+    --disrupt 'phase:phase@kill,kill,regionserver,0'
+  base="$(t_bundle)"
+  record="$(cat "$base/run-record.tsv" 2>/dev/null)"
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_scheduled_kill_run_exits_0 0 "$T_STATUS"
+  t_equals k8s_scheduled_kill_reaches_the_pod_at_its_milestone "1 yes" "$(printf '%s\n' \
+    "$calls" | grep -c ' exec -i regionserver-0 -c px -- .* px-kill$') $({ cat "$base/stages.tsv"
+    printf '%s\n' "$record"; } 2>/dev/null | awk -F '\t' '
+    $2 == "begin" && $3 == "phase@kill" { b = $1 } $2 == "end" && $3 == "phase@kill" { e = $1 }
+    $1 == "action" && $3 == "kill" { a = $2 } $1 == "recover" { i = $3 }
+    END { print (b > 0 && i >= b && a >= i && i <= e) ? "yes" : "no" }')"
+  t_equals k8s_scheduled_kill_is_in_the_manifest "kill regionserver phase:phase@kill ok" \
+    "$(t_manifest "$base" /disruptions/0/action) $(t_manifest "$base" /disruptions/0/role)\
+ $(t_manifest "$base" /disruptions/0/when) $(t_manifest "$base" /disruptions/0/recovery)"
+  t_equals k8s_scheduled_kill_restart_is_planned "planned" "$(printf '%s\n' "$record" |
+    awk -F '\t' '$1 == "diff" && $2 == "regionserver" { print $6 }')"
+  t_equals k8s_scheduled_kill_run_names_the_backend k8s "$(t_manifest "$base" /run/backend)"
+  # On the Kubernetes backend, a restart replaces the pod and changes its uid. Once recovery
+  # completes, jHiccup attaches to the JVM in the replacement pod, while the initial JVM's log
+  # (which ended before its first interval) persists on the tmp volume claim until stop copies it.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  printf '0\n2\n' >"$T_K1_A5/hiccup-regionserver-0"
+  uid="$(awk -F '|' '$1 == "regionserver-0" { print $2 }' "$T_K1_A5/k8s-pods.txt")"
+  t_k1_a5 "PATH=$T_A6/bin:$T_A5/bin:$T_SHIM_DIR:$PATH" "PX_TOOLS_DIR=$T_A6/tools" \
+    "PX_JDK_ROOT=$T_A6/jdk" "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest --collect hiccup "$T_WORK/drivers/phase-kill.sh" \
+    --disrupt 'phase:phase@kill,restart,regionserver,0'
+  base="$(t_bundle)"
+  t_equals k8s_hiccup_attaches_the_new_pod "0 ok 2 yes uid-regionserver-0 no" "$T_STATUS $(
+    t_a6_reattach "$base" regionserver-0 "$T_K1_A5") $uid $(awk -F '|' '$1 == "regionserver-0" {
+      print ($2 == u) ? "yes" : "no" }' "u=$uid" "$T_K1_A5/k8s-pods.txt")"
+  t_equals k8s_hiccup_reads_the_new_pod "attach 1 0|attach 2 2|skip ok|PASS" \
+    "$(t_a6_hlog "$base" regionserver-0)|$(t_a6_hlog "$base" regionserver-0.2)|$(
+      t_a6_hiccup_row "$base" regionserver-0 | cut -d' ' -f1) $(t_a6_hiccup_row "$base" \
+      regionserver-0.2 | cut -d' ' -f1)|$(t_severity_of "$base" collector.hiccup)"
+  t_equals k8s_hiccup_leaves_no_control_jvm no "$(t_a6_alive "$(cat "$T_K1_A5/control.pid" \
+    2>/dev/null)")"
+}
+
+## @description  Verifies that unmodified drivers and cluster checks run on the Kubernetes backend
+##               and that psql fixture output matches Compose.
+## @return       Records test assertions. Exit 0.
+t_group_k1_runs() {
+  local run psql dir subject all="" want got="" now file
+  printf '# K1: drivers and checks on the Kubernetes backend\n'
+  t_empty no_runtime_token_in_drivers_suites_plugins "$(grep -rnE "$T_RUNTIME_RE" \
+    "$PX_HOME/drivers" "$PX_HOME/suites" "$PX_HOME/plugins" 2>/dev/null)"
+  # Verify that the unmodified psql, pherf, and java-main drivers execute cleanly through all six
+  # lifecycle verbs on the Kubernetes backend.
+  printf '%s\n' 'CREATE TABLE T1 (ID INTEGER NOT NULL PRIMARY KEY, NAME VARCHAR)' \
+    '  UPDATE_CACHE_FREQUENCY=60000;' >"$T_K1/schema.sql"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest psql -- --prepare "$T_K1/schema.sql" \
+    "$T_A5/sql/fixture.sql"
+  psql="$(t_bundle)"
+  t_equals k8s_psql_run_passes_every_verb "0 describe:0 validate:0 prepare:0 run:0 restore:0\
+ report:0 k8s 0" "$T_STATUS $(t_verb_codes "$psql") $(t_manifest "$psql" /run/backend)\
+ $(t_validate "$psql" >/dev/null; printf '%s' "$T_STATUS")"
+  # Verify that cluster checks executed during a Kubernetes backend run enforce the Kubernetes
+  # recovery bound.
+  t_equals k8s_run_bundle_holds_the_kubernetes_recovery_bound "recovery.seconds.max=230" \
+    "$(grep '^recovery\.seconds\.max=' "$psql/thresholds.properties" 2>/dev/null)"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  # Seed the HDR output files emitted by a current Pherf build so that the simulated run satisfies
+  # every verdict row.
+  t_pherf_hdr_fixture "$T_K1_A5/hdr"
+  t_k1_a5 "PX_PHOENIX_HOME=$T_A5/phoenix" "PX_HBASE_HOME=$T_A5/hbase" "$T_BASH" \
+    "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest pherf -- \
+    --scenario "$PX_HOME/suites/pherf/px_functional_scenario.xml" \
+    --schema "$PX_HOME/suites/pherf/px_functional_schema.sql"
+  rm -rf "$T_K1_A5/hdr"
+  run="$(t_bundle)"
+  t_equals k8s_pherf_run_passes_every_verb "0 describe:0 validate:0 prepare:0 run:0 restore:0\
+ report:0" "$T_STATUS $(t_verb_codes "$run")"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest java-main -- org.example.Fixture
+  run="$(t_bundle)"
+  t_equals k8s_java_main_run_passes_every_verb "0 describe:0 validate:0 prepare:0 run:0\
+ restore:0 report:0" "$T_STATUS $(t_verb_codes "$run")"
+  t_equals k8s_drivers_pass_every_verb 0 "$(t_validate "$run" >/dev/null; printf '%s' \
+    "$T_STATUS")"
+  # Verify that the cluster health check script and check-cluster suite run unmodified against the
+  # fake Kubernetes cluster.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  dir="$(t_check_bundle k8s)"
+  t_k1_a5 "PX_RUN_DIR=$dir" "PX_THRESHOLDS_FILE=$dir/thresholds.properties" \
+    PX_SCOPE_ID=fake/px-selftest PX_RUN_CLASS=validation "$T_BASH" \
+    "$PX_HOME/suites/checks/cluster.sh"
+  for subject in wrapper restart oom log gc recovery post_recovery; do
+    all="$all $(t_severity_of "$dir" "cluster.$subject")"
+  done
+  t_equals k8s_cluster_checks_pass_unchanged "0 PASS PASS PASS PASS PASS PASS PASS" \
+    "$T_STATUS$all"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  dir="$(t_check_bundle k8s-suite)"
+  t_k1_a5 "PX_RUN_DIR=$dir" PX_SCOPE_ID=fake/px-selftest PX_RUN_CLASS=validation \
+    "$T_BASH" "$PX_HOME/suites/check-cluster.sh"
+  t_equals k8s_check_cluster_suite_runs_unchanged 0 "$T_STATUS"
+  # Verify that the Kubernetes backend defines its own recovery bound as a single threshold
+  # configuration setting in k8s/env/k8s.env, combining the 120 s Compose gate with the additional
+  # time that pod CPU limits introduce during a drain-aware restart. A drain-aware restart measured
+  # at 168.6 s on k3d passes under the Kubernetes bound while failing the Compose gate, and an
+  # explicit operator override still takes precedence over the backend default.
+  now="$(px_epoch_ms)"
+  for subject in k8s compose; do
+    dir="$(t_check_bundle "bound-$subject" "$(t_rows 5 recover 1 "$((now - 170000))" \
+      "$((now - 1400))" ok)")"
+    t_k1_a5 "PX_RUN_DIR=$dir" PX_SCOPE_ID= PX_RUN_CLASS=validation "PX_BACKEND=$subject" \
+      "$T_BASH" "$PX_HOME/suites/check-cluster.sh"
+    got="$got $subject:$T_STATUS:$(t_severity_of "$dir" cluster.recovery):$(sed -n \
+      's/^recovery\.seconds\.max=//p' "$dir/thresholds.properties" 2>/dev/null)"
+  done
+  t_equals k8s_recovery_bound_passes_a_drain_aware_restart " k8s:0:PASS:230 compose:0:FAIL:120" \
+    "$got"
+  t_equals k8s_recovery_bound_is_in_force "# config:PX_THRESHOLD_RECOVERY_SECONDS_MAX" \
+    "$(awk '/^recovery\.seconds\.max=/ { print p } { p = $0 }' \
+      "$PX_OUT/checks/bound-k8s/thresholds.properties" 2>/dev/null)"
+  t_equals compose_recovery_bound_stays_120 "recovery.seconds.max=120 no" "$(grep \
+    '^recovery\.seconds\.max=' "$dir/thresholds.properties" 2>/dev/null) $(t_flag \
+    RECOVERY_SECONDS "$(cat "$dir/thresholds.properties" 2>/dev/null)")"
+  dir="$(t_check_bundle bound-operator)"
+  t_k1_a5 "PX_RUN_DIR=$dir" PX_SCOPE_ID= PX_RUN_CLASS=validation PX_BACKEND=k8s \
+    PX_THRESHOLD_RECOVERY_SECONDS_MAX=300 "$T_BASH" "$PX_HOME/suites/check-cluster.sh"
+  t_equals operator_recovery_bound_wins_on_k8s "0 recovery.seconds.max=300" "$T_STATUS $(grep \
+    '^recovery\.seconds\.max=' "$dir/thresholds.properties" 2>/dev/null)"
+  # Verify that the recovery bound matches the documented sizing formula: across every shipped
+  # sizing profile, each container receives ceil(MiB x PX_K8S_CPU_MILLI_PER_GIB / 1024) millicores,
+  # and a CPU-bound phase requiring W core-seconds takes W x 1000 / c seconds under a limit of
+  # c < 1000 millicores. A drain-aware restart launches two region mover JVMs in tooling 0 at
+  # 6.25 core-seconds each (45 to 50 s at 125m) and one RegionServer JVM requiring 16.7 s to reach
+  # readiness on Compose. The resulting bound equals the base gate plus the worst-case throttling
+  # penalty rounded up to a 10 s multiple, so any change to the CPU ratio or pod memory sizing
+  # fails this test until k8s/env/k8s.env is updated to match. Because each override file is
+  # evaluated after the measurement class it overrides, any role it omits inherits that class's
+  # sizing value.
+  got="$(for file in class-validation.env class-measurement.env override-rs5.env \
+    override-groups-24g.env host-48g.env; do
+    printf '%s ' "$file"
+    sed -nE 's/^PX_(TOOLING|RS)_MEM_MIB=/\1 /p' "$PX_HOME/docker/env/$file" | tr '\n' ' '
+    printf '\n'
+  done | awk -v base="$(sed -n 's/^recovery\.seconds\.max=//p' \
+    "$PX_HOME/suites/thresholds.properties")" -v ratio="$(sed -n \
+    's/^PX_K8S_CPU_MILLI_PER_GIB=//p' "$PX_HOME/k8s/env/k8s.env")" '
+    function milli(mib) { return int((mib * ratio + 1023) / 1024) }
+    function slow(work, c) { return (c < 1000) ? work * (1000 / c - 1) : 0 }
+    { for (i = 2; i < NF; i += 2) mem[$i] = $(i + 1)
+      p = 2 * slow(6.25, milli(mem["TOOLING"])) + slow(16.7, milli(mem["RS"]))
+      if (p > worst) worst = p }
+    END { b = base + worst; print (b % 10) ? (int(b / 10) + 1) * 10 : b }')"
+  t_equals k8s_recovery_bound_follows_the_cpu_ratio "$got" "$(sed -n \
+    's/^PX_THRESHOLD_RECOVERY_SECONDS_MAX=//p' "$PX_HOME/k8s/env/k8s.env")"
+  # Verify backend parity by confirming that executing the psql fixture against the fake Kubernetes
+  # backend produces statement and verdict records identical to the fake Compose backend.
+  t_a5_state_reset
+  run="$(t_a5_bundle)"
+  t_a5_verb psql run "$run" "$T_A5/sql/fixture.sql"
+  t_a5_verb psql report "$run" "$T_A5/sql/fixture.sql"
+  want="$(cat "$run/drivers/psql/statements.tsv" 2>/dev/null)$PX_NL---$PX_NL$(cut -f1-3,5 \
+    "$run/verdicts.tsv" 2>/dev/null)"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  run="$(t_a5_bundle)"
+  for subject in run report; do
+    t_k1_a5 "PX_RUN_DIR=$run" "PX_RUN_ID=${run##*/}" PX_DRIVER_NAME=psql \
+      "PX_DRIVER_DIR=$run/drivers/psql" "PX_VERB=$subject" PX_RECORD_SOURCE=driver:psql \
+      PX_RUN_CLASS=validation PX_SCOPE_ID=fake/px-selftest "PX_PHOENIX_HOME=$T_A5/phoenix" \
+      "PX_HBASE_HOME=$T_A5/hbase" "$T_BASH" "$PX_HOME/drivers/psql/driver.sh" "$subject" \
+      "$T_A5/sql/fixture.sql"
+  done
+  got="$(cat "$run/drivers/psql/statements.tsv" 2>/dev/null)$PX_NL---$PX_NL$(cut -f1-3,5 \
+    "$run/verdicts.tsv" 2>/dev/null)"
+  t_equals k8s_psql_fixture_matches_compose "$want" "$got"
+  t_nonempty k8s_psql_fixture_records_statements "$(cat "$run/drivers/psql/statements.tsv" \
+    2>/dev/null)"
+}
+
+## @description  Verifies the three-layer isolation boundary between the Compose and Kubernetes
+##               backends and audits the aggregate kubectl call log across all Kubernetes tests.
+## @return       Records test assertions. Exit 0.
+t_group_k1_boundary() {
+  local hits calls run line root="$T_WORK/scan-class"
+  printf '# K1: the boundary of two backends\n'
+  # Layer 1 static token scan: verify that each backend implementation references only the CLI
+  # tokens belonging to its own runtime class.
+  mkdir -p "$root/lib/backend" "$root/drivers/x" "$root/bin"
+  printf '#!/usr/bin/env bash\n# A fixture.\ndocker ps\nkubectl get pods\n' \
+    >"$root/lib/backend/compose.sh"
+  cat >"$root/lib/backend/k8s.sh" <<'K1_EOF'
+#!/usr/bin/env bash
+# A fixture.
+kubectl get pods
+docker ps
+command "$PX_DOCKER_BIN" ps
+K1_EOF
+  printf '#!/usr/bin/env bash\n# A fixture.\nkubectl get pods\n' >"$root/drivers/x/driver.sh"
+  cat >"$root/bin/px-x" <<'K1_EOF'
+#!/usr/bin/env bash
+# A fixture.
+command "$PX_KUBECTL_BIN" get pods
+K1_EOF
+  hits="$(t_scan_root "$root")"
+  t_equals scan_holds_each_backend_to_its_token_class "bin/px-x:3 drivers/x/driver.sh:3\
+ lib/backend/compose.sh:4 lib/backend/k8s.sh:4 lib/backend/k8s.sh:5" "$(printf '%s\n' "$hits" |
+    cut -d: -f1,2 | tr '\n' ' ' | sed 's/ $//')"
+  t_empty compose_backend_names_no_kubernetes_tool "$(grep -vE '^[[:space:]]*#' \
+    "$PX_HOME/lib/backend/compose.sh" | grep -E "$T_NOT_COMPOSE_RE")"
+  t_empty k8s_backend_names_no_container_runtime "$(grep -vE '^[[:space:]]*#' \
+    "$PX_HOME/lib/backend/k8s.sh" | grep -E "$T_NOT_K8S_RE")"
+  # Construct the synthetic bypass fixture strings via variable interpolation so that this test
+  # script itself contains no literal bypass token sequences.
+  line='type -P'
+  printf '#!/usr/bin/env bash\n# A fixture.\nx="%s %s kubectl)"\ny="%s %s docker)"\n' \
+    "\$(" "$line" "\$(" "$line" >"$root/lib/backend/k8s.sh"
+  t_equals bypass_scan_holds_each_backend_to_its_class "lib/backend/k8s.sh:4" \
+    "$(t_scan_bypass "$root" | cut -d: -f1,2 | tr '\n' ' ' | sed 's/ $//')"
+  t_contains allowlist_stale_kubectl_backend_is_reported \
+    'lib/backend/k8s.sh: no kubectl token left' "$(t_allowlist_stale "$T_WORK/stale")"
+  # Layer 2 runtime trap enforcement: verify that the Kubernetes backend invokes kubectl via its
+  # resolved binary path while any bare kubectl invocation in shell code is blocked by the trap.
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_shim_log_reset
+  t_k8s_sb sb_version_info
+  t_equals k8s_backend_reaches_kubectl_by_path "0 yes" "$T_STATUS $(t_flag \
+    'kubectl --context fake --namespace px-selftest version -o json' "$(cat "$T_SHIM_LOG")")"
+  rm -rf "$T_K1/trap"
+  mkdir -p "$T_K1/trap"
+  cp -R "$PX_HOME/lib" "$PX_HOME/k8s" "$T_K1/trap/"
+  # Rewrite the copied backend to invoke kubectl by its bare command name in the shell that
+  # sourced lib/common.sh, so that the runtime trap function defined there intercepts the call.
+  cat >"$T_K1/trap.sed" <<'K1_EOF'
+s|set -- "$_PXK_KUBECTL" --context|set -- kubectl --context|
+s|    px_timeout "$timeout" "$@" \|\| status=$?|    "$@" \|\| status=$?|
+K1_EOF
+  sed -i.bak -f "$T_K1/trap.sed" "$T_K1/trap/lib/backend/k8s.sh"
+  t_k8s "PX_HOME=$T_K1/trap" "$T_BASH" "$T_WORK/probe/sb.sh" sb_list fake/px-selftest
+  t_equals k8s_bare_kubectl_hits_the_trap "1 yes" "$T_STATUS $(t_flag 'call blocked: kubectl' \
+    "$T_STDERR")"
+  # Layer 3 negative and positive controls: verify that non-cluster entry points and dry-run modes
+  # on the Kubernetes backend invoke no external runtime tools, whereas live queries pass the
+  # context, namespace, and cluster label selector.
+  t_mgen --class validation --cluster selftest
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s config
+  t_equals negative_control_k8s_config "0 no" "$T_STATUS $(t_flag kubectl "$(cat "$T_SHIM_LOG")")"
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --dry-run down -e PX_SCOPE_ID=fake/px-selftest
+  t_equals negative_control_k8s_down_dry_run "0" "$T_STATUS$(cat "$T_SHIM_LOG")"
+  t_shim_log_reset
+  t_mgen --class validation --cluster selftest
+  t_equals negative_control_k8s_render "0" "$T_STATUS$(cat "$T_SHIM_LOG")"
+  t_shim_log_reset
+  t_k8s_sb sb_bound_backend
+  t_equals negative_control_k8s_bind "0 k8s" "$T_STATUS $T_STDOUT$(cat "$T_SHIM_LOG")"
+  t_shim_log_reset
+  t_k8s_sb sb_list fake/px-selftest
+  t_contains k8s_positive_control_carries_context_namespace_and_selector \
+    'kubectl --context fake --namespace px-selftest get pods -l px.harness.cluster=selftest' \
+    "$(cat "$T_SHIM_LOG")"
+  t_contains k8s_positive_control_reports_the_instance \
+    "regionserver${PX_TAB}0${PX_TAB}regionserver-0" "$T_STDOUT"
+  # Verify that the internal kubectl binary path variable is scrubbed from child driver
+  # environments and that workload runs on each backend invoke only their own backend tool.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_shim_log_reset
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/kubectl-var.sh"
+  run="$(t_bundle)"
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_hostile_driver_run_succeeds 0 "$T_STATUS"
+  t_contains k8s_hostile_driver_sees_no_kubectl_variable 'kubectl variable []' \
+    "$(cat "$run/logs/run.log" 2>/dev/null)"
+  t_absent k8s_hostile_driver_reaches_no_kubectl 'hostile-driver' "$calls"
+  t_empty k8s_run_reaches_no_container_runtime "$(printf '%s\n' "$calls" | grep -v '^kubectl ' |
+    grep .)"
+  t_shim_state_reset
+  t_shim_log_reset
+  t_px_run engine-var
+  t_empty compose_run_reaches_no_kubectl "$(grep '^kubectl' "$T_SHIM_LOG")"
+  # Audit the complete kubectl call log: every kubectl invocation must specify both the context and
+  # the namespace, and every call that selects harness objects must carry the cluster label
+  # selector, whereas version, auth, and get nodes queries read target cluster facts.
+  calls="$(cat "$T_K1/calls.log")"
+  t_nonempty k8s_round_log_holds_calls "$(printf '%s\n' "$calls" | sed -n 1p)"
+  t_empty k8s_every_call_carries_context_and_namespace "$(printf '%s\n' "$calls" |
+    grep -v '^kubectl --context [^ ][^ ]* --namespace [^ ][^ ]* ')"
+  t_empty k8s_every_selecting_call_carries_the_cluster_selector "$(printf '%s\n' "$calls" |
+    awk '{ v = $6; o = $7 }
+      (v == "get" || v == "delete" || v == "top") &&
+      o ~ /(^|,)(pods|statefulsets|jobs|pvc|namespaces)(,|$)/ &&
+      $0 !~ / -l px\.harness\.cluster/ { print }')"
+}
+
+# ---------------------------------------------------------------------------
+# Kubernetes preflight and safety checks, target files, image promotion, the service mesh overlay,
+# and the local cluster manager
+# ---------------------------------------------------------------------------
+# Every test case executes against the fake shims: the fake kubectl, the stateful fake k3d, the fake
+# registry built into the fake container runtime, and the record-only registry client shims. No test
+# case contacts a real cluster, an external registry, or the network. Each test case places its
+# target configuration file inside the temporary fixture directory outside the working tree,
+# matching how an operator stores a target file outside the repository.
+
+## @description  Initializes the Kubernetes fixture directory, the pinned k3s image reference, and
+##               the stub drivers that mutate fake kubectl pod state during workload execution.
+## @return       Populates the Kubernetes test fixtures. Exit 0.
+t_fixtures_k2() {
+  T_K2="$T_WORK/k2"
+  mkdir -p "$T_K2"
+  : >"$T_WORK/forward.pids"
+  T_K3S_PIN="rancher/k3s:v1.37.2-k3s1@sha256:$(printf 'c%.0s' $(seq 1 64))"
+  cat >"$T_WORK/drivers/k8s-restart-wait.sh" <<'DRIVER_EOF'
+#!/usr/bin/env bash
+. "${0%/*}/stub-lib.sh" "$@"
+shift
+# A stub driver. A SIGKILL ends the container of regionserver 0, and the
+# kubelet starts it again at once: its restart count rises, it runs, and its
+# last state holds the exit code 137. Then the driver works on for 30 seconds.
+pods="$PX_FAKE_STATE_DIR/k8s-pods.txt"
+awk -F '|' -v OFS='|' '$1 == "regionserver-0" { $19 = $19 + 1; $16 = 137; $17 = "Error"
+  $18 = "2026-01-03T00:00:07Z" } { print }' "$pods" >"$pods.new" && mv -f "$pods.new" "$pods"
+exec sleep 30
+DRIVER_EOF
+  cat >"$T_WORK/drivers/k8s-unknown-wait.sh" <<'DRIVER_EOF'
+#!/usr/bin/env bash
+. "${0%/*}/stub-lib.sh" "$@"
+shift
+# A stub driver. The node of regionserver 0 stops reporting, so a listing of
+# all pods finds its state unknown, while a read of that instance alone finds
+# it running again with no new restart, and with a last state that holds an
+# exit code 1 from before the run. Then the driver works on for 30 seconds.
+pods="$PX_FAKE_STATE_DIR/k8s-pods.txt"
+awk -F '|' -v OFS='|' '$1 == "regionserver-0" { $16 = 1; $17 = "Error"
+  $18 = "2026-01-02T00:00:00Z" } { print }' "$pods" >"$PX_FAKE_STATE_DIR/k8s-view.txt"
+printf 'role=regionserver\n' >"$PX_FAKE_STATE_DIR/k8s-view-sel"
+awk -F '|' -v OFS='|' '$1 == "regionserver-0" { $8 = "Unknown"; $10 = "False"; $11 = "" }
+  { print }' "$pods" >"$pods.new" && mv -f "$pods.new" "$pods"
+exec sleep 30
+DRIVER_EOF
+  cat >"$T_WORK/drivers/k8s-restart-unreachable.sh" <<'DRIVER_EOF'
+#!/usr/bin/env bash
+. "${0%/*}/stub-lib.sh" "$@"
+shift
+# A stub driver. As k8s-restart-wait.sh, the container of regionserver 0 ends
+# with exit code 137 and runs again. After the next listing of that instance
+# alone, the API server can no longer be reached. Then the driver works on.
+pods="$PX_FAKE_STATE_DIR/k8s-pods.txt"
+awk -F '|' -v OFS='|' '$1 == "regionserver-0" { $19 = $19 + 1; $16 = 137; $17 = "Error"
+  $18 = "2026-01-03T00:00:07Z" } { print }' "$pods" >"$pods.new"
+printf 'role=regionserver\n' >"$PX_FAKE_STATE_DIR/k8s-next-sel"
+printf 'unreachable\n' >"$PX_FAKE_STATE_DIR/k8s-next-flag"
+printf '1\n' >"$PX_FAKE_STATE_DIR/k8s-next-after"
+cp "$pods.new" "$PX_FAKE_STATE_DIR/k8s-next.txt"
+mv -f "$pods.new" "$pods"
+exec sleep 30
+DRIVER_EOF
+  cat >"$T_WORK/drivers/k8s-oom-wait.sh" <<'DRIVER_EOF'
+#!/usr/bin/env bash
+. "${0%/*}/stub-lib.sh" "$@"
+shift
+# A stub driver. An out-of-memory kill ends the container of client 0, a
+# standalone pod: it terminates with the reason OOMKilled. Then the driver
+# works on for 30 seconds.
+pods="$PX_FAKE_STATE_DIR/k8s-pods.txt"
+awk -F '|' -v OFS='|' '$1 == "client-0" { $8 = "Failed"; $10 = "False"; $11 = ""
+  $13 = 137; $14 = "OOMKilled"; $15 = "2026-01-03T00:00:07Z" } { print }' "$pods" \
+  >"$pods.new" && mv -f "$pods.new" "$pods"
+exec sleep 30
+DRIVER_EOF
+  chmod +x "$T_WORK/drivers/k8s-restart-wait.sh" "$T_WORK/drivers/k8s-oom-wait.sh" \
+    "$T_WORK/drivers/k8s-unknown-wait.sh" "$T_WORK/drivers/k8s-restart-unreachable.sh"
+}
+
+## @description  Materializes a target configuration file (name, NAME=VALUE...) in the Kubernetes
+##               fixture directory.
+## @return       Writes the target file path to stdout. Exit 0.
+t_k2_target() {
+  local file="$T_K2/$1.env"
+  shift
+  printf '%s\n' "$@" >"$file"
+  printf '%s\n' "$file"
+}
+
+## @description  Formats a fake kubectl resource quota record (name, resource, hard, used) in the
+##               backend field order, leaving all other quota resource columns empty.
+## @return       Writes the formatted quota line to stdout. Exit 0.
+t_k2_quota() {
+  local key line=$1
+  for key in requests.memory limits.memory memory requests.cpu limits.cpu cpu pods \
+    persistentvolumeclaims requests.storage; do
+    if [ "$key" = "$2" ]; then
+      line="$line|$3|$4"
+    else
+      line="$line||"
+    fi
+  done
+  printf '%s\n' "$line"
+}
+
+## @description  Resets the Kubernetes fixture state to an empty baseline with no pods, namespaces,
+##               state records, or rendered manifests.
+## @return       Clears the Kubernetes test state directories. Exit 0.
+t_k2_reset() {
+  rm -rf "$T_K8S_STATE" "$T_K8S_OUT/state" "$T_K8S_OUT/deploy-k8s"
+  mkdir -p "$T_K8S_STATE"
+}
+
+## @description  Executes scripts/preflight-k8s.sh (NAME=VALUE..., option...) against the fake
+##               kubectl using the k3d config file for its StorageClass and the selftest deployment.
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
+t_pfk() {
+  local envs=()
+  while [ $# -gt 0 ] && [[ $1 =~ ^PX_[A-Z0-9_]*= ]]; do
+    envs+=("$1")
+    shift
+  done
+  t_k8s ${envs[@]+"${envs[@]}"} "$T_BASH" "$PX_HOME/scripts/preflight-k8s.sh" --config \
+    "$PX_HOME/k8s/env/k3d.env" --deployment "$T_K8S_OUT/deploy-k8s/selftest" "$@"
+}
+
+## @description  Executes bin/px-k3d (argument...) against the fake shims on the k3d-px context
+##               using the fixture-pinned k3s image digest.
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
+t_k3d() {
+  t_k8s PX_K8S_CONTEXT=k3d-px "PX_K3S_IMAGE=$T_K3S_PIN" "$T_BASH" "$T_BIN/px-k3d" "$@"
+}
+
+## @description  Counts the existing entries in a directory (directory, glob) that match a glob.
+## @return       Writes the matching entry count to stdout. Exit 0.
+t_k2_count() {
+  local file n=0
+  for file in "$1"/$2; do
+    [ -e "$file" ] && n=$((n + 1))
+  done
+  printf '%s\n' "$n"
+}
+
+## @description  Extracts the status column for a named preflight check row (rows, check).
+## @return       Writes the status to stdout, or an empty line when no row matches. Exit 0.
+t_k2_row() { printf '%s\n' "$1" | awk -F '\t' -v c="$2" '$1 == c { s = $2 } END { print s }'; }
+
+## @description  Flattens each rendered workload YAML document (directory) into a single
+##               pipe-delimited line.
+## @return       Writes the flattened workload document lines to stdout. Exit 0.
+t_k2_workloads() {
+  local file
+  for file in "$1"/manifests/*.yaml "$1"/groups/*/*.yaml; do
+    [ -f "$file" ] && t_k8s_docs "$file"
+  done | grep -E '\|kind: (StatefulSet|Job|Pod)\|'
+}
+
+## @description  Seeds the selftest cluster fixture (state, root) under an alternate context
+##               (context), recording the <context>/px-selftest scope and its state files.
+## @return       Populates the context-scoped cluster state records. Exit 0.
+t_k2_seed_on() {
+  local ctx=$1 state=$2 root=$3
+  t_k8s_seed "$state" "$root"
+  printf '%s/px-selftest\n' "$ctx" >"$root/state/scope-k8s-selftest"
+  rm -f "$root/state/k8s/scope-fake_px-selftest.tsv"
+  printf 'scope\t%s/px-selftest\ndeployment_dir\t%s\nnamespace_owner\tharness\n' "$ctx" \
+    "$T_K1/deploy-selftest" >"$root/state/k8s/scope-${ctx}_px-selftest.tsv"
+}
+
+## @description  Verifies the Kubernetes manifest generator: placement, remote images, requests
+##               table, and service mesh overlay.
+## @return       Records test assertions. Exit 0.
+t_group_k2_render() {
+  local dir on off target sel bad="" doc file line want got digest sums docs
+  printf '# K2: the generator\n'
+  t_k2_reset
+  # Verify that target node selector and toleration placement rules propagate to every rendered pod
+  # specification.
+  sel="$(t_k2_target place PX_K8S_STORAGE_CLASS=fast PX_K8S_NODE_SELECTOR=pool=phoenix \
+    PX_K8S_TOLERATIONS=dedicated=phoenix:NoSchedule)"
+  t_k8s "PX_K8S_TARGET=$sel" "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" --class measurement \
+    --cluster place -e PX_YARN=1 -e PX_SNN=1
+  dir="$T_K8S_OUT/deploy-k8s/place"
+  docs="$(t_k2_workloads "$dir")"
+  while IFS= read -r doc; do
+    [[ $doc == *'nodeSelector:|'*' pool: "phoenix"|'* ]] || bad="$bad selector:${doc:0:60};"
+    [[ $doc == *'tolerations:|'*'- key: "dedicated"|'*'operator: Equal|'*'value: "phoenix"|'* ]] ||
+      bad="$bad toleration:${doc:0:60};"
+  done <<EOF
+$docs
+EOF
+  t_equals target_placement_reaches_every_pod_spec "0 12" "$T_STATUS $(printf '%s\n' "$docs" |
+    grep -c .)$bad"
+  bad=""
+  for file in "$dir"/manifests/2?-*.yaml "$dir"/groups/*/2?-*.yaml; do
+    line="$(sed -n 's/^  serviceName: //p' "$file")"
+    got="$(t_k8s_docs "$file" | grep '|kind: StatefulSet|' | grep -c \
+      'preferredDuringSchedulingIgnoredDuringExecution:|.*topologyKey: kubernetes.io/hostname|')"
+    case "$line" in
+    datanode | regionserver) [ "$got" = 1 ] || bad="$bad $line has no spread;" ;;
+    *) [ "$got" = 0 ] || bad="$bad $line spreads;" ;;
+    esac
+  done
+  t_empty datanodes_and_regionservers_spread_by_host "$bad"
+  t_mgen --class validation --cluster place -e PX_K8S_NODE_SELECTOR=pool --check
+  t_equals bad_node_selector_is_refused "2 yes" "$T_STATUS $(t_flag PX_K8S_NODE_SELECTOR \
+    "$T_STDERR")"
+  t_mgen --class validation --cluster place -e PX_K8S_TOLERATIONS=a=b:Sometimes --check
+  t_equals bad_toleration_is_refused "2 yes" "$T_STATUS $(t_flag PX_K8S_TOLERATIONS \
+    "$T_STDERR")"
+  # Verify that the rendered resource requests summary table accurately reflects the CPU, memory,
+  # and storage requests declared across all generated workload manifests.
+  got="$(for file in "$dir"/manifests/*.yaml "$dir"/groups/*/*.yaml; do
+    awk '/^kind: (StatefulSet|Job|Pod)$/ { k = $2 }
+      /^kind: (Service|Namespace|ConfigMap)$/ { k = "" }
+      k != "" && /^  name: / && n == "" { n = $2 }
+      k == "StatefulSet" && /^  replicas: / { r = $2 }
+      k != "" && /^ *requests:$/ { q = 1; next } q && /cpu:/ { c = $2; sub(/m$/, "", c) }
+      q && /memory:/ { m = $2; sub(/Mi$/, "", m); q = 0 }
+      /^ +storage: / { g = $2; sub(/Gi$/, "", g); s++ }
+      END { if (k != "") print k, n, (r == "" ? 1 : r), c, m, s + 0, g + 0 }' \
+      "$file"
+  done | LC_ALL=C sort)"
+  want="$(grep -v '^#' "$dir/requests.tsv" | tr '\t' ' ' | LC_ALL=C sort)"
+  t_equals k8s_render_requests_match_the_manifests "$want" "$got"
+  # Verify that rendering manifests for a remote registry pins every container image reference to
+  # its promoted digest.
+  digest="sha256:$(printf 'd%.0s' $(seq 1 64))"
+  target="$(t_k2_target remote PX_K8S_STORAGE_CLASS=fast PX_K8S_REGISTRY=reg.example:5000/phx \
+    PX_K8S_PULL_SECRET=regcred)"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" --class validation \
+    --cluster remote -e PX_IMAGE_TAG=phoenix-harness:selftest \
+    -e "PX_K8S_IMAGE_DIGESTS=phoenix-harness:selftest=$digest"
+  dir="$T_K8S_OUT/deploy-k8s/remote"
+  t_equals remote_render_references_bundle_digests \
+    "0 reg.example:5000/phx/phoenix-harness@$digest IfNotPresent" "$T_STATUS $(cat \
+    "$dir"/manifests/*.yaml | sed -n 's/^ *image: "\(.*\)"$/\1/p' | LC_ALL=C sort -u) $(cat \
+    "$dir"/manifests/*.yaml | sed -n 's/^ *imagePullPolicy: //p' | LC_ALL=C sort -u)"
+  docs="$(t_k2_workloads "$dir")"
+  t_equals remote_render_lists_the_pull_secret_on_every_pod "8 8" "$(printf '%s\n' "$docs" |
+    grep -c .) $(printf '%s\n' "$docs" | grep -cE 'imagePullSecrets:\| *- name: regcred\|')"
+  t_shim_log_reset
+  t_k8s_sb sb_image_present "$dir"
+  t_equals k8s_image_check_admits_digest_references "0 $digest no" "$T_STATUS $(printf '%s\n' \
+    "$T_STDOUT" | cut -f2 | LC_ALL=C sort -u) $(t_flag 'get nodes' "$(cat "$T_SHIM_LOG")")"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" --class validation \
+    --cluster nodigest -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals remote_render_without_digests_is_refused "2 yes no" "$T_STATUS $(t_flag \
+    'px-cluster push' "$T_STDERR") $(t_exists "$T_K8S_OUT/deploy-k8s/nodigest")"
+  # Because container runtimes interpret a leading registry path component that lacks a dot, a port
+  # number, or the literal localhost as a Docker Hub namespace, the manifest generator rejects it.
+  want="PX_K8S_IMAGE_DIGESTS=phoenix-harness:selftest=$digest"
+  t_mgen --class validation --cluster hub -e PX_K8S_REGISTRY=apurtell \
+    -e PX_IMAGE_TAG=phoenix-harness:selftest -e "$want"
+  line="$T_STATUS $(t_flag PX_K8S_REGISTRY "$T_STDERR") $(t_exists "$T_K8S_OUT/deploy-k8s/hub")"
+  t_mgen --class validation --cluster hub -e PX_K8S_REGISTRY=localhost:5000/phx \
+    -e PX_IMAGE_TAG=phoenix-harness:selftest -e "$want"
+  t_equals remote_render_refuses_a_registry_without_a_host "2 yes no 0" "$line $T_STATUS"
+  # Verify the Istio service mesh overlay behavior, including namespace injection labels, core
+  # daemon opt-in and opt-out annotations, and job sidecar exclusion.
+  t_mgen --class validation --cluster mesh -e PX_YARN=1 -e PX_SNN=1 --out deploy-k8s/off
+  off="$T_K8S_OUT/deploy-k8s/off"
+  t_mgen --class validation --cluster mesh -e PX_YARN=1 -e PX_SNN=1 -e PX_K8S_MESH=1 \
+    --out deploy-k8s/on
+  on="$T_K8S_OUT/deploy-k8s/on"
+  t_equals mesh_overlay_differs_only_by_label_and_annotations "" "$(diff -r "$off" "$on" |
+    grep '^[<>]' |
+    grep -vE '^> +(istio-injection: "enabled"|annotations:|sidecar\.istio\.io/inject: "false")$')"
+  t_equals mesh_off_render_has_neither "0 1" "$(grep -rc 'istio-injection' "$off" |
+    awk -F: '{ s += $2 } END { print s }') $(grep -rc 'sidecar.istio.io/inject' "$off" |
+    awk -F: '{ s += $2 } END { print s }')"
+  bad=""
+  for line in zookeeper namenode secondarynamenode datanode resourcemanager nodemanager \
+    jobhistory hbase-master regionserver client tooling; do
+    file="$(t_k8s_role_file "$on" "$line")"
+    t_k8s_docs "$file" | grep -E '\|kind: (StatefulSet|Pod)\|' |
+      grep -q 'annotations:| *sidecar.istio.io/inject: "false"|' || bad="$bad $line;"
+  done
+  t_empty mesh_overlay_keeps_core_daemons_out "$bad"
+  t_equals mesh_overlay_labels_the_namespace 1 "$(grep -c '^    istio-injection: "enabled"$' \
+    "$on/manifests/00-namespace.yaml")"
+  t_mgen --class validation --cluster mesh -e PX_YARN=1 -e PX_K8S_MESH=1 -e PX_K8S_MESH_CORE=1 \
+    --out deploy-k8s/core
+  t_equals mesh_overlay_opt_in_injects_core_daemons "10 0" "$(cat \
+    "$T_K8S_OUT"/deploy-k8s/core/manifests/*.yaml "$T_K8S_OUT"/deploy-k8s/core/groups/*/*.yaml |
+    grep -c 'sidecar.istio.io/inject: "true"') $(cat \
+    "$T_K8S_OUT"/deploy-k8s/core/manifests/2*.yaml \
+    "$T_K8S_OUT"/deploy-k8s/core/groups/*/*.yaml "$T_K8S_OUT"/deploy-k8s/core/manifests/4*.yaml |
+    grep -c 'sidecar.istio.io/inject: "false"')"
+  bad=""
+  for file in "$off/manifests/30-setup.yaml" "$on/manifests/30-setup.yaml" \
+    "$T_K8S_OUT/deploy-k8s/core/manifests/30-setup.yaml"; do
+    t_k8s_docs "$file" | grep '|kind: Job|' |
+      grep -q '|    metadata:|      annotations:|        sidecar.istio.io/inject: "false"|' ||
+      bad="$bad ${file#"$T_K8S_OUT"/};"
+  done
+  t_empty every_job_opts_out_of_the_sidecar "$bad"
+  t_mgen --class measurement --cluster flat
+  t_equals measurement_render_is_flat_by_default "0 0 1" "$T_STATUS $(cat \
+    "$T_K8S_OUT"/deploy-k8s/flat/manifests/*.yaml | grep -c 'istio-injection') $(cat \
+    "$T_K8S_OUT"/deploy-k8s/flat/manifests/*.yaml | grep -c 'sidecar.istio.io/inject')"
+  target="$(t_k2_target meshed PX_K8S_STORAGE_CLASS=fast PX_K8S_MESH=1)"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" --class validation \
+    --cluster meshed
+  t_equals validation_render_with_mesh_carries_the_overlay "0 1 8" "$T_STATUS $(cat \
+    "$T_K8S_OUT"/deploy-k8s/meshed/manifests/*.yaml | grep -c 'istio-injection: "enabled"')\
+ $(cat "$T_K8S_OUT"/deploy-k8s/meshed/manifests/*.yaml | grep -c 'sidecar.istio.io/inject')"
+  # Verify that rendering manifests across two distinct target files and both run classes applies
+  # each target's configuration and class sizing without modifying the source templates.
+  sums="$(cd "$PX_HOME/k8s" && cat templates/*.tmpl overlays/mesh/*.tmpl | cksum)"
+  t_k2_target ta PX_K8S_STORAGE_CLASS=class-a PX_K8S_NODE_SELECTOR=pool=a >/dev/null
+  t_k2_target tb PX_K8S_STORAGE_CLASS=class-b PX_K8S_TOLERATIONS=spot:NoSchedule >/dev/null
+  bad=""
+  for target in ta tb; do
+    for line in validation measurement; do
+      t_k8s "PX_K8S_TARGET=$T_K2/$target.env" "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" \
+        --class "$line" --cluster "$target-$line"
+      dir="$T_K8S_OUT/deploy-k8s/$target-$line"
+      [ "$T_STATUS" = 0 ] || bad="$bad $target-$line exit $T_STATUS;"
+      grep -q "storageClassName: class-${target#t}$" "$(t_k8s_role_file "$dir" zookeeper)" ||
+        bad="$bad $target-$line storage;"
+      case "$target" in
+      ta) grep -q 'pool: "a"' "$dir/manifests/28-regionserver.yaml" || bad="$bad ta selector;" ;;
+      tb) grep -q 'key: "spot"' "$dir/manifests/28-regionserver.yaml" || bad="$bad tb tol;" ;;
+      esac
+      # Because both run classes share a single sizing table, verify that each rendered deployment
+      # records its selected class and applies the RegionServer memory limit from its class file.
+      [ "$(t_env_value "$dir/topology.env" PX_RUN_CLASS)" = "$line" ] &&
+        [ "$(sed -n 's/^ *memory: //p' "$dir/manifests/28-regionserver.yaml" | sed -n 1p)" = \
+          "$(sed -n 's/^PX_RS_MEM_MIB=//p' "$PX_HOME/docker/env/class-$line.env")Mi" ] ||
+        bad="$bad $target-$line class sizing;"
+    done
+  done
+  t_empty two_targets_and_two_classes_render_as_configured "$bad"
+  t_equals renders_leave_the_templates_unchanged "$sums" \
+    "$(cd "$PX_HOME/k8s" && cat templates/*.tmpl overlays/mesh/*.tmpl | cksum)"
+}
+
+## @description  Verifies target file loading, precedence, and validation in the configuration
+##               loader.
+## @return       Records test assertions. Exit 0.
+t_group_k2_target() {
+  local target dated calls dir bad="" key run
+  printf '# K2: target files\n'
+  t_k2_reset
+  target="$(t_k2_target all PX_K8S_CONTEXT=tgt-ctx PX_CLUSTER_ID=tc PX_PROJECT_PREFIX=tgt \
+    PX_K8S_STORAGE_CLASS=fast-ssd PX_K8S_REGISTRY=reg.example/phx PX_K8S_PULL_SECRET=regcred \
+    PX_K8S_NODE_SELECTOR=pool=phx PX_K8S_TOLERATIONS=dedicated=phx:NoSchedule \
+    PX_K8S_MESH=1 PX_K8S_DEDICATED_NODES=1)"
+  printf 'storageclass-placeholder\nfast-ssd\n' >"$T_K8S_STATE/k8s-storageclasses.txt"
+  printf 'regcred\n' >"$T_K8S_STATE/k8s-secrets.txt"
+  printf 'n1|33554432Ki|8||pool=phx\n' >"$T_K8S_STATE/k8s-nodes.txt"
+  t_k8s PX_K8S_CONTEXT= PX_CLUSTER_ID= "PX_K8S_TARGET=$target" "$T_BASH" \
+    "$PX_HOME/k8s/manifests.gen.sh" --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest \
+    -e "PX_K8S_IMAGE_DIGESTS=phoenix-harness:selftest=$T_K8S_IMAGE_ID"
+  dir="$T_K8S_OUT/deploy-k8s/tc"
+  t_shim_log_reset
+  t_k8s PX_K8S_CONTEXT= PX_CLUSTER_ID= "PX_K8S_TARGET=$target" "$T_BASH" \
+    "$PX_HOME/scripts/preflight-k8s.sh" --deployment "$dir" --phase fast
+  calls="$(cat "$T_SHIM_LOG")"
+  for key in "--context tgt-ctx --namespace tgt-tc" 'get storageclass fast-ssd' \
+    'get secret regcred' 'get nodes -l pool=phx' 'get mutatingwebhookconfigurations'; do
+    [[ $calls == *"$key"* ]] || bad="$bad call [$key];"
+  done
+  for key in 'namespace: tgt-tc' "image: \"reg.example/phx/phoenix-harness@$T_K8S_IMAGE_ID\"" \
+    '- name: regcred' 'storageClassName: fast-ssd' 'pool: "phx"' 'key: "dedicated"' \
+    'istio-injection: "enabled"'; do
+    grep -rqF -- "$key" "$dir/manifests" || bad="$bad render [$key];"
+  done
+  dated="$(t_k2_target dedicated PX_K8S_DEDICATED_NODES=1)"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "PX_K8S_TARGET=$dated" "$T_BASH" "$T_BIN/px-run" --backend k8s --class measurement \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  [ "$(t_manifest "$run" /quiet_host/state)" = dedicated ] || bad="$bad quiet state;"
+  t_equals target_settings_reach_the_render_and_calls "0" "$T_STATUS$bad"
+  t_k8s "PX_K8S_TARGET=$PX_HOME/k8s/env/k3d.env" "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" \
+    --class validation --cluster intree
+  t_equals target_inside_the_repository_is_refused "2 yes no" "$T_STATUS $(t_flag \
+    'outside the repository' "$T_STDERR") $(t_exists "$T_K8S_OUT/deploy-k8s/intree")"
+  t_k8s "PX_K8S_TARGET=$T_K2/absent.env" "$T_BASH" "$T_BIN/px-cluster" --backend k8s config
+  t_equals absent_target_is_refused "6 yes" "$T_STATUS $(t_flag 'target file' "$T_STDERR")"
+  printf 'PX_K8S_TARGET=%s\n' "$target" >"$T_K2/local.env"
+  t_k8s "PX_LOCAL_ENV=$T_K2/local.env" "$T_BASH" "$T_BIN/px-cluster" --backend k8s config
+  t_equals target_named_in_local_env_is_refused "2 yes" "$T_STATUS $(t_flag \
+    'after the target stage' "$T_STDERR")"
+  t_k8s PX_K8S_CONTEXT= "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" --backend k8s \
+    config
+  t_equals target_values_carry_the_target_origin "0 tgt-ctx target" "$T_STATUS $(printf '%s\n' \
+    "$T_STDOUT" | awk -F '\t' '$1 == "PX_K8S_CONTEXT" { print $2, $3 }')"
+  bad=""
+  for key in PX_K8S_TARGET PX_K8S_CONTEXT PX_CLUSTER_ID PX_PROJECT_PREFIX PX_K8S_STORAGE_CLASS \
+    PX_K8S_REGISTRY PX_K8S_PULL_SECRET PX_K8S_NODE_SELECTOR PX_K8S_TOLERATIONS \
+    PX_K8S_DEDICATED_NODES PX_K8S_MESH PX_K8S_MESH_CORE; do
+    grep -q "^| \`$key\` |" "$PX_HOME/docs/backends.md" || bad="$bad $key"
+  done
+  t_empty backends_md_lists_every_target_key "$bad"
+  t_equals k8s_env_holds_two_files "k3d.env k8s.env" "$(for key in "$PX_HOME"/k8s/env/*; do
+    printf '%s ' "${key##*/}"; done | sed 's/ $//')"
+}
+
+## @description  Verifies scripts/preflight-k8s.sh checks and operator-prepared namespace handling.
+## @return       Records test assertions. Exit 0.
+t_group_k2_preflight() {
+  local total budget mib bad="" calls pin
+  printf '# K2: the Kubernetes preflight\n'
+  t_k2_reset
+  t_mgen --class validation --cluster selftest
+  t_shim_log_reset
+  t_pfk
+  t_equals k8s_preflight_passes_when_all_fit "0 ok ok ok ok ok" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" memory_fit) $(t_k2_row "$T_STDOUT" pod_fit) $(t_k2_row "$T_STDOUT" cpu_fit)\
+ $(t_k2_row "$T_STDOUT" deployment_absent) $(t_k2_row "$T_STDOUT" storage_class)"
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals remote_preflight_asks_no_engine "no no" "$(t_flag 'info --format' "$calls")\
+ $(t_flag 'k3d ' "$calls")"
+  t_empty k8s_preflight_applies_nothing "$(grep -E -- '--namespace [^ ]+ (apply|create|delete) ' \
+    "$T_SHIM_LOG")"
+  # Verify each individual Kubernetes preflight failure condition in isolation.
+  printf 'v1.27.9\n' >"$T_K8S_STATE/server-version"
+  t_pfk
+  t_equals k8s_preflight_refuses_an_old_api "3 fail yes" "$T_STATUS $(t_k2_row "$T_STDOUT" \
+    engine_version) $(t_flag 'floor 1.28' "$T_STDOUT")"
+  rm -f "$T_K8S_STATE/server-version"
+  printf 'n1|4Gi|8||\n' >"$T_K8S_STATE/k8s-nodes.txt"
+  t_pfk
+  t_equals k8s_preflight_refuses_short_allocatable_memory "3 fail yes yes" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" memory_fit) $(t_flag 'against 4096 MiB (4.00 GiB): the memory requests' \
+    "$T_STDOUT") $(t_flag 'regionserver: 3 x 2560 MiB' "$T_STDERR")"
+  printf 'n%s|2048Mi|8||\n' 1 2 3 4 5 6 7 8 9 >"$T_K8S_STATE/k8s-nodes.txt"
+  t_pfk
+  t_equals k8s_preflight_refuses_a_pod_larger_than_any_node "3 ok fail" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" memory_fit) $(t_k2_row "$T_STDOUT" pod_fit)"
+  printf 'n1|33554432Ki|1||\n' >"$T_K8S_STATE/k8s-nodes.txt"
+  t_pfk
+  t_equals k8s_preflight_refuses_short_allocatable_cpu "3 fail" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" cpu_fit)"
+  printf 'n1|33554432Ki|8||pool=phx\nn2|33554432Ki|8||\n' >"$T_K8S_STATE/k8s-nodes.txt"
+  t_shim_log_reset
+  t_pfk PX_K8S_NODE_SELECTOR=pool=phx
+  t_equals k8s_preflight_counts_only_selected_nodes "0 yes yes" "$T_STATUS $(t_flag \
+    '34359738368 bytes allocatable' "$T_STDOUT") $(t_flag 'get nodes -l pool=phx' \
+    "$(cat "$T_SHIM_LOG")")"
+  rm -f "$T_K8S_STATE/k8s-nodes.txt"
+  t_k2_quota q1 requests.memory 20Gi 19Gi >"$T_K8S_STATE/k8s-quotas.txt"
+  t_pfk
+  t_equals k8s_preflight_refuses_an_exhausted_quota "3 fail yes" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" quota_fit:memory) $(t_flag 'quota q1 requests.memory' "$T_STDOUT")"
+  t_pfk --phase memory
+  t_equals k8s_memory_recheck_compares_with_the_hard_quota "0 ok" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" quota_fit:memory)"
+  t_k2_quota q2 pods 4 0 >"$T_K8S_STATE/k8s-quotas.txt"
+  t_pfk
+  t_equals k8s_preflight_refuses_a_pod_quota "3 fail" "$T_STATUS $(t_k2_row "$T_STDOUT" \
+    quota_fit:pods)"
+  rm -f "$T_K8S_STATE/k8s-quotas.txt"
+  printf 'other\n' >"$T_K8S_STATE/k8s-storageclasses.txt"
+  t_pfk
+  t_equals k8s_preflight_refuses_a_missing_storage_class "3 fail" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" storage_class)"
+  rm -f "$T_K8S_STATE/k8s-storageclasses.txt"
+  # Verify the minimum version floors for the kubectl client and k3d, confirming that failure
+  # diagnostics report both the detected version and the required floor.
+  printf 'v1.27.0\n' >"$T_K8S_STATE/client-version"
+  t_pfk
+  t_equals k8s_preflight_refuses_an_old_kubectl "3 fail yes yes" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" client_version) $(t_flag v1.27.0 "$T_STDOUT") $(t_flag 1.28 "$T_STDOUT")"
+  rm -f "$T_K8S_STATE/client-version"
+  pin="$(grep -cE '^PX_K3S_IMAGE=rancher/k3s:[^@]+@sha256:[0-9a-f]{64}$' \
+    "$PX_HOME/docker/versions.env")"
+  t_equals versions_env_pins_k3s_and_tool_floors "1 1.28 5.0" "$pin $(sed -n \
+    's/^PX_KUBECTL_MIN_VERSION=//p' "$PX_HOME/docker/versions.env") $(sed -n \
+    's/^PX_K3D_MIN_VERSION=//p' "$PX_HOME/docker/versions.env")"
+  # Verify that preflight rejects the target when another harness deployment exists on the cluster
+  # or within the target namespace, but admits an existing namespace prepared by the operator.
+  printf 'px-other|other\n' >"$T_K8S_STATE/k8s-namespaces.txt"
+  t_shim_log_reset
+  t_pfk
+  t_equals k8s_preflight_refuses_another_harness_namespace "3 fail yes no" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" deployment_absent) $(t_flag px-other "$T_STDOUT") $(t_flag ' apply ' \
+    "$(cat "$T_SHIM_LOG")")"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_pfk
+  t_equals k8s_preflight_refuses_a_deployment_in_its_namespace "3 fail yes" "$T_STATUS \
+$(t_k2_row "$T_STDOUT" deployment_absent) $(t_flag 'holds a harness deployment' "$T_STDOUT")"
+  t_k2_reset
+  t_mgen --class validation --cluster selftest
+  printf 'px-selftest|selftest\n' >"$T_K8S_STATE/k8s-namespaces.txt"
+  printf 'regcred\n' >"$T_K8S_STATE/k8s-secrets.txt"
+  t_pfk PX_K8S_PULL_SECRET=regcred
+  t_equals k8s_preflight_admits_a_prepared_namespace "0 ok yes ok" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" deployment_absent) $(t_flag 'the operator prepared it' "$T_STDOUT") $(t_k2_row \
+    "$T_STDOUT" pull_secret)"
+  t_pfk PX_K8S_PULL_SECRET=other
+  t_equals k8s_preflight_refuses_an_absent_pull_secret "3 fail yes" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" pull_secret) $(t_flag 'prepare the namespace with the secret' "$T_STDOUT")"
+  # Verify that a deployment rendered with PX_K8S_MESH=1 requires the default-revision Istio
+  # sidecar injector (which acts on the istio-injection label) so a result bundle never claims a
+  # service mesh that was absent during the run. The rendered namespace label (rather than
+  # PX_K8S_MESH in the preflight environment) determines whether this check runs.
+  t_shim_log_reset
+  t_pfk PX_K8S_MESH=1
+  t_equals k8s_flat_preflight_asks_no_webhook "0 no no" "$T_STATUS $(t_flag mesh_injector \
+    "$T_STDOUT") $(t_flag mutatingwebhookconfigurations "$(cat "$T_SHIM_LOG")")"
+  t_mgen --class validation --cluster selftest -e PX_K8S_MESH=1
+  t_pfk
+  t_equals k8s_preflight_refuses_a_mesh_without_an_injector "3 fail yes" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" mesh_injector) $(t_flag 'install the mesh, or drop PX_K8S_MESH=1' "$T_STDOUT")"
+  printf '%s.sidecar-injector.istio.io\n' rev.namespace rev.object object \
+    >"$T_K8S_STATE/k8s-webhooks.txt"
+  t_pfk
+  bad="$T_STATUS $(t_k2_row "$T_STDOUT" mesh_injector)"
+  printf 'namespace.sidecar-injector.istio.io\n' >>"$T_K8S_STATE/k8s-webhooks.txt"
+  t_pfk
+  t_equals k8s_preflight_admits_only_the_default_injector "3 fail 0 ok yes" "$bad $T_STATUS\
+ $(t_k2_row "$T_STDOUT" mesh_injector) $(t_flag 'injector namespace.sidecar-injector.istio.io' \
+    "$T_STDOUT")"
+  : >"$T_K8S_STATE/webhooks-forbidden"
+  t_pfk
+  t_equals k8s_preflight_refuses_a_mesh_it_cannot_list "3 fail yes" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" mesh_injector) $(t_flag 'grant the list, or drop PX_K8S_MESH=1' "$T_STDOUT")"
+  rm -f "$T_K8S_STATE/webhooks-forbidden" "$T_K8S_STATE/k8s-webhooks.txt"
+  t_mgen --class validation --cluster selftest
+  t_k8s_sb sb_scope_create selftest
+  t_shim_log_reset
+  t_k8s_sb sb_scope_delete fake/px-selftest
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_operator_namespace_stays_at_teardown "0 yes no px-selftest|selftest regcred" \
+    "$T_STATUS $(t_flag 'delete configmaps,services -l px.harness.cluster=selftest' "$calls")\
+ $(t_flag 'delete namespace' "$calls") $(cat "$T_K8S_STATE/k8s-namespaces.txt") $(cat \
+    "$T_K8S_STATE/k8s-secrets.txt")"
+  # Because the cluster label alone does not indicate whether the harness or an operator created the
+  # namespace, running teardown on a host that lacks the provisioning state record preserves an
+  # operator-prepared namespace.
+  t_k2_reset
+  printf 'px-selftest|selftest\n' >"$T_K8S_STATE/k8s-namespaces.txt"
+  printf 'regcred\n' >"$T_K8S_STATE/k8s-secrets.txt"
+  t_shim_log_reset
+  t_k8s PX_SCOPE_ID=fake/px-selftest "$T_BASH" "$T_BIN/px-cluster" --backend k8s \
+    --cluster selftest down
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_down_without_a_record_keeps_a_prepared_namespace \
+    "0 yes no px-selftest|selftest regcred" "$T_STATUS $(t_flag \
+    'delete configmaps,services -l px.harness.cluster=selftest' "$calls") $(t_flag \
+    'delete namespace' "$calls") $(cat "$T_K8S_STATE/k8s-namespaces.txt") $(cat \
+    "$T_K8S_STATE/k8s-secrets.txt")"
+  # Provisioning a mesh-enabled deployment into an operator-prepared namespace skips applying the
+  # Namespace manifest so that existing operator labels on the namespace remain untouched.
+  t_k2_reset
+  t_mgen --class validation --cluster selftest -e PX_K8S_MESH=1
+  printf 'px-selftest|selftest\n' >"$T_K8S_STATE/k8s-namespaces.txt"
+  t_k8s_sb sb_scope_create selftest
+  t_shim_log_reset
+  t_k8s_sb sb_provision fake/px-selftest "$T_K8S_OUT/deploy-k8s/selftest" 30
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_prepared_namespace_gets_no_namespace_apply "0 no yes px-selftest|selftest" \
+    "$T_STATUS $(t_flag '00-namespace.yaml' "$calls") $(t_flag '10-env.yaml' "$calls") $(cat \
+    "$T_K8S_STATE/k8s-namespaces.txt")"
+  t_k8s_sb sb_scope_delete fake/px-selftest
+  t_k2_reset
+  t_k8s_sb sb_scope_create selftest
+  t_equals k8s_harness_namespace_is_recorded_as_its_own "0 harness" "$T_STATUS $(sed -n \
+    's/^namespace_owner\t//p' "$T_K8S_OUT/state/k8s/scope-fake_px-selftest.tsv")"
+  # Verify local k3d cluster memory preflight accounting, which subtracts both the host memory
+  # headroom and the k3s control-plane allowance from the container engine's total memory.
+  t_k2_reset
+  t_mgen --class validation --cluster selftest
+  t_shim_log_reset
+  t_pfk PX_K8S_CONTEXT=k3d-px
+  t_equals k3d_context_that_px_k3d_did_not_create_is_refused "3 fail yes no" "$T_STATUS \
+$(t_k2_row "$T_STDOUT" k3d_cluster) $(t_flag 'px-k3d create' "$T_STDOUT") $(t_flag 'k3d ' \
+    "$(cat "$T_SHIM_LOG")")"
+  mkdir -p "$T_K8S_OUT/state/px-k3d"
+  printf 'scope\tk3d-px\n' >"$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv"
+  mib="$(sed -n 's/^PX_K3S_ALLOWANCE_MIB=//p' "$PX_HOME/k8s/env/k3d.env")"
+  total=$(($(awk -F '\t' '!/^#/ && NF { s += $3 * $5 } END { print s }' \
+    "$T_K8S_OUT/deploy-k8s/selftest/requests.tsv") * 1048576))
+  budget=$((total + 4294967296 + mib * 1048576))
+  printf '%s\n' "$((budget - 1048576))" >"$T_K8S_STATE/mem-total"
+  t_shim_log_reset
+  t_pfk PX_K8S_CONTEXT=k3d-px
+  bad="$T_STATUS $(t_k2_row "$T_STDOUT" k3d_memory_fit) $(t_flag "allowance $mib MiB" \
+    "$T_STDOUT") $(t_flag 'info --format {{.MemTotal}}' "$(cat "$T_SHIM_LOG")")"
+  printf '%s\n' "$((budget + 1048576))" >"$T_K8S_STATE/mem-total"
+  t_pfk PX_K8S_CONTEXT=k3d-px
+  t_equals k3d_preflight_subtracts_headroom_and_allowance "3 fail yes yes 0 ok ok ok" \
+    "$bad $T_STATUS $(t_k2_row "$T_STDOUT" k3d_memory_fit) $(t_k2_row "$T_STDOUT" k3d_binary)\
+ $(t_k2_row "$T_STDOUT" k3d_version)"
+  # Verify that the measurement sizing table with a one-agent Distributed Pherf tier configured via
+  # env/override-groups-24g.env fits within the k3d memory budget on the 24001 MiB reference engine
+  # with 449 MiB to spare, and that expanding a role beyond that margin causes the memory fit check
+  # to fail.
+  t_mgen --class measurement --cluster selftest --config "$T_ENVD/override-groups-24g.env" \
+    -e PX_PHERF=1 -e PX_PHERF_AGENT_COUNT=1
+  printf '25167863808\n' >"$T_K8S_STATE/mem-total"
+  t_pfk PX_K8S_CONTEXT=k3d-px
+  bad="$T_STATUS $(t_k2_row "$T_STDOUT" k3d_memory_fit) $(t_flag \
+    '17152 MiB (16.75 GiB) against 17601 MiB (17.19 GiB)' "$T_STDOUT")"
+  t_mgen --class measurement --cluster selftest --config "$T_ENVD/override-groups-24g.env" \
+    -e PX_PHERF=1 -e PX_PHERF_AGENT_COUNT=1 -e PX_PHERF_CONTROLLER_MEM_MIB=1536
+  t_pfk PX_K8S_CONTEXT=k3d-px
+  t_equals measurement_tier_fits_the_k3d_budget "0 ok yes 3 fail" \
+    "$bad $T_STATUS $(t_k2_row "$T_STDOUT" k3d_memory_fit)"
+  t_mgen --class validation --cluster selftest
+  t_k8s PX_K8S_CONTEXT=k3d-px PX_K8S_STORAGE_CLASS=local-path "$T_BASH" \
+    "$PX_HOME/scripts/preflight-k8s.sh" -e PX_K3S_ALLOWANCE_MIB= \
+    --deployment "$T_K8S_OUT/deploy-k8s/selftest"
+  t_equals k3d_preflight_needs_the_allowance "2 yes" "$T_STATUS $(t_flag PX_K3S_ALLOWANCE_MIB \
+    "$T_STDERR")"
+  printf 'v4.4.8\n' >"$T_K8S_STATE/k3d-version"
+  t_pfk PX_K8S_CONTEXT=k3d-px
+  t_equals k3d_preflight_refuses_an_old_k3d "3 fail yes yes" "$T_STATUS $(t_k2_row "$T_STDOUT" \
+    k3d_version) $(t_flag v4.4.8 "$T_STDOUT") $(t_flag 'floor 5.0' "$T_STDOUT")"
+  rm -f "$T_K8S_STATE/k3d-version" "$T_K8S_STATE/mem-total"
+  # Verify that attempting to bring up a deployment on a kubeconfig context that does not exist
+  # fails cleanly without creating a cluster.
+  t_k2_reset
+  t_mgen --class validation --cluster selftest
+  printf 'other\n' >"$T_K8S_STATE/k8s-contexts.txt"
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --config "$PX_HOME/k8s/env/k3d.env" \
+    --cluster selftest up \
+    "$T_K8S_OUT/deploy-k8s/selftest"
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_up_on_a_missing_context_creates_no_cluster "yes no no no" "$([ "$T_STATUS" != 0 ] &&
+    echo yes || echo no) $(t_flag 'k3d ' "$calls") $(t_flag ' apply ' "$calls") $(t_exists \
+    "$T_K8S_OUT/state/scope-k8s-selftest")"
+  rm -f "$T_K8S_STATE/k8s-contexts.txt"
+  # Verify that cluster bring-up executes preflight checks before applying any manifests: a
+  # preflight rejection applies nothing, whereas a passing preflight proceeds to provision the
+  # cluster.
+  printf 'other\n' >"$T_K8S_STATE/k8s-storageclasses.txt"
+  printf 'docker.io/library/%s\n' "$(sed -n 's/^ *image: "\(.*\)"$/\1/p' \
+    "$T_K8S_OUT/deploy-k8s/selftest/manifests/28-regionserver.yaml")" >"$T_K8S_STATE/k8s-images"
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --config "$PX_HOME/k8s/env/k3d.env" \
+    --cluster selftest up \
+    "$T_K8S_OUT/deploy-k8s/selftest"
+  bad="$T_STATUS $(t_flag ' apply ' "$(cat "$T_SHIM_LOG")") $(t_flag storage_class "$T_STDERR")"
+  rm -f "$T_K8S_STATE/k8s-storageclasses.txt"
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --config "$PX_HOME/k8s/env/k3d.env" \
+    --cluster selftest up \
+    "$T_K8S_OUT/deploy-k8s/selftest"
+  t_equals k8s_up_runs_preflight_before_any_apply "3 no yes 0 yes" "$bad $T_STATUS $(awk '
+    / version -o json$/ && !v { v = NR } / apply -f / && !a { a = NR }
+    END { print (v && a > v) ? "yes" : "no" }' "$T_SHIM_LOG")"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down
+  # Verify that both up DIR and up -n DIR reject a deployment rendered with PX_K8S_MESH=1 on a
+  # target cluster lacking a sidecar injector even when -e PX_K8S_MESH=1 is not passed at bring-up,
+  # and that passing -e PX_K8S_MESH=1 when bringing up a flat deployment checks for no injector.
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --config "$PX_HOME/k8s/env/k3d.env" \
+    --cluster selftest --class validation -e PX_K8S_MESH=1 render --out deploy-k8s/meshed
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --config "$PX_HOME/k8s/env/k3d.env" \
+    --cluster selftest up -n "$T_K8S_OUT/deploy-k8s/meshed"
+  bad="$T_STATUS $(t_k2_row "$T_STDOUT" mesh_injector)"
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --config "$PX_HOME/k8s/env/k3d.env" \
+    --cluster selftest up "$T_K8S_OUT/deploy-k8s/meshed"
+  bad="$bad $T_STATUS $(t_flag ' apply ' "$(cat "$T_SHIM_LOG")") $(t_flag 'drop PX_K8S_MESH=1' \
+    "$T_STDERR") $(t_exists "$T_K8S_OUT/deploy-k8s/meshed/preflight.tsv")"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --config "$PX_HOME/k8s/env/k3d.env" \
+    --cluster selftest up -n -e PX_K8S_MESH=1 "$T_K8S_OUT/deploy-k8s/selftest"
+  t_equals k8s_up_refuses_a_mesh_without_an_injector "3 fail 3 no yes no 0 no" "$bad $T_STATUS\
+ $(t_flag mesh_injector "$T_STDOUT")"
+  # Verify that a live cluster bring-up persists its preflight rows in the deployment directory for
+  # px-run to read while still emitting those rows to stderr for the operator.
+  printf 'namespace.sidecar-injector.istio.io\n' >"$T_K8S_STATE/k8s-webhooks.txt"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --config "$PX_HOME/k8s/env/k3d.env" \
+    --cluster selftest up "$T_K8S_OUT/deploy-k8s/meshed" --no-wait
+  t_equals k8s_up_keeps_its_preflight_rows "0 ok yes" "$T_STATUS $(t_k2_row "$(cat \
+    "$T_K8S_OUT/deploy-k8s/meshed/preflight.tsv" 2>/dev/null)" mesh_injector) $(t_flag \
+    "mesh_injector${PX_TAB}ok" "$T_STDERR")"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down
+  rm -f "$T_K8S_STATE/k8s-webhooks.txt"
+}
+
+## @description  Verifies on-demand loopback port-forward tunnels for Kubernetes service endpoints.
+## @return       Records test assertions. Exit 0.
+t_group_k2_tunnels() {
+  local row pid first again record stale
+  printf '# K2: loopback tunnels\n'
+  t_k8s_provision -e PX_RS_COUNT=3
+  t_empty k8s_no_tunnel_before_a_request "$(grep 'port-forward' "$T_SHIM_LOG")"
+  t_shim_log_reset
+  t_k8s_sb sb_endpoint fake/px-selftest regionserver 2 rpc
+  first=$T_STDOUT
+  t_equals k8s_endpoint_opens_a_loopback_tunnel "0 127.0.0.1 yes" "$T_STATUS $(printf '%s\n' \
+    "$first" | cut -f1) $(t_flag 'port-forward --address 127.0.0.1 pod/regionserver-2 :16020' \
+    "$(cat "$T_SHIM_LOG")")"
+  record="$T_K8S_OUT/state/k8s/tunnel-fake_px-selftest_regionserver_2_rpc.tsv"
+  pid="$(cut -f1 "$record" 2>/dev/null)"
+  t_shim_log_reset
+  t_k8s_sb sb_endpoint fake/px-selftest regionserver 2 rpc
+  again=$T_STDOUT
+  t_equals k8s_endpoint_reuses_a_live_tunnel "0 yes no" "$T_STATUS $([ "$again" = "$first" ] &&
+    echo yes || echo no) $(t_flag port-forward "$(cat "$T_SHIM_LOG")")"
+  # After a host reboot, the PID stored in a tunnel state record may have been recycled for an
+  # unrelated process; the backend must recognize that the PID is not an active tunnel and open a
+  # new port-forward tunnel.
+  [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+  sleep 60 &
+  stale=$!
+  awk -F '\t' -v p="$stale" 'BEGIN { OFS = FS } { $1 = p; print }' "$record" >"$record.new" &&
+    mv -f "$record.new" "$record"
+  t_shim_log_reset
+  t_k8s_sb sb_endpoint fake/px-selftest regionserver 2 rpc
+  t_equals k8s_endpoint_replaces_a_record_whose_pid_is_no_tunnel "0 yes yes run" "$T_STATUS\
+ $(t_flag port-forward "$(cat "$T_SHIM_LOG")") $([ "$T_STDOUT" != "$first" ] && echo yes ||
+    echo no) $(t_proc_state "$stale")"
+  kill "$stale" 2>/dev/null || true
+  wait "$stale" 2>/dev/null || true
+  pid="$(cut -f1 "$record" 2>/dev/null)"
+  : >"$T_K8S_STATE/k8s-forward.log"
+  t_k8s_sb sb_endpoint fake/px-selftest regionserver 0 rpc
+  t_equals k8s_tunnels_share_the_base_port "0 yes" "$T_STATUS $(t_flag \
+    'pod/regionserver-0 :16020' "$(cat "$T_SHIM_LOG")")"
+  t_k8s_sb sb_endpoint_release fake/px-selftest regionserver 2 rpc
+  t_equals k8s_endpoint_release_stops_the_tunnel "0 gone no yes" "$T_STATUS $(t_proc_state \
+    "${pid:-0}") $(t_exists "$record") $(t_flag 'ended pod/regionserver-2' \
+    "$(cat "$T_K8S_STATE/k8s-forward.log" 2>/dev/null)")"
+  t_k8s_sb sb_endpoint fake/px-selftest client 0 rpc
+  t_equals k8s_endpoint_of_a_role_without_a_service_is_6 6 "$T_STATUS"
+  # Verify that the CLI endpoint command returns immediately while the background tunnel process
+  # continues running until explicitly released.
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest endpoint regionserver 1 \
+    rpc
+  row=$T_STDOUT
+  record="$T_K8S_OUT/state/k8s/tunnel-fake_px-selftest_regionserver_1_rpc.tsv"
+  pid="$(cut -f1 "$record" 2>/dev/null)"
+  first="$T_STATUS $(printf '%s\n' "$row" | cut -f1) $(t_proc_state "${pid:-0}")"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest endpoint regionserver 1 \
+    rpc --release
+  t_equals px_cluster_endpoint_opens_and_releases_a_tunnel "0 127.0.0.1 run 0 gone" \
+    "$first $T_STATUS $(t_proc_state "${pid:-0}")"
+  pid="$(cut -f1 "$T_K8S_OUT/state/k8s/tunnel-fake_px-selftest_regionserver_0_rpc.tsv" \
+    2>/dev/null)"
+  t_k8s_sb sb_endpoint fake/px-selftest regionserver 2 rpc
+  row="$(cut -f1 "$T_K8S_OUT/state/k8s/tunnel-fake_px-selftest_regionserver_2_rpc.tsv" \
+    2>/dev/null)"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down
+  t_equals k8s_teardown_stops_every_tunnel "0 gone gone" "$T_STATUS $(t_proc_state "${pid:-0}")\
+ $(t_proc_state "${row:-0}")"
+  t_empty k8s_every_port_forward_binds_loopback "$(grep ' port-forward ' "$T_K1/calls.log" |
+    grep -v ' port-forward --address 127.0.0.1 pod/')"
+}
+
+## @description  Verifies unplanned restart and out-of-memory detection, post-run cluster checks,
+##               and the kubernetes manifest section for Kubernetes runs.
+## @return       Records test assertions. Exit 0.
+t_group_k2_evidence() {
+  local run copy dir record calls key line bad=""
+  printf '# K2: restart, termination and out-of-memory evidence\n'
+  # Verify that an unplanned container restart or an out-of-memory container termination aborts the
+  # run with exit status 3.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/k8s-restart-wait.sh"
+  run="$(t_bundle)"
+  t_equals k8s_run_aborts_on_a_rising_restart_count "3 true regionserver 0" \
+    "$T_STATUS $(t_manifest \
+    "$run" /anomaly/aborted) $(t_manifest "$run" /anomaly/instances/0/role) $(t_manifest "$run" \
+    /anomaly/instances/0/index)"
+  # Because the kubelet restarts a terminated container immediately, the recorded anomaly must
+  # report the previous container's termination state rather than the current running state.
+  t_equals k8s_run_anomaly_names_the_previous_termination "killed 137" "$(t_manifest "$run" \
+    /anomaly/instances/0/termination_reason) $(t_manifest "$run" /anomaly/instances/0/exit_code)"
+  # When an instance returns to the running state without an increased restart count, the anomaly
+  # retains the current state because any prior container termination may predate the run.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/k8s-unknown-wait.sh"
+  run="$(t_bundle)"
+  t_equals k8s_run_anomaly_keeps_an_old_previous_termination_out "3 unplanned running 0" \
+    "$T_STATUS $(awk -F '\t' '$1 == "diff" && $2 == "regionserver" { print $6 }' \
+    "$run/run-record.tsv") $(t_manifest "$run" /anomaly/instances/0/termination_reason)\
+ $(t_manifest "$run" /anomaly/instances/0/exit_code)"
+  # Verify that a failed attempt to read the previous termination state records a skip row in the
+  # run record.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/k8s-restart-unreachable.sh"
+  run="$(t_bundle)"
+  t_equals k8s_run_records_a_failed_previous_termination_read "3 yes" "$T_STATUS $(t_flag \
+    "$(t_rows 4 skip post 'previous termination reason of regionserver/0' 'exit 1')" \
+    "$(cat "$run/run-record.tsv" 2>/dev/null)")"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/k8s-oom-wait.sh"
+  run="$(t_bundle)"
+  record="$(cat "$run/run-record.tsv" 2>/dev/null)"
+  t_equals k8s_run_aborts_on_an_oom_killed_termination "3 client yes yes" "$T_STATUS $(t_manifest \
+    "$run" /anomaly/instances/0/role) $(t_flag "$(t_rows 4 oom client 0 yes)" "$record")\
+ $(t_flag "$(t_rows 4 term client 0 oom)" "$record")"
+  # Verify that a Kubernetes run populates the kubernetes object in manifest.json and that bundle
+  # validation enforces its required fields.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  t_equals k8s_run_manifest_carries_the_kubernetes_member \
+    "0 v1.37.2+k3s1 fake-node regionserver-0 phoenix-harness:selftest $T_K8S_IMAGE_ID" \
+    "$T_STATUS $(t_manifest "$run" /kubernetes/api_version) $(t_manifest "$run" \
+    /kubernetes/placement/0/node) $(t_manifest "$run" /kubernetes/placement/1/pod) $(t_manifest \
+    "$run" /kubernetes/registry_digests/0/image_ref) $(t_manifest "$run" \
+    /kubernetes/registry_digests/0/digest)"
+  t_validate "$run"
+  t_equals k8s_run_bundle_validates_its_kubernetes_member "0 ok ok ok" "$T_STATUS $(t_check_status \
+    "$T_STDOUT" kubernetes.api_version) $(t_check_status "$T_STDOUT" kubernetes.placement)\
+ $(t_check_status "$T_STDOUT" kubernetes.registry_digests)"
+  T_K2_BUNDLE=$run
+  for key in api_version placement registry_digests; do
+    copy="$(t_bundle_copy "$run" "k8s-no-$key")"
+    t_json_edit "$copy/manifest.json" '"kubernetes"' "\"$key\"" "\"x_$key\""
+    t_validate "$copy"
+    [ "$T_STATUS" = 1 ] && [ "$(t_check_status "$T_STDOUT" "kubernetes.$key")" = fail ] ||
+      bad="$bad $key gave $T_STATUS;"
+  done
+  t_empty k8s_bundle_without_a_kubernetes_field_fails_validation "$bad"
+  # Verify that a run retains the preflight rows from its cluster bring-up and records the mesh in
+  # the manifest only when preflight observed the Istio injector, ensuring a flat bundle claims no
+  # mesh.
+  t_equals k8s_flat_run_manifest_claims_no_mesh "no no" "$(t_flag '"mesh"' \
+    "$(cat "$run/manifest.json")") $(t_flag "preflight$PX_TAB" "$(cat "$run/run-record.tsv")")"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  line='the Istio sidecar injector namespace.sidecar-injector.istio.io serves context fake'
+  {
+    t_rows 3 storage_class ok 'the StorageClass local-path exists'
+    t_rows 3 mesh_injector ok "$line"
+  } >"$T_K1/deploy-selftest/preflight.tsv"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  record="$T_STATUS $(t_manifest "$run" /kubernetes/mesh) $(t_flag "$(t_rows 4 preflight \
+    mesh_injector ok "$line")" "$(cat "$run/run-record.tsv" 2>/dev/null)")"
+  rm -f "$T_K1/deploy-selftest/preflight.tsv"
+  t_validate "$run"
+  t_equals k8s_meshed_run_manifest_names_the_injector \
+    "0 namespace.sidecar-injector.istio.io yes 0 ok" "$record $T_STATUS $(t_check_status \
+    "$T_STDOUT" kubernetes.api_version)"
+  t_validate "$T_K2_BUNDLE"
+  t_equals k8s_flat_bundle_validates_without_a_mesh 0 "$T_STATUS"
+  t_a5_state_reset
+  t_a5_run exit-code
+  run="$(t_bundle)"
+  t_validate "$run"
+  t_equals compose_bundle_needs_no_kubernetes_member "0 no no" "$T_STATUS $(t_flag kubernetes \
+    "$T_STDOUT") $(t_flag '"kubernetes"' "$(cat "$run/manifest.json")")"
+  # Verify that post-run cluster health checks inspect live pod restart counters, termination
+  # reasons, warning events, and previous container logs.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  dir="$(t_check_bundle k8s-clean "$(t_rows 5 restart pre regionserver 0 0)")"
+  t_k1_a5 "PX_RUN_DIR=$dir" "PX_THRESHOLDS_FILE=$dir/thresholds.properties" \
+    PX_SCOPE_ID=fake/px-selftest PX_RUN_CLASS=validation "$T_BASH" \
+    "$PX_HOME/suites/checks/cluster.sh"
+  t_equals k8s_check_clean_fixture_passes "0 PASS PASS" "$T_STATUS $(t_severity_of "$dir" \
+    cluster.restart) $(t_severity_of "$dir" cluster.oom)"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k8s_pod regionserver-0 regionserver '' 0 regionmover StatefulSet restarted 1 >"$T_K1/pod"
+  grep -v '^regionserver-0|' "$T_K1_A5/k8s-pods.txt" >>"$T_K1/pod"
+  mv "$T_K1/pod" "$T_K1_A5/k8s-pods.txt"
+  dir="$(t_check_bundle k8s-restart "$(t_rows 5 restart pre regionserver 0 0)")"
+  t_shim_log_reset
+  t_k1_a5 "PX_RUN_DIR=$dir" "PX_THRESHOLDS_FILE=$dir/thresholds.properties" \
+    PX_SCOPE_ID=fake/px-selftest PX_RUN_CLASS=validation "$T_BASH" \
+    "$PX_HOME/suites/checks/cluster.sh"
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_check_fails_a_live_restart_count "ERROR yes" "$(t_severity_of "$dir" \
+    cluster.restart) $(t_flag 'restart count 0 to 1 after the post-run snapshot' \
+    "$(cat "$dir/verdicts.tsv")")"
+  t_equals k8s_check_reads_the_previous_logs "yes yes fake previous log regionserver-0" \
+    "$(t_flag 'logs regionserver-0 -c px --previous' "$calls") $(t_flag \
+    'logs/instance/regionserver-0.previous.log' "$(cat "$dir/verdicts.tsv")") $(cat \
+    "$dir/logs/instance/regionserver-0.previous.log" 2>/dev/null)"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k8s_pod regionserver-0 regionserver '' 0 regionmover StatefulSet oom 1 >"$T_K1/pod"
+  grep -v '^regionserver-0|' "$T_K1_A5/k8s-pods.txt" >>"$T_K1/pod"
+  mv "$T_K1/pod" "$T_K1_A5/k8s-pods.txt"
+  dir="$(t_check_bundle k8s-oom)"
+  t_k1_a5 "PX_RUN_DIR=$dir" "PX_THRESHOLDS_FILE=$dir/thresholds.properties" \
+    PX_SCOPE_ID=fake/px-selftest PX_RUN_CLASS=validation "$T_BASH" \
+    "$PX_HOME/suites/checks/cluster.sh"
+  t_equals k8s_check_fails_an_oom_termination "ERROR yes" "$(t_severity_of "$dir" cluster.oom)\
+ $(t_flag 'the previous log of regionserver/0' "$(cat "$dir/verdicts.tsv")")"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  printf 'client-0|OOMKilling|Memory cgroup out of memory: Killed process 4242 (java)\n' \
+    >"$T_K1_A5/k8s-events.txt"
+  dir="$(t_check_bundle k8s-event)"
+  t_shim_log_reset
+  t_k1_a5 "PX_RUN_DIR=$dir" "PX_THRESHOLDS_FILE=$dir/thresholds.properties" \
+    PX_SCOPE_ID=fake/px-selftest PX_RUN_CLASS=validation "$T_BASH" \
+    "$PX_HOME/suites/checks/cluster.sh"
+  t_equals k8s_check_fails_an_oom_event "ERROR yes yes yes" "$(t_severity_of "$dir" cluster.oom)\
+ $(t_flag 'client/0' "$(cat "$dir/verdicts.tsv")") $(t_flag 'no previous log of client/0, exit 6' \
+    "$(cat "$dir/verdicts.tsv")") $(t_flag \
+    'get events --field-selector involvedObject.name=client-0' \
+    "$(cat "$T_SHIM_LOG")")"
+  rm -f "$T_K1_A5/k8s-events.txt"
+  t_a5_state_reset
+  dir="$(t_check_bundle compose-oom "$(t_rows 5 oom client 0 yes OOMKilled)")"
+  t_shim_log_reset
+  t_cluster_checks "$dir"
+  t_equals compose_check_notes_no_previous_log "ERROR yes no" "$(t_severity_of "$dir" cluster.oom)\
+ $(t_flag 'no previous log of client/0, exit 5' "$(cat "$dir/verdicts.tsv")") $(t_flag \
+    'logs --previous' "$(cat "$T_SHIM_LOG")")"
+  t_a5_state_reset
+}
+
+## @description  Verifies bin/px-k3d digest pin, both cluster shapes, image import, state records,
+##               and one cluster per host.
+## @return       Records test assertions. Exit 0.
+t_group_k2_k3d() {
+  local line calls bad="" word pin lb tools
+  printf '# K2: the local cluster manager\n'
+  t_k2_reset
+  # The diagnostic remedy for a missing image is determined by whether the context has a px-k3d
+  # record rather than by the context name.
+  t_mgen --class validation --cluster selftest
+  t_k8s PX_K8S_CONTEXT=k3d-other "$T_BASH" "$T_BIN/px-cluster" up \
+    "$T_K8S_OUT/deploy-k8s/selftest" -n
+  t_equals image_hint_follows_the_px_k3d_record "6 yes" "$T_STATUS $(t_flag \
+    'promote a passing validation bundle with px-cluster push BUNDLE' "$(printf '%s\n' \
+    "$T_STDOUT" | grep "^image$PX_TAB")")"
+  # Verify that on a px-k3d context, the image row identifies the nodes lacking the image rather
+  # than the host and leads with instructions to import a host image into px-k3d.
+  mkdir -p "$T_K8S_OUT/state/px-k3d"
+  printf 'scope\tk3d-px\n' >"$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv"
+  t_k8s PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-cluster" up \
+    "$T_K8S_OUT/deploy-k8s/selftest" -n
+  line="$(printf '%s\n' "$T_STDOUT" | grep "^image$PX_TAB")"
+  t_equals image_hint_on_px_k3d_names_the_nodes "6 yes no yes" "$T_STATUS $(t_flag \
+    'the nodes of context k3d-px hold no image' "$line") $(t_flag 'the host holds no' "$line")\
+ $(t_flag ' so no instance is created: run px-k3d import -e PX_K8S_CONTEXT=k3d-px ' "$line")"
+  rm -rf "$T_K8S_OUT/state/px-k3d"
+  t_k2_reset
+  t_k3d check
+  t_equals px_k3d_check_runs_before_create "0 ok ok ok" "$T_STATUS $(t_k2_row "$T_STDOUT" \
+    k3d_binary) $(t_k2_row "$T_STDOUT" k3d_version) $(t_k2_row "$T_STDOUT" engine_memory)"
+  t_equals k3d_check_ends_with_a_result_row "$(t_rows 4 result ok 0 host)" \
+    "$(t_last_line "$T_STDOUT")"
+  t_shim_log_reset
+  t_k3d create --class validation --agents 3
+  line="$(grep '^k3d cluster create' "$T_SHIM_LOG")"
+  t_equals px_k3d_create_pins_the_k3s_digest "0 $T_K3S_PIN yes" "$T_STATUS $(printf '%s\n' "$line" |
+    sed -n 's/.* --image \([^ ]*\) .*/\1/p') $(printf '%s\n' "$line" | grep -qE \
+    -- '--image [^ ]*k3s(:[^@ ]+)?@sha256:[0-9a-f]{64} ' && echo yes || echo no)"
+  bad=""
+  for word in $line; do
+    case "$word" in
+    127.0.0.1:* | --*) ;;
+    *:[0-9]*@*) bad="$bad $word" ;;
+    esac
+  done
+  t_equals px_k3d_validation_has_n_agents_on_loopback "yes yes no yes yes" "$(t_flag \
+    '--agents 3 ' "$line") $(t_flag '--k3s-arg --disable=traefik@server:*' "$line") $(t_flag \
+    'servicelb' "$line") $(t_flag '-p 127.0.0.1:8081:80@loadbalancer' "$line") $(t_flag \
+    '--api-port 127.0.0.1:6550' "$line")$bad"
+  t_contains px_k3d_keeps_the_current_context '--kubeconfig-switch-context=false' "$line"
+  # Verify that the k3d load balancer and tools node helper images are pinned by digest in
+  # docker/versions.env alongside the k3s image, and that every k3d invocation receives both pins
+  # so that k3d pulls each image by digest while retaining the version tag as documentation.
+  lb="$(sed -n 's/^PX_K3D_LOADBALANCER_IMAGE=//p' "$PX_HOME/docker/versions.env")"
+  tools="$(sed -n 's/^PX_K3D_TOOLS_IMAGE=//p' "$PX_HOME/docker/versions.env")"
+  t_equals versions_env_pins_the_k3d_helpers_by_digest "yes yes" "$(printf '%s\n' "$lb" |
+    grep -qE '^ghcr\.io/k3d-io/k3d-proxy:[0-9.]+@sha256:[0-9a-f]{64}$' && echo yes || echo no)\
+ $(printf '%s\n' "$tools" | grep -qE '^ghcr\.io/k3d-io/k3d-tools:[0-9.]+@sha256:[0-9a-f]{64}$' &&
+    echo yes || echo no)"
+  t_equals k3d_create_runs_with_the_pinned_helper_images "cluster create|$lb|$tools yes" \
+    "$(grep '^cluster create|' "$T_K8S_STATE/k3d-env.txt" 2>/dev/null | tail -n 1) $([ -n \
+    "$lb" ] && [ -n "$tools" ] && echo yes || echo no)"
+  t_equals px_k3d_records_its_cluster "scope created_at k3d-px" "$(cut -f1 \
+    "$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv" 2>/dev/null | tr '\n' ' ')$(sed -n \
+    's/^scope\t//p' "$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv" 2>/dev/null)"
+  t_k3d create --class validation
+  t_equals px_k3d_create_refuses_an_existing_cluster "3 yes" "$T_STATUS $(t_flag \
+    'exists already' "$T_STDERR")"
+  t_k3d -e PX_K8S_CONTEXT=k3d-two create --class validation
+  t_equals px_k3d_create_refuses_another_record "3 yes no" "$T_STATUS $(t_flag \
+    'another scope is recorded on this host: k3d-px' "$T_STDERR") $(t_exists \
+    "$T_K8S_OUT/state/px-k3d/scope-k3d-two.tsv")"
+  # Verify that local harness container images populate the k3d node cache directly via image import
+  # without creating a registry or pushing images.
+  t_shim_log_reset
+  t_k3d import img-a:1 img-b:2
+  t_equals px_k3d_import_imports_each_harness_image "0 2 yes yes" "$T_STATUS $(grep -c \
+    '^k3d image import -c px ' "$T_SHIM_LOG") $(t_flag 'k3d image import -c px img-a:1' \
+    "$(cat "$T_SHIM_LOG")") $(t_flag 'k3d image import -c px img-b:2' "$(cat "$T_SHIM_LOG")")"
+  t_equals k3d_import_runs_with_the_pinned_tools_image "image import|$lb|$tools yes" \
+    "$(grep '^image import|' "$T_K8S_STATE/k3d-env.txt" 2>/dev/null | tail -n 1) $([ -n \
+    "$tools" ] && echo yes || echo no)"
+  t_k3d import reg.example/img:1
+  t_equals px_k3d_import_refuses_a_remote_reference 2 "$T_STATUS"
+  t_k3d -e PX_PHERF=1 import -n
+  t_equals px_k3d_import_defaults_to_the_needed_tags "0 2 yes" "$T_STATUS $(printf '%s\n' \
+    "$T_STDOUT" | grep -c "^plan${PX_TAB}import${PX_TAB}k3d image import -c px ") $(t_flag \
+    ' px-pherf:' "$T_STDOUT")"
+  t_mgen --class validation --cluster selftest
+  t_k3d import
+  t_k8s_sb sb_image_present "$T_K8S_OUT/deploy-k8s/selftest"
+  t_equals k3d_image_check_passes_after_import 0 "$T_STATUS"
+  t_empty px_k3d_creates_no_registry_and_pushes_nothing "$(grep -E '(registry|push)' \
+    "$T_SHIM_LOG")"
+  t_k3d check
+  t_equals px_k3d_check_reports_k3d_and_the_engine "0 ok ok ok" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" k3d_binary) $(t_k2_row "$T_STDOUT" k3d_version) $(t_k2_row "$T_STDOUT" \
+    engine_memory)"
+  # Verify that the preflight check evaluates the helper image pins, reporting ok when their tag
+  # matches the installed k3d version or emitting a non-fatal warning with the remediation steps
+  # when the tag differs.
+  printf 'v5.9.0\n' >"$T_K8S_STATE/k3d-version"
+  t_k3d check
+  t_equals k3d_check_reports_the_helper_pins "0 ok yes" "$T_STATUS $(t_k2_row "$T_STDOUT" \
+    k3d_helpers) $(t_flag 'the tag 5.9.0' "$(printf '%s\n' "$T_STDOUT" | grep "^k3d_helpers")")"
+  printf 'v5.10.0\n' >"$T_K8S_STATE/k3d-version"
+  t_k3d check
+  t_equals k3d_check_warns_on_a_helper_tag_other_than_k3d "0 warn yes" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" k3d_helpers) $(t_flag 'PX_K3D_LOADBALANCER_IMAGE and PX_K3D_TOOLS_IMAGE' \
+    "$(printf '%s\n' "$T_STDOUT" | grep "^k3d_helpers")")"
+  rm -f "$T_K8S_STATE/k3d-version"
+  # Verify that the diagnostic check reports a helper image pin lacking a digest as a failed row
+  # while continuing to evaluate and report the container engine memory.
+  t_k3d -e "PX_K3D_TOOLS_IMAGE=${tools%@*}" check
+  t_equals k3d_check_fails_a_helper_pin_without_a_digest "3 fail yes ok" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" k3d_helpers) $(t_flag "PX_K3D_TOOLS_IMAGE='${tools%@*}' names no digest" \
+    "$(printf '%s\n' "$T_STDOUT" | grep "^k3d_helpers")") $(t_k2_row "$T_STDOUT" engine_memory)"
+  # Verify that cluster deletion refuses to proceed while an active harness deployment is recorded
+  # on the context, and that it deletes only a cluster recorded by px-k3d.
+  mkdir -p "$T_K8S_OUT/state/k8s"
+  printf 'scope\tk3d-px/px-selftest\n' >"$T_K8S_OUT/state/k8s/scope-k3d-px_px-selftest.tsv"
+  t_k3d delete
+  t_equals px_k3d_delete_waits_for_the_deployment "3 yes yes" "$T_STATUS $(t_flag 'px-selftest' \
+    "$T_STDERR") $(t_flag 'run px-cluster down first' "$T_STDERR")"
+  rm -f "$T_K8S_OUT/state/k8s/scope-k3d-px_px-selftest.tsv"
+  t_shim_log_reset
+  t_k3d -e PX_K8S_CONTEXT=k3d-other delete
+  t_equals px_k3d_delete_removes_only_its_own_cluster "6 no" "$T_STATUS $(t_flag 'k3d ' \
+    "$(cat "$T_SHIM_LOG")")"
+  t_k3d -e PX_K8S_CONTEXT=remote-ctx check
+  t_equals px_k3d_check_of_a_remote_context_is_6 6 "$T_STATUS"
+  t_shim_log_reset
+  t_k3d delete
+  t_equals px_k3d_delete_removes_its_cluster "0 yes no" "$T_STATUS $(t_flag \
+    'k3d cluster delete px' "$(cat "$T_SHIM_LOG")") $(t_exists \
+    "$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv")"
+  # Verify that the measurement class topology creates a single flat server node with no agents,
+  # load balancer port mappings, Traefik, or ServiceLB.
+  t_shim_log_reset
+  t_k3d create --class measurement
+  line="$(grep '^k3d cluster create' "$T_SHIM_LOG")"
+  t_equals px_k3d_measurement_is_one_flat_node "0 yes yes yes no" "$T_STATUS $(t_flag \
+    '--servers 1 --agents 0 ' "$line") $(t_flag '--k3s-arg --disable=traefik@server:*' \
+    "$line") $(t_flag '--k3s-arg --disable=servicelb@server:*' "$line") $(t_flag ' -p ' "$line")"
+  # Because cluster deletion does not start any helper containers, a helper image pin lacking a
+  # digest must never block teardown of a cluster owned by px-k3d.
+  t_shim_log_reset
+  t_k3d -e "PX_K3D_LOADBALANCER_IMAGE=${lb%@*}" delete
+  t_equals k3d_delete_ignores_a_helper_pin_without_a_digest "0 yes no" "$T_STATUS $(t_flag \
+    'k3d cluster delete px' "$(cat "$T_SHIM_LOG")") $(t_exists \
+    "$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv")"
+  t_k3d create --class validation --agents 10
+  t_equals px_k3d_agents_out_of_range_refused 2 "$T_STATUS"
+  # Verify that cluster creation rejects a k3s image reference that lacks an immutable SHA-256
+  # digest pin before invoking k3d.
+  t_shim_log_reset
+  t_k8s PX_K8S_CONTEXT=k3d-px PX_K3S_IMAGE=rancher/k3s:v1.37.2-k3s1 "$T_BASH" "$T_BIN/px-k3d" \
+    create
+  t_equals px_k3d_create_refuses_a_pin_without_digest "2 yes no" "$T_STATUS $(t_flag @sha256 \
+    "$T_STDERR") $(t_flag 'cluster create' "$(cat "$T_SHIM_LOG")")"
+  t_shim_log_reset
+  t_k3d -e "PX_K3D_TOOLS_IMAGE=${tools%@*}" create
+  line="$T_STATUS $(t_flag 'PX_K3D_TOOLS_IMAGE' "$T_STDERR") $(t_flag 'k3d ' "$(cat \
+    "$T_SHIM_LOG")")"
+  t_k3d -e "PX_K3D_LOADBALANCER_IMAGE=${lb%@*}" import
+  t_equals k3d_helper_pin_without_a_digest_is_refused "2 yes no 2 yes no" "$line $T_STATUS\
+ $(t_flag 'PX_K3D_LOADBALANCER_IMAGE' "$T_STDERR") $(t_flag 'k3d ' "$(cat "$T_SHIM_LOG")")"
+  # Verify that the default image pin shipped in docker/versions.env satisfies the digest
+  # validation rule and is passed through to k3d unaltered.
+  t_shim_log_reset
+  t_k8s PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-k3d" create
+  line="$(grep '^k3d cluster create' "$T_SHIM_LOG")"
+  pin="$(sed -n 's/^PX_K3S_IMAGE=//p' "$PX_HOME/docker/versions.env")"
+  t_equals px_k3d_create_admits_the_shipped_pin "0 $pin" "$T_STATUS $(printf '%s\n' "$line" |
+    sed -n 's/.* --image \([^ ]*\) .*/\1/p')"
+  t_k3d delete
+  printf 'v4.4.8\n' >"$T_K8S_STATE/k3d-version"
+  t_k3d create
+  t_equals px_k3d_create_refuses_an_old_k3d "3 yes yes no" "$T_STATUS $(t_flag v4.4.8 \
+    "$T_STDERR") $(t_flag 5.0 "$T_STDERR") $(t_exists "$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv")"
+  t_k3d check
+  t_equals k3d_check_below_the_floor_ends_with_a_fail_row "3 $(t_rows 4 result fail 3 host)" \
+    "$T_STATUS $(t_last_line "$T_STDOUT")"
+  rm -f "$T_K8S_STATE/k3d-version"
+  # Verify mutual exclusion of the one-cluster-per-host policy in both directions between Compose
+  # deployments and local k3d clusters.
+  mkdir -p "$T_K8S_OUT/state/compose"
+  printf 'scope\tpx-busy\n' >"$T_K8S_OUT/state/compose/scope-px-busy.tsv"
+  t_k3d create
+  t_equals px_k3d_create_refuses_beside_a_compose_cluster "3 yes" "$T_STATUS $(t_flag px-busy \
+    "$T_STDERR")"
+  rm -f "$T_K8S_OUT/state/compose/scope-px-busy.tsv"
+  printf 'px|--servers 1\n' >"$T_K8S_STATE/k3d-clusters.txt"
+  t_k3d create
+  t_equals px_k3d_create_refuses_a_cluster_it_did_not_record "3 yes no" "$T_STATUS $(t_flag \
+    'exists already' "$T_STDERR") $(t_exists "$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv")"
+  rm -f "$T_K8S_STATE/k3d-clusters.txt"
+  # Verify that if cluster creation fails after k3d has already registered the cluster, px-k3d
+  # cleans up the partially created cluster so that a subsequent create invocation succeeds.
+  : >"$T_K8S_STATE/k3d-create-partial"
+  t_shim_log_reset
+  t_k3d create
+  line="$T_STATUS $(t_flag 'k3d cluster delete px' "$(cat "$T_SHIM_LOG")") $(t_exists \
+    "$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv") $(grep -c . "$T_K8S_STATE/k3d-clusters.txt")"
+  rm -f "$T_K8S_STATE/k3d-create-partial"
+  t_k3d create
+  t_equals px_k3d_failed_create_removes_the_partial_cluster "1 yes no 0 0" "$line $T_STATUS"
+  t_k3d delete
+  # Verify that when cluster creation fails and k3d subsequently fails to list its clusters, the
+  # scope record is retained so that px-k3d delete can remove the partially created cluster.
+  : >"$T_K8S_STATE/k3d-create-partial"
+  : >"$T_K8S_STATE/k3d-create-stops-list"
+  t_k3d create
+  line="$T_STATUS $(t_flag 'did not list' "$T_STDERR") $(t_exists \
+    "$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv")"
+  rm -f "$T_K8S_STATE/k3d-create-partial" "$T_K8S_STATE/k3d-create-stops-list" \
+    "$T_K8S_STATE/k3d-list-fails"
+  t_k3d delete
+  t_equals px_k3d_failed_create_keeps_the_record_when_k3d_cannot_list "1 yes yes 0 0" \
+    "$line $T_STATUS $(grep -c . "$T_K8S_STATE/k3d-clusters.txt")"
+  t_k3d create
+  t_shim_log_reset
+  t_with_shim "PX_OUT=$T_K8S_OUT" PX_CLUSTER_ID=selftest "$T_BASH" "$T_BIN/px-cluster" up \
+    "$T_DEPLOY"
+  t_equals compose_up_refuses_beside_a_k3d_cluster "3 yes" "$T_STATUS $(t_flag k3d-px \
+    "$T_STDERR")$(cat "$T_SHIM_LOG")"
+  t_k3d delete
+  t_k3d create --class staging
+  t_equals px_k3d_refuses_an_unknown_class 2 "$T_STATUS"
+}
+
+## @description  Verifies px-cluster push image promotion from a passing validation run bundle to a
+##               target registry.
+## @return       Records test assertions. Exit 0.
+t_group_k2_promotion() {
+  local target bundle copy calls dir state=$T_K8S_STATE text count line word
+  printf '# K2: image promotion\n'
+  t_k2_reset
+  target="$(t_k2_target push PX_K8S_STORAGE_CLASS=fast PX_K8S_REGISTRY=reg.example:5000/phx \
+    PX_K8S_PULL_SECRET=regcred)"
+  bundle="$(t_bundle_copy "$T_K2_BUNDLE" k2-pass "$T_K8S_OUT")"
+  sed 's/"result": "[A-Z]*"/"result": "PASS"/' "$bundle/manifest.json" >"$bundle/m.json" &&
+    mv "$bundle/m.json" "$bundle/manifest.json"
+  printf '%s|phoenix-harness:selftest\n' "$T_K8S_IMAGE_ID" >"$state/local-images.txt"
+  cp "$T_K1/calls.log" "$T_K1/calls.log.mark"
+  t_shim_log_reset
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  calls="$(cat "$T_SHIM_LOG")"
+  dir="$(printf '%s\n' "$T_STDOUT" | sed -n 1p)"
+  t_equals push_prints_only_the_deployment_directory "1 yes" "$(printf '%s\n' "$T_STDOUT" |
+    grep -c .) $([ -d "$dir" ] && echo yes || echo no)"
+  t_equals push_pushes_exactly_the_bundle_digests \
+    "0 push reg.example:5000/phx/phoenix-harness:selftest $T_K8S_IMAGE_ID" \
+    "$T_STATUS $(cat "$state/registry.log" 2>/dev/null)"
+  # Verify that once the registry digest is verified, push removes the registry tag it created on
+  # the host.
+  t_equals push_untags_the_registry_tag_after_the_digest_check yes "$(awk '
+    /RepoDigests/ && !d { d = NR }
+    $0 == "rmi reg.example:5000/phx/phoenix-harness:selftest" { r = NR }
+    END { print (d && r > d) ? "yes" : "no" }' "$T_SHIM_LOG")"
+  t_equals push_runs_no_login "no no" "$(t_flag login "$calls") $(t_flag login \
+    "$(cat "$T_K1/calls.log")")"
+  t_equals push_creates_no_secret "no yes" "$(t_flag 'create' "$calls")\
+ $(cmp -s "$T_K1/calls.log" "$T_K1/calls.log.mark" && echo yes || echo no)"
+  t_equals push_builds_nothing "no no" "$(t_flag ' build' "$calls") $(t_flag mvn "$calls")"
+  t_equals push_render_names_the_target_pull_secret "8 8 1" "$(t_k2_workloads "$dir" |
+    grep -c .) $(t_k2_workloads "$dir" | grep -cE 'imagePullSecrets:\| *- name: regcred\|') $(cat \
+    "$dir"/manifests/*.yaml | sed -n 's/^ *image: "\(.*\)"$/\1/p' | LC_ALL=C sort -u |
+    grep -c "^reg.example:5000/phx/phoenix-harness@$T_K8S_IMAGE_ID$")"
+  t_equals push_renders_into_a_directory_of_its_run "$T_K8S_OUT/deploy-k8s/push-$(t_manifest \
+    "$bundle" /run/id)" "$dir"
+  text="$(cat "$dir/render.env" 2>/dev/null)"
+  t_equals push_records_the_settings_of_its_render "yes yes yes" "$(t_flag \
+    "PX_K8S_IMAGE_DIGESTS='phoenix-harness:selftest=$T_K8S_IMAGE_ID'" "$text") $(t_flag \
+    "PX_BACKEND='k8s'" "$text") $(t_flag "PX_RUN_CLASS='validation'" "$text")"
+  # Because push renders only from the target configuration, a local cluster record on either
+  # backend affects neither the push operation nor its render, and no cluster deployment directory
+  # is modified.
+  count="$(t_env_value "$dir/topology.env" PX_RS_COUNT)"
+  mkdir -p "$T_K8S_OUT/state" "$T_K8S_OUT/deploy-k8s/selftest"
+  : >"$T_K8S_OUT/deploy-k8s/selftest/u3-mark"
+  line=""
+  for word in compose k8s; do
+    printf "PX_BACKEND='%s'\nPX_RS_COUNT='%s'\n" "$word" "$((count + 2))" \
+      >"$T_K8S_OUT/state/cluster-selftest.env"
+    t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+      --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+    line="$line $T_STATUS $(t_env_value "$(printf '%s\n' "$T_STDOUT" | sed -n 1p)/topology.env" \
+      PX_RS_COUNT) $(t_exists "$T_K8S_OUT/deploy-k8s/selftest/u3-mark")"
+  done
+  rm -rf "$T_K8S_OUT/state/cluster-selftest.env" "$T_K8S_OUT/deploy-k8s/selftest"
+  t_equals push_reads_no_cluster_record " 0 $count yes 0 $count yes" "$line"
+  # Verify that image promotion rejects failed, missing, measurement-class, or invalid run bundles,
+  # missing local images, and mismatched registry digests without pushing.
+  rm -f "$state/registry.log"
+  copy="$(t_bundle_copy "$bundle" k2-fail "$T_K8S_OUT")"
+  sed 's/"result": "PASS"/"result": "FAIL"/' "$copy/manifest.json" >"$copy/m.json" &&
+    mv "$copy/m.json" "$copy/manifest.json"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$copy" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_refuses_a_failed_bundle "1 no" "$T_STATUS $(t_exists "$state/registry.log")"
+  # Promotion takes every result that maps to exit 0, that is no check failed: ADVISORY timing
+  # verdicts and SKIP checks without a source, functional ones too. It refuses every other result.
+  for word in ADVISORY SKIP INCONCLUSIVE ERROR; do
+    rm -f "$state/registry.log"
+    copy="$(t_bundle_copy "$bundle" "k2-$word" "$T_K8S_OUT")"
+    sed "s/\"result\": \"PASS\"/\"result\": \"$word\"/" "$copy/manifest.json" >"$copy/m.json" &&
+      mv "$copy/m.json" "$copy/manifest.json"
+    t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$copy" \
+      --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+    line="$T_STATUS $(cat "$state/registry.log" 2>/dev/null | grep -c .) $(t_flag \
+      'promotes its images' "$T_STDERR")"
+    case "$word" in
+    ADVISORY) t_equals push_promotes_an_advisory_validation_bundle "0 1 no" "$line" ;;
+    SKIP) t_equals push_promotes_a_skip_validation_bundle "0 1 no" "$line" ;;
+    INCONCLUSIVE) t_equals push_refuses_an_inconclusive_bundle "1 0 yes" "$line" ;;
+    ERROR) t_equals push_refuses_an_error_bundle "1 0 yes" "$line" ;;
+    esac
+  done
+  rm -f "$state/registry.log"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push \
+    "$T_K8S_OUT/no-bundle" --class validation
+  t_equals push_refuses_a_missing_bundle "6 no" "$T_STATUS $(t_exists \
+    "$state/registry.log")"
+  copy="$(t_bundle_copy "$bundle" k2-measure "$T_K8S_OUT")"
+  t_json_edit "$copy/manifest.json" '"run"' '"class": "validation"' '"class": "measurement"'
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$copy" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_refuses_a_measurement_bundle "1 no" "$T_STATUS $(t_exists \
+    "$state/registry.log")"
+  copy="$(t_bundle_copy "$bundle" k2-invalid "$T_K8S_OUT")"
+  t_json_edit "$copy/manifest.json" '"kubernetes"' '"api_version"' '"x_api_version"'
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$copy" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_refuses_an_invalid_bundle "1 no" "$T_STATUS $(t_exists \
+    "$state/registry.log")"
+  : >"$state/local-images.txt"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_refuses_an_absent_local_image "6 no" "$T_STATUS $(t_exists \
+    "$state/registry.log")"
+  printf '%s|phoenix-harness:selftest\n' "$T_K8S_IMAGE_ID" >"$state/local-images.txt"
+  : >"$state/registry-digest-differs"
+  rm -rf "$dir"
+  t_shim_log_reset
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_refuses_a_registry_digest_that_differs "1 yes no" "$T_STATUS $(t_flag \
+    'no render' "$T_STDERR") $(t_exists "$dir")"
+  # Verify that a failed digest check retains the registry tag, which continues to report the
+  # digest of the registry.
+  t_equals push_keeps_the_tag_of_a_failed_digest_check "yes no" "$(t_flag \
+    'the tag stays for the diagnosis' "$T_STDERR") $(t_flag 'rmi ' "$(cat "$T_SHIM_LOG")")"
+  rm -f "$state/registry-digest-differs"
+  # Verify that push retains a registry tag when no other name references the image, since an image
+  # is removed along with its last tag, as well as any registry tag that already named a local
+  # image before the push and therefore was not created by push.
+  printf '%s|\n' "$T_K8S_IMAGE_ID" >"$state/local-images.txt"
+  rm -rf "$dir" "$state/registry-tags.txt"
+  t_shim_log_reset
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  line="$T_STATUS $(t_flag 'rmi ' "$(cat "$T_SHIM_LOG")") $(t_flag 'it is the only name of' \
+    "$T_STDERR")"
+  printf '%s|%s\n' "$T_K8S_IMAGE_ID" phoenix-harness:selftest "$T_K8S_IMAGE_ID" \
+    reg.example:5000/phx/phoenix-harness:selftest >"$state/local-images.txt"
+  rm -rf "$dir" "$state/registry-tags.txt"
+  t_shim_log_reset
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_keeps_a_sole_name_and_a_tag_that_it_did_not_make "0 no yes 0 no yes" "$line\
+ $T_STATUS $(t_flag 'rmi ' "$(cat "$T_SHIM_LOG")") $(t_flag 'named an image before the push' \
+    "$T_STDERR")"
+  # Verify that push promotes a run bundle produced on a local px-k3d cluster. Because the kubelet
+  # records the configuration digest of an imported image whereas the containerd image store
+  # identifies the local image by its manifest digest, the engine links the two through its
+  # config.digest descriptor annotation. The push command resolves the configuration digest to the
+  # single matching local image, pushes that image to the target registry, and renders the
+  # deployment manifests using the registry digest.
+  word="sha256:$(printf 'd%.0s' $(seq 1 64))"
+  printf '%s|phoenix-harness:selftest|%s\n' "$word" "$T_K8S_IMAGE_ID" >"$state/local-images.txt"
+  rm -rf "$dir" "$state/registry.log"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_maps_a_config_digest_to_its_local_image \
+    "0 push reg.example:5000/phx/phoenix-harness:selftest $word 1 yes yes" "$T_STATUS $(cat \
+    "$state/registry.log" 2>/dev/null) $(cat "$dir"/manifests/*.yaml 2>/dev/null |
+    sed -n 's/^ *image: "\(.*\)"$/\1/p' | LC_ALL=C sort -u |
+    grep -c "^reg.example:5000/phx/phoenix-harness@$word$") $(t_flag \
+    "PX_K8S_IMAGE_DIGESTS='phoenix-harness:selftest=$word'" "$(cat "$dir/render.env" \
+    2>/dev/null)") $(t_flag "pushed reg.example:5000/phx/phoenix-harness:selftest as $word (the\
+ config digest $T_K8S_IMAGE_ID of the bundle)" "$T_STDERR")"
+  # Verify that a dry-run push does not query the container engine, emitting a plan that references
+  # the bundle digest directly and explicitly notes that behavior.
+  rm -rf "$dir" "$state/registry.log"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" --dry-run push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_dry_run_marks_the_bundle_digests "0 yes yes no" "$T_STATUS $(t_flag \
+    "plan${PX_TAB}push${PX_TAB}reg.example:5000/phx/phoenix-harness:selftest $T_K8S_IMAGE_ID" \
+    "$T_STDOUT") $(t_flag 'the plan names the digests of the bundle' "$T_STDERR") $(t_exists \
+    "$state/registry.log")"
+  printf '%s|phoenix-harness:%s|%s\n' "$word" selftest "$T_K8S_IMAGE_ID" \
+    "sha256:$(printf 'b%.0s' $(seq 1 64))" other "$T_K8S_IMAGE_ID" >"$state/local-images.txt"
+  rm -rf "$dir" "$state/registry.log"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_refuses_a_config_digest_of_two_local_images "1 yes no" "$T_STATUS $(t_flag \
+    "images sha256:$(printf 'b%.0s' $(seq 1 64)) $word have the config digest $T_K8S_IMAGE_ID" \
+    "$T_STDERR") $(t_exists "$state/registry.log")"
+  printf '%s|phoenix-harness:selftest|sha256:%s\n' "$word" "$(printf 'a%.0s' $(seq 1 64))" \
+    >"$state/local-images.txt"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_refuses_a_config_digest_that_no_local_image_has "6 no" "$T_STATUS $(t_exists \
+    "$state/registry.log")"
+  : >"$state/descriptor-fails"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_fails_when_the_engine_inspects_no_descriptor "1 yes no" "$T_STATUS $(t_flag \
+    'the engine did not inspect its images' "$T_STDERR") $(t_exists "$state/registry.log")"
+  rm -f "$state/descriptor-fails"
+  printf '%s|phoenix-harness:selftest|%s\n' "$word" "$T_K8S_IMAGE_ID" >"$state/local-images.txt"
+  : >"$state/registry-digest-differs"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_checks_the_registry_digest_of_a_mapped_image "1 yes yes no" "$T_STATUS $(t_flag \
+    'no render' "$T_STDERR") $(t_flag "the local image is $word" "$T_STDERR") $(t_exists "$dir")"
+  rm -f "$state/registry-digest-differs"
+  printf '%s|phoenix-harness:selftest\n' "$T_K8S_IMAGE_ID" >"$state/local-images.txt"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" push "$bundle" --class validation
+  t_equals push_needs_a_target_registry 2 "$T_STATUS"
+  target="$(t_k2_target hub PX_K8S_STORAGE_CLASS=fast PX_K8S_REGISTRY=apurtell)"
+  rm -f "$state/registry.log"
+  t_shim_log_reset
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_IMAGE_TAG=phoenix-harness:selftest
+  t_equals push_refuses_a_registry_without_a_host "2 yes no no" "$T_STATUS $(t_flag \
+    PX_K8S_REGISTRY "$T_STDERR") $(t_exists "$state/registry.log") $(t_flag push \
+    "$(cat "$T_SHIM_LOG")")"
+}
+
+## @description  Verifies host sleep inhibition, dedicated-node measurement checks, and measurement
+##               teardown sequencing for Kubernetes runs.
+## @return       Records test assertions. Exit 0.
+t_group_k2_runs() {
+  local run copy calls record line
+  printf '# K2: Kubernetes runs\n'
+  # Verify that cluster bring-up acquires the host sleep inhibitor and starts the background health
+  # monitor daemon, and that cluster teardown stops both.
+  t_k2_reset
+  t_mgen --class validation --cluster selftest
+  printf 'docker.io/library/%s\n' "$(sed -n 's/^ *image: "\(.*\)"$/\1/p' \
+    "$T_K8S_OUT/deploy-k8s/selftest/manifests/28-regionserver.yaml")" >"$T_K8S_STATE/k8s-images"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --config "$PX_HOME/k8s/env/k3d.env" \
+    --cluster selftest up \
+    "$T_K8S_OUT/deploy-k8s/selftest"
+  line="$T_STATUS $(t_k2_count "$T_K8S_OUT/state" 'inhibit-cluster-*')\
+ $(($(t_k2_count "$T_K8S_OUT/state" 'monitor-*') - $(t_k2_count "$T_K8S_OUT/state" \
+    'monitor-*.heartbeat')))"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down
+  t_equals k8s_up_starts_the_inhibitor_and_monitor "0 1 1 0 0 0" "$line $T_STATUS $(t_k2_count \
+    "$T_K8S_OUT/state" 'inhibit-cluster-*') $(t_k2_count "$T_K8S_OUT/state" 'monitor-*')"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/host-probe.sh"
+  t_contains k8s_run_holds_the_inhibitor "run-" "$(cat "$(t_bundle)/logs/run.log" 2>/dev/null)"
+  # Verify that a measurement run on a target without dedicated nodes is refused when a quiet host
+  # is required, or marked contaminated and downgraded to advisory when quiet-host enforcement is
+  # disabled.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class measurement \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/exit-code.sh"
+  record="$(cat "$(t_bundle)/run-record.tsv" 2>/dev/null)"
+  t_equals k8s_measurement_without_dedicated_nodes_aborts_when_required "2 refused no" \
+    "$T_STATUS $(t_manifest "$(t_bundle)" /quiet_host/state) $(t_flag "verb${PX_TAB}prepare" \
+    "$record")"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class measurement \
+    -e PX_REQUIRE_QUIET_HOST=0 -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  record="$(cat "$run/run-record.tsv" 2>/dev/null)"
+  t_equals k8s_measurement_without_dedicated_nodes_is_contaminated "0 undeclared dedicated-node" \
+    "$T_STATUS $(t_manifest "$run" /quiet_host/state) $(t_manifest "$run" /quiet_host/tags/0)"
+  t_empty k8s_run_takes_no_host_load_sample "$(printf '%s\n' "$record" |
+    grep "^quiet${PX_TAB}sample")"
+  copy="$(t_bundle_copy "$run" k2-advisory)"
+  printf 'latency\tFAIL\tduration\tdriver:x\tslow\n' >>"$copy/verdicts.tsv"
+  t_run "$T_BASH" "$T_BIN/px-report" "$copy"
+  line="$T_STATUS $(t_result)"
+  printf 'rows\tFAIL\tcount\tdriver:x\tshort\n' >>"$copy/verdicts.tsv"
+  t_run "$T_BASH" "$T_BIN/px-report" "$copy"
+  t_equals k8s_measurement_without_dedicated_nodes_is_advisory "0 ADVISORY 1 FAIL" \
+    "$line $T_STATUS $(t_result)"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_seed_evidence measurement '' "$T_K1/deploy-selftest"
+  t_k1_a5 'PX_FAKE_CPU=regionserver:0:5.0 client:0:5.0 tooling:0:5.0' "$T_BASH" "$T_BIN/px-run" \
+    --backend k8s --class measurement -e PX_K8S_DEDICATED_NODES=1 -e PX_SCOPE_ID=fake/px-selftest \
+    "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  rm -f "$T_K1/deploy-selftest/sizing.tsv" "$T_K1/deploy-selftest/preflight.tsv"
+  copy="$(t_bundle_copy "$run" k2-dedicated)"
+  printf 'latency\tFAIL\tduration\tdriver:x\tslow\n' >>"$copy/verdicts.tsv"
+  t_run "$T_BASH" "$T_BIN/px-report" "$copy"
+  t_equals k8s_measurement_on_dedicated_nodes_is_authoritative "dedicated 0 1 FAIL" \
+    "$(t_manifest "$run" /quiet_host/state) $(t_manifest "$run" /quiet_host/tags) $T_STATUS\
+ $(t_result)"
+  # Verify that a run against a local px-k3d cluster uses the same local quiet-host check as a
+  # Compose run (same wait, refusal, and evidence behavior) because the cluster nodes run as
+  # containers in the local engine. A quiet local cluster records no dedicated-node contamination,
+  # while a context without a px-k3d state record keeps the remote dedicated-node check regardless
+  # of its context name.
+  t_k2_seed_on k3d-px "$T_K1_A5" "$PX_OUT"
+  mkdir -p "$PX_OUT/state/px-k3d"
+  printf 'scope\tk3d-px\n' >"$PX_OUT/state/px-k3d/scope-k3d-px.tsv"
+  : >"$T_HOST_DIR/uptime.log"
+  t_k1_a5 PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-run" --backend k8s --class measurement \
+    -e PX_QUIET_HOST_WAIT_S=0 -e PX_SCOPE_ID=k3d-px/px-selftest "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  record="$(cat "$run/run-record.tsv" 2>/dev/null)"
+  t_equals k3d_measurement_runs_the_host_quiet_check "0 quiet yes 1" \
+    "$T_STATUS $(t_manifest "$run" /quiet_host/state) $(t_flag "quiet${PX_TAB}sample" \
+    "$record") $(grep -c . "$T_HOST_DIR/uptime.log")"
+  t_equals k3d_quiet_cluster_is_not_contaminated 0 \
+    "$(printf '%s\n' "$record" | grep -c "^contamination${PX_TAB}dedicated-node")"
+  printf '99.00\n' >"$T_HOST_DIR/load"
+  t_k2_seed_on k3d-px "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-run" --backend k8s --class measurement \
+    -e PX_QUIET_HOST_WAIT_S=0 -e PX_SCOPE_ID=k3d-px/px-selftest "$T_WORK/drivers/exit-code.sh"
+  record="$(cat "$(t_bundle)/run-record.tsv" 2>/dev/null)"
+  t_equals k3d_busy_host_refuses_a_measurement_run "4 refused no" "$T_STATUS $(t_manifest \
+    "$(t_bundle)" /quiet_host/state) $(t_flag "verb${PX_TAB}prepare" "$record")"
+  printf '0.00\n' >"$T_HOST_DIR/load"
+  t_k2_seed_on k3d-px "$T_K1_A5" "$PX_OUT"
+  t_k1_a5 PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=k3d-px/px-selftest "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  t_equals k3d_validation_run_is_tagged_quiet_host_only "0 off quiet-host 1" \
+    "$T_STATUS $(t_manifest "$run" /quiet_host/state) $(t_manifest "$run" /quiet_host/tags/0)\
+ $(t_manifest "$run" /quiet_host/tags)"
+  rm -f "$PX_OUT/state/px-k3d/scope-k3d-px.tsv"
+  t_k2_seed_on k3d-px "$T_K1_A5" "$PX_OUT"
+  : >"$T_HOST_DIR/uptime.log"
+  t_k1_a5 PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-run" --backend k8s --class measurement \
+    -e PX_QUIET_HOST_WAIT_S=0 -e PX_SCOPE_ID=k3d-px/px-selftest "$T_WORK/drivers/exit-code.sh"
+  t_equals remote_k8s_keeps_the_dedicated_node_check "2 refused 0" "$T_STATUS $(t_manifest \
+    "$(t_bundle)" /quiet_host/state) $(grep -c . "$T_HOST_DIR/uptime.log")"
+  t_empty k3d_env_sets_no_quiet_host_requirement "$(grep 'PX_REQUIRE_QUIET_HOST' \
+    "$PX_HOME/k8s/env/k3d.env")"
+  # Individual runs leave the deployment namespace in place. Invoking px-cluster down removes only
+  # the namespace that it provisioned across all run classes. Specifying down --label
+  # k3d.cluster=px additionally deletes the local k3d cluster after removing the namespace, whereas
+  # naming a k3d cluster with no px-k3d record deletes no k3d cluster and supplying any other label
+  # key fails as a usage error.
+  t_k2_seed_on k3d-px "$T_K1_A5" "$PX_OUT"
+  mkdir -p "$PX_OUT/state/px-k3d"
+  printf 'scope\tk3d-px\n' >"$PX_OUT/state/px-k3d/scope-k3d-px.tsv"
+  printf 'px|--servers 1\n' >"$T_K1_A5/k3d-clusters.txt"
+  t_shim_log_reset
+  t_k1_a5 PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-run" --backend k8s --class measurement \
+    -e PX_REQUIRE_QUIET_HOST=0 -e PX_QUIET_HOST_WAIT_S=0 -e PX_SCOPE_ID=k3d-px/px-selftest \
+    "$T_WORK/drivers/exit-code.sh"
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k8s_run_leaves_the_namespace "0 no no" "$T_STATUS $(t_flag \
+    'delete namespace px-selftest' "$calls") $(t_flag 'k3d ' "$calls")"
+  t_shim_log_reset
+  t_k1_a5 PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-cluster" --backend k8s --class measurement \
+    -e PX_SCOPE_ID=k3d-px/px-selftest down
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals measurement_down_keeps_the_k3d_cluster "0 yes no yes" "$T_STATUS $(t_flag \
+    'delete namespace px-selftest' "$calls") $(t_flag 'k3d ' "$calls") $(t_exists \
+    "$PX_OUT/state/px-k3d/scope-k3d-px.tsv")"
+  t_k2_seed_on k3d-px "$T_K1_A5" "$PX_OUT"
+  printf 'scope\tk3d-px\n' >"$PX_OUT/state/px-k3d/scope-k3d-px.tsv"
+  printf 'px|--servers 1\n' >"$T_K1_A5/k3d-clusters.txt"
+  t_shim_log_reset
+  t_k1_a5 PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-cluster" --backend k8s --class measurement \
+    -e PX_SCOPE_ID=k3d-px/px-selftest down --label k3d.cluster=px
+  t_equals down_label_deletes_namespace_then_k3d_cluster "0 yes no" "$T_STATUS $(awk '
+    / delete namespace px-selftest / && !n { n = NR } /^k3d cluster delete px/ { k = NR }
+    END { print (n && k > n) ? "yes" : "no" }' "$T_SHIM_LOG") $(t_exists \
+    "$PX_OUT/state/px-k3d/scope-k3d-px.tsv")"
+  t_k2_seed_on k3d-px "$T_K1_A5" "$PX_OUT"
+  printf 'scope\tk3d-px\n' >"$PX_OUT/state/px-k3d/scope-k3d-px.tsv"
+  printf 'px|--servers 1\n' >"$T_K1_A5/k3d-clusters.txt"
+  t_shim_log_reset
+  t_k1_a5 PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-cluster" --backend k8s --class validation \
+    -e PX_SCOPE_ID=k3d-px/px-selftest down
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals validation_run_end_deletes_only_the_namespace "0 yes no yes" "$T_STATUS $(t_flag \
+    'delete namespace px-selftest' "$calls") $(t_flag 'k3d ' "$calls") $(t_exists \
+    "$PX_OUT/state/px-k3d/scope-k3d-px.tsv")"
+  rm -f "$PX_OUT/state/px-k3d/scope-k3d-px.tsv" "$T_K1_A5/k3d-clusters.txt"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_shim_log_reset
+  t_k1_a5 "$T_BASH" "$T_BIN/px-cluster" --backend k8s --class measurement \
+    -e PX_SCOPE_ID=fake/px-selftest down --label k3d.cluster=px
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals down_label_without_a_k3d_record_deletes_no_k3d_cluster "0 yes no" "$T_STATUS $(t_flag \
+    'delete namespace px-selftest' "$calls") $(t_flag 'k3d ' "$calls")"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_shim_log_reset
+  t_k1_a5 "$T_BASH" "$T_BIN/px-cluster" --backend k8s -e PX_SCOPE_ID=fake/px-selftest \
+    down --label app=other
+  t_equals down_label_with_another_key_is_usage "2 yes no" "$T_STATUS $(t_flag \
+    'use k3d.cluster=NAME' "$T_STDERR") $(t_flag 'delete namespace' "$(cat "$T_SHIM_LOG")")"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-cluster" --backend k8s -e PX_SCOPE_ID=fake/px-selftest \
+    down --keep --label k3d.cluster=px
+  t_equals down_label_with_keep_is_usage "2 yes" "$T_STATUS $(t_flag \
+    'deletes the data that --keep keeps' "$T_STDERR")"
+  # A cluster targeted by --label is torn down even when the primary cluster has no recorded state,
+  # while dry-run mode (-n) only records the deletion in the execution plan.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  mkdir -p "$PX_OUT/state/px-k3d"
+  printf 'scope\tk3d-px\n' >"$PX_OUT/state/px-k3d/scope-k3d-px.tsv"
+  printf 'px|--servers 1\n' >"$T_K1_A5/k3d-clusters.txt"
+  t_shim_log_reset
+  t_k1_a5 PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster other \
+    -n down --label k3d.cluster=px
+  t_equals down_label_dry_run_plans_the_delete "0 yes no" "$T_STATUS $(t_flag \
+    "$(printf 'plan\tdelete\tpx-k3d delete --label k3d.cluster=px')" "$T_STDOUT") $(t_flag 'k3d ' \
+    "$(cat "$T_SHIM_LOG")")"
+  t_shim_log_reset
+  t_k1_a5 PX_K8S_CONTEXT=k3d-px "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster other \
+    down --label k3d.cluster=px
+  t_equals down_label_with_nothing_recorded_deletes_the_k3d_cluster "0 yes no" "$T_STATUS\
+ $(t_flag 'k3d cluster delete px' "$(cat "$T_SHIM_LOG")") $(t_exists \
+    "$PX_OUT/state/px-k3d/scope-k3d-px.tsv")"
+  rm -f "$PX_OUT/state/px-k3d/scope-k3d-px.tsv" "$T_K1_A5/k3d-clusters.txt"
+}
+
+## @description  Verifies the px-k3d token class, registry clients, and static rules for cluster
+##               create, push, login, and secrets.
+## @return       Records test assertions. Exit 0.
+t_group_k2_boundary() {
+  local root="$T_WORK/scan-k2" hits names=() code file
+  printf '# K2: the boundary of the local cluster manager and the registry\n'
+  mkdir -p "$root/bin" "$root/lib/backend" "$root/scripts"
+  cat >"$root/bin/px-k3d" <<'K2_EOF'
+#!/usr/bin/env bash
+# A fixture.
+k3d cluster list
+docker ps
+kubectl get pods
+skopeo copy a b
+K2_EOF
+  printf '#!/usr/bin/env bash\n# A fixture.\ncrane push a b\n' >"$root/lib/backend/compose.sh"
+  printf '#!/usr/bin/env bash\n# A fixture.\nx() { k3d version; }\n' >"$root/scripts/x.sh"
+  cat >"$root/bin/px-y" <<'K2_EOF'
+#!/usr/bin/env bash
+# A fixture.
+y="$_PXD_K3D"
+K2_EOF
+  hits="$(t_scan_root "$root")"
+  t_equals scan_holds_px_k3d_to_its_class "bin/px-k3d:4 bin/px-k3d:5 bin/px-k3d:6 bin/px-y:3\
+ lib/backend/compose.sh:3 scripts/x.sh:3" "$(printf '%s\n' "$hits" | cut -d: -f1,2 |
+    tr '\n' ' ' | sed 's/ $//')"
+  t_empty px_k3d_names_no_other_tool "$(grep -vE '^[[:space:]]*#' "$T_BIN/px-k3d" |
+    grep -E "$T_NOT_K3D_RE")"
+  mkdir -p "$root/stale/bin"
+  printf '#!/usr/bin/env bash\nnoop() { :; }\n' >"$root/stale/bin/px-k3d"
+  t_contains allowlist_stale_k3d_entry_is_reported 'bin/px-k3d: no k3d token left' \
+    "$(t_allowlist_stale "$root/stale")"
+  # Layer 2 runtime trap enforcement: verify that px-k3d invokes k3d via its resolved binary path,
+  # whereas a bare k3d invocation in shell code is intercepted and blocked by the trap.
+  t_k2_reset
+  t_shim_log_reset
+  t_k3d create
+  t_equals px_k3d_reaches_k3d_by_path "0 yes" "$T_STATUS $(t_flag 'k3d cluster create px' \
+    "$(cat "$T_SHIM_LOG")")"
+  t_k3d delete
+  rm -rf "$T_K2/trap"
+  mkdir -p "$T_K2/trap/bin"
+  cp -R "$PX_HOME/lib" "$PX_HOME/k8s" "$PX_HOME/docker" "$T_K2/trap/"
+  # Rewrite the copied script to invoke k3d by its bare command name directly in the shell so that
+  # the runtime trap function intercepts the call.
+  cat >"$T_K2/trap.sed" <<'K2_EOF'
+s|  px_timeout "$timeout" "$_PXD_K3D" "$@"|  k3d "$@"|
+K2_EOF
+  sed -f "$T_K2/trap.sed" "$T_BIN/px-k3d" >"$T_K2/trap/bin/px-k3d"
+  t_shim_log_reset
+  t_k8s "PX_HOME=$T_K2/trap" PX_K8S_CONTEXT=k3d-px "PX_K3S_IMAGE=$T_K3S_PIN" "$T_BASH" \
+    "$T_K2/trap/bin/px-k3d" create
+  t_equals px_k3d_bare_k3d_hits_the_trap "1 yes no" "$T_STATUS $(t_flag 'call blocked: k3d' \
+    "$T_STDERR") $(t_flag 'k3d ' "$(cat "$T_SHIM_LOG")")"
+  # Layer 3 positive and negative controls: verify that each fake registry client shim logs calls
+  # when invoked directly and that no harness entry point ever invokes a registry client.
+  IFS='|' read -r -a names <<<"$T_REGISTRY_NAMES"
+  t_shim_log_reset
+  t_with_shim "$T_BASH" "$T_WORK/probe/shim-names.sh" "${names[@]}"
+  t_equals registry_positive_control_records_each_client \
+    "$(printf '%s version\n' "${names[@]}")" "$(cat "$T_SHIM_LOG")"
+  t_empty negative_control_k2_round_reaches_no_registry_client "$(grep -E \
+    "^($T_REGISTRY_NAMES) " "$T_K1/calls.log" "$T_SHIM_LOG" 2>/dev/null | grep -v ' version$')"
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  t_shim_log_reset
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/exit-code.sh"
+  t_equals negative_control_k8s_run_reaches_no_registry_client "0 " "$T_STATUS $(grep -E \
+    "^($T_REGISTRY_NAMES|k3d) |^(docker )?(push|login|tag) " "$T_SHIM_LOG")"
+  # Audit non-comment source lines across the repository: only bin/px-k3d may invoke cluster
+  # creation, only sb_image_push may push images to a registry, and no code may perform a registry
+  # login or create a Kubernetes secret.
+  code="$(find "$PX_HOME/bin" "$PX_HOME/lib" "$PX_HOME/scripts" "$PX_HOME/k8s" \
+    "$PX_HOME/docker" "$PX_HOME/drivers" "$PX_HOME/suites" "$PX_HOME/plugins" -type f \
+    2>/dev/null | LC_ALL=C sort | while IFS= read -r file; do
+      t_in_scope "$file" || continue
+      grep -nH -vE '^[[:space:]]*#' "$file" | sed "s|^$PX_HOME/||" || true
+    done)"
+  t_empty k8s_backend_holds_no_cluster_create "$(grep -n 'cluster create' \
+    "$PX_HOME/lib/backend/k8s.sh")"
+  t_equals only_px_k3d_names_cluster_create "bin/px-k3d" "$(printf '%s\n' "$code" |
+    grep 'cluster create' | cut -d: -f1 | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
+  t_equals registry_push_only_in_sb_image_push "1 sb_image_push" "$(printf '%s\n' "$code" |
+    grep -cE 'px_compose_(engine|call)[^|]* push ') $(awk '/^[a-z_]+\(\) \{/ { f = $1 }
+    /px_compose_(engine|call)[^|]* push / { sub(/\(\)/, "", f); print f }' \
+    "$PX_HOME/lib/backend/compose.sh")"
+  t_empty no_registry_login_in_the_tree "$(printf '%s\n' "$code" |
+    grep -E '(^|[^[:alnum:]_-])login([^[:alnum:]_-]|$)')"
+  t_empty no_secret_creation_in_the_tree "$(printf '%s\n' "$code" |
+    grep -E 'create secret|kubectl create|px_k8s_call [0-9-]+ create ')"
+  t_empty k8s_contract_has_32_functions "$(t_backend_verbs "$PX_HOME/lib/backend/k8s.sh")\
+$(t_backend_verbs "$PX_HOME/lib/backend/compose.sh")$([ "$(sb_contract_functions | grep -c .)" \
+    = 32 ] || echo count)"
+}
+
+# ---------------------------------------------------------------------------
+# Distributed Pherf tier on Kubernetes
+# ---------------------------------------------------------------------------
+# Every test case executes against the fake kubectl shim and the stub controller. The fake
+# kubectl creates Deployment pods with names that carry no ordinal, and the stub controller serves
+# host curl requests routed through the fake port-forward loopback tunnel because it ignores the
+# URL host.
+
+# Pod names assigned by the fake kubectl shim to the tier pods during a fresh provision, where the
+# controller Deployment is applied first followed by the two-replica agent Deployment.
+T_K5_C='pherf-controller-5c9f7d8b6-fk0001'
+T_K5_A0='pherf-agent-5c9f7d8b6-fk0002'
+T_K5_A1='pherf-agent-5c9f7d8b6-fk0003'
+
+## @description  Runs px-pherf (option...) on the Kubernetes backend against the fake kubectl shim
+##               and the stub controller in the Kubernetes state directory.
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
+t_k5_pherf() {
+  t_k8s "PATH=$T_H3_BIN:$T_SHIM_DIR:$PATH" "$T_BASH" "$T_BIN/px-pherf" --backend k8s \
+    --cluster selftest --class validation "$@"
+}
+
+## @description  Populates the stub GET /v1/agents response in the state directory (agent
+##               id:state...).
+## @return       Exit 0.
+t_k5_agents() { T_A2_STATE=$T_K8S_STATE t_h3_agents agents "$@"; }
+
+## @description  Provisions a fresh selftest deployment with the Pherf tier in the fake kubectl
+##               state and resets the stub controller with two IDLE agents.
+## @return       Sets T_STATUS from the provision call. Exit 0.
+t_k5_provision() {
+  t_k8s_provision -e PX_PHERF=1
+  T_A2_STATE=$T_K8S_STATE t_h3_reset
+  t_k5_agents "$T_K5_A0:IDLE" "$T_K5_A1:IDLE"
+}
+
+## @description  Reports the process state of a tunnel (pid) via t_proc_state, or none when the
+##               tunnel record contains no PID.
+## @return       Writes the state word to stdout. Exit 0.
+t_k5_tunnel_state() { if [ -n "$1" ]; then t_proc_state "$1"; else printf none; fi; }
+
+## @description  Outputs the sorted basenames of all files in a directory (directory) on one line.
+## @return       Writes the space-separated file names to stdout. Exit 0.
+t_k5_names() {
+  find "$1" -type f 2>/dev/null | sed 's|.*/||' | LC_ALL=C sort | paste -sd ' ' -
+}
+
+## @description  Extracts rendered tier manifest documents (render dir) matching the specified
+##               resource kinds (kind regular expression).
+## @return       Writes one flattened line per matching document to stdout. Exit 0.
+t_k5_docs() {
+  local file
+  for file in "$1"/groups/pherf/*.yaml; do
+    t_k8s_docs "$file"
+  done | sed 's/| */|/g' | grep -E "\\|kind: ($2)\\|"
+}
+
+## @description  Verifies rendered Kubernetes manifests for the tier: controller, claim, Service,
+##               agents, quorum ConfigMap, and mesh rules.
+## @return       Records test assertions. Exit 0.
+t_group_k5_render() {
+  local dir g x doc bad="" file got want line on off name
+  printf '# K5: the render of the tier\n'
+  t_mgen --class validation --cluster k5 -e PX_PHERF=1
+  dir="$T_K8S_OUT/deploy-k8s/k5"
+  g="$dir/groups/pherf"
+  t_equals k5_render_writes_the_three_tier_files "0 50-pherf-target.yaml 51-pherf-controller.yaml\
+ 52-pherf-agent.yaml" "$T_STATUS $(t_k5_names "$g")"
+  # Verify that the controller renders as a single-replica Deployment with a persistent volume
+  # claim mounted at its run directory and a rollout strategy that never runs two pods concurrently
+  # against that directory.
+  doc="$(t_k5_docs "$dir" Deployment | grep '|name: pherf-controller|')"
+  t_equals k5_render_controller_is_one_replica_with_a_claim_at_the_run_dir \
+    "yes yes yes yes yes yes" "$(t_flag '|replicas: 1|' "$doc") $(t_flag \
+    '|strategy:|type: Recreate|' "$doc") $(t_flag \
+    '|persistentVolumeClaim:|claimName: data-pherf-controller-0' "$doc") $(t_flag \
+    '|mountPath: /var/lib/pherf/run|' "$doc") $(t_flag '|args:|- controller|- start|' \
+    "$doc") $(t_flag '|storageClassName: local-path|' "$(t_k5_docs "$dir" \
+    PersistentVolumeClaim | grep '|name: data-pherf-controller-0|')")"
+  doc="$(t_k5_docs "$dir" Service)"
+  t_equals k5_render_controller_service_is_cluster_ip_with_8780_and_8790 \
+    "1 yes no http-rest:8780:http http-agent:8790:http" "$(printf '%s\n' "$doc" | grep -c .)\
+ $(t_flag '|type: ClusterIP|' "$doc") $(t_flag 'clusterIP: None' "$doc") $(printf '%s\n' \
+    "$doc" | tr '|' '\n' | awk '/- name: / { n = $3 } /port: / && !/target/ { p = $2 }
+      /appProtocol: / { printf "%s%s:%s:%s", s, n, p, $2; s = " " }')"
+  doc="$(t_k5_docs "$dir" Deployment | grep '|name: pherf-agent|')"
+  line=PHERF_ZOOKEEPER
+  t_equals k5_render_agents_are_a_deployment_named_by_the_pod "yes yes yes yes yes yes" \
+    "$(t_flag '|replicas: 2|' "$doc") $(t_flag '|type: Recreate|' "$doc") $(t_flag \
+    '|- name: PHERF_AGENT_ID|valueFrom:|fieldRef:|fieldPath: "metadata.name"|' "$doc") $(t_flag \
+    '|- name: PHERF_CONTROLLER|value: "http://pherf-controller:8790"|' "$doc") $(t_flag \
+    "|- name: PHERF_ZOOKEEPER|valueFrom:|configMapKeyRef:|name: pherf-target|key: $line|" \
+    "$doc") $(t_flag '|args:|- agent|- start|' "$doc")"
+  t_equals k5_render_harness_quorum_is_the_harness_zookeeper "yes 1" "$(t_flag \
+    '|name: pherf-target|' "$(t_k5_docs "$dir" ConfigMap)") $(grep -c \
+    '^  PHERF_ZOOKEEPER: "zookeeper-0:2181"$' "$g/50-pherf-target.yaml" 2>/dev/null)"
+  # Verify that an external target render records the operator-supplied quorum string only in a
+  # single ConfigMap and generates manifests for the Pherf tier alone.
+  t_mgen --class validation --cluster k5x -e PX_PHERF=1 -e PX_PHERF_TARGET=external \
+    -e PX_PHERF_ZOOKEEPER=zk1.k5.invalid:2181
+  x="$T_K8S_OUT/deploy-k8s/k5x"
+  t_equals k5_render_external_quorum_is_only_in_the_configmap "0 groups/pherf/50-pherf-target.yaml\
+ 1 00-namespace.yaml 10-env.yaml 11-conf.yaml 0 3" "$T_STATUS $(cd "$x" 2>/dev/null &&
+    grep -rl zk1.k5.invalid . | sed 's|^\./||' | tr '\n' ' ' | sed 's/ $//') $(cat \
+    "$x"/groups/pherf/*.yaml 2>/dev/null | grep -c zk1.k5.invalid) $(t_k5_names \
+    "$x/manifests") $(cat "$x"/manifests/*.yaml \
+    "$x"/groups/*/*.yaml 2>/dev/null | grep -cE '^kind: (StatefulSet|Job|Pod)$') $(cat \
+    "$x"/groups/*/*.yaml 2>/dev/null | grep -cE '^kind: (Deployment|PersistentVolumeClaim)$')"
+  # Verify that the Kubernetes and Compose generators reject invalid tier configurations with
+  # identical diagnostic messages.
+  bad=""
+  for line in PX_PHERF_TARGET=external PX_PHERF_ZOOKEEPER=zk1@k5.invalid:2181 \
+    PX_PHERF_ZOOKEEPER=zk1.k5.invalid:2181 PX_PHERF_AGENT_COUNT=3; do
+    set -- -e "$line"
+    [ "${line%%=*}" != PX_PHERF_ZOOKEEPER ] || [ "${line#*zk1.}" != "$line" ] ||
+      set -- "$@" -e PX_PHERF_TARGET=external
+    t_mgen --class validation --cluster k5r -e PX_PHERF=1 "$@" --check
+    got="${T_STDERR%%"$PX_NL"*}"
+    got="$T_STATUS ${got#*: }"
+    t_gen --class validation --cluster k5r -e PX_PHERF=1 "$@" --check
+    want="${T_STDERR%%"$PX_NL"*}"
+    want="$T_STATUS ${want#*: }"
+    [ "$got" = "$want" ] && [ "${got%% *}" = 2 ] || bad="$bad [$*] [$want] [$got];"
+  done
+  t_empty k5_render_refuses_what_compose_refuses "$bad"
+  bad=""
+  for line in harness external; do
+    set -- -e PX_PHERF=1
+    [ "$line" = harness ] || set -- "$@" -e PX_PHERF_TARGET=external \
+      -e PX_PHERF_ZOOKEEPER=zk1.k5.invalid:2181
+    t_mgen --class measurement --cluster k5t "$@" --check
+    got=$T_STDOUT
+    t_gen --class measurement --cluster k5t "$@" --check
+    [ "$T_STDOUT" = "$got" ] && [ -n "$got" ] || bad="$bad $line: [$T_STDOUT] [$got];"
+  done
+  t_empty k5_generators_give_the_same_tier_rows "$bad"
+  t_equals k5_render_requests_count_the_tier "Deployment pherf-controller 1 250 1024 1 10|\
+Deployment pherf-agent 2 375 1536 0 0|4096" "$(grep '^Deployment' "$dir/requests.tsv" |
+    tr '\t' ' ' | paste -sd '|' -)|$(sed -n 's/^PX_GROUP_PHERF_MEM_MIB=//p' \
+    "$dir/topology.env")"
+  # Verify that the rendered tier manifests satisfy all baseline manifest invariants: namespace and
+  # cluster labels, Guaranteed QoS under the CPU-to-memory sizing rule, unprivileged container
+  # security contexts, no host exposure, and protocol-prefixed Service port names.
+  bad="$(t_k8s_docs "$g"/*.yaml | grep -vF '|  namespace: px-k5|'
+    t_k8s_docs "$g"/*.yaml | grep -vF 'px.harness.cluster: "k5"')"
+  for file in "$g"/*.yaml; do
+    awk '/^ *requests:$/ { r = 1; l = 0; next } /^ *limits:$/ { l = 1; r = 0; next }
+      r && /cpu:|memory:/ { req[$1] = $2 } l && /cpu:|memory:/ { lim[$1] = $2 }
+      /^ *(readinessProbe|volumeMounts):/ { r = l = 0 }
+      END { for (k in req) if (req[k] != lim[k]) bad = 1; for (k in lim) if (req[k] != lim[k])
+        bad = 1; exit bad }' "$file" || bad="$bad ${file##*/} requests;"
+  done
+  while IFS= read -r line; do
+    for want in 'runAsNonRoot: true' "runAsUser: $(id -u)" 'allowPrivilegeEscalation: false' \
+      '- ALL' 'type: RuntimeDefault' 'enableServiceLinks: false' \
+      'automountServiceAccountToken: false' '|- name: px|'; do
+      [[ $line == *"$want"* ]] || bad="$bad [$want]"
+    done
+  done <<EOF
+$(t_k5_docs "$dir" Deployment)
+EOF
+  bad="$bad$(grep -hE 'type: (NodePort|LoadBalancer)|hostPort|hostNetwork|hostPID|hostIPC' \
+    "$g"/*.yaml)$(cat "$g"/*.yaml | awk '/^ *limits:$/ { l = 1; next } l && /cpu:/ { c = $2 }
+    l && /memory:/ { m = $2; sub(/Mi$/, "", m); l = 0
+      if (c != int((m * 250 + 1023) / 1024) "m") print m, c }')$(awk '/^kind: Service$/ { s = 1 }
+    /^kind: Deployment$/ { s = 0 } s && /- name: / { n = $3 }
+    s && /appProtocol: / { if (index(n, $2 "-") != 1) print n, $2 }' "$g"/*.yaml)"
+  t_equals k5_tier_render_passes_the_k1_sweeps "2 " "$(t_k5_docs "$dir" Deployment |
+    grep -c .) $bad"
+  t_equals k5_tier_probes_are_readiness_only "controller agent|0" "$(cat "$g"/*.yaml | awk '
+    /readinessProbe:/ { r = 1; next } r && /- \/opt\/pherf\/healthcheck.sh$/ { getline
+      sub(/^ *- /, ""); printf "%s%s", s, $0; s = " "; r = 0 }')|$(cat "$g"/*.yaml |
+    grep -cE 'livenessProbe|startupProbe')"
+  # Verify that the image presence check includes the Pherf image, which the controller and agent
+  # pods pull from the local node cache just like the core harness image.
+  want="$(sed -n 's/^PX_PHERF_IMAGE_TAG=//p' "$dir/topology.env")"
+  printf 'docker.io/library/%s\n' "$(sed -n 's/^ *image: "\(.*\)"$/\1/p' \
+    "$dir/manifests/28-regionserver.yaml")" >"$T_K8S_STATE/k8s-images"
+  t_k8s_sb sb_image_present "$dir"
+  line="$T_STATUS $(printf '%s\n' "$T_STDOUT" | awk -F '\t' -v w="$want" \
+    '$1 == w { print ($2 == "") ? "absent" : $2 }')"
+  printf 'docker.io/library/%s\n' "$want" >>"$T_K8S_STATE/k8s-images"
+  t_k8s_sb sb_image_present "$dir"
+  t_equals k5_image_present_names_the_pherf_image "6 absent 0 docker.io/library/$want Never" \
+    "$line $T_STATUS $(printf '%s\n' "$T_STDOUT" | awk -F '\t' -v w="$want" \
+    '$1 == w { print $2 }') $(sed -n 's/^ *imagePullPolicy: //p' "$g"/*.yaml | LC_ALL=C sort -u)"
+  rm -f "$T_K8S_STATE/k8s-images"
+  # Verify that enabling the service mesh overlay enrolls the tier pods in the mesh automatically
+  # without further opt-in, leaves the core cluster pods outside the mesh unless PX_K8S_MESH_CORE
+  # opts them in, and preserves the setup Job's sidecar opt-out.
+  t_mgen --class validation --cluster k5m -e PX_PHERF=1 --out deploy-k8s/k5-off
+  off="$T_K8S_OUT/deploy-k8s/k5-off"
+  t_mgen --class validation --cluster k5m -e PX_PHERF=1 -e PX_K8S_MESH=1 --out deploy-k8s/k5-on
+  on="$T_K8S_OUT/deploy-k8s/k5-on"
+  bad=""
+  for name in pherf-controller pherf-agent; do
+    [ "$(t_flag '|metadata:|annotations:|sidecar.istio.io/inject: "true"|' \
+      "$(t_k5_docs "$on" Deployment | grep "|name: $name|")")" = yes ] || bad="$bad $name;"
+  done
+  t_equals k5_mesh_puts_the_tier_in_with_no_opt_in "0 yes yes" "$T_STATUS$bad $(t_flag \
+    'sidecar.istio.io/inject: "false"' "$(t_k8s_docs "$on/manifests/28-regionserver.yaml" |
+    grep '|kind: StatefulSet|')") $(t_flag 'sidecar.istio.io/inject: "false"' \
+    "$(t_k8s_docs "$on/manifests/30-setup.yaml" | grep '|kind: Job|')")"
+  t_equals k5_mesh_overlay_adds_only_metadata "yes yes" "$(t_exists "$off/groups/pherf")\
+ $(t_exists "$on/groups/pherf")$(diff -r "$off" "$on" | grep '^[<>]' |
+    grep -vE '^> +(istio-injection: "enabled"|annotations:)$' |
+    grep -vE '^> +sidecar\.istio\.io/inject: "(false|true)"$')"
+  t_equals k5_flat_render_has_no_tier_annotation "0 0" "$(cat "$off"/groups/pherf/*.yaml |
+    grep -c 'sidecar.istio.io/inject') $(grep -rc 'istio-injection' "$off" | awk -F: \
+    '{ s += $2 } END { print s }')"
+}
+
+## @description  Verifies Kubernetes backend management of the tier Deployments: group startup,
+##               pod-name replica numbering, kubectl scale, group stop, and teardown.
+## @return       Records test assertions. Exit 0.
+t_group_k5_backend() {
+  local calls dir
+  printf '# K5: the backend for the tier\n'
+  t_k5_provision
+  dir="$T_K8S_OUT/deploy-k8s/selftest"
+  t_shim_log_reset
+  t_k8s_sb sb_group_start fake/px-selftest pherf 10
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k5_group_start_dry_runs_every_tier_file_first "yes 3" "$(printf '%s\n' "$calls" | awk '
+    / apply --dry-run=client -f / { d[$NF] = 1; if (a) late = 1; next }
+    / apply -f / { a = 1; if (!(($NF) in d)) bad = 1; n++ }
+    END { print (n > 0 && !bad && !late) ? "yes" : "no" }') $(printf '%s\n' "$calls" |
+    grep -c ' apply -f .*/groups/pherf/5[0-2]-pherf-')"
+  t_equals k5_group_start_waits_for_the_deployment_replicas "$(t_rows 3 pherf-agent 0 ready \
+    pherf-agent 1 ready pherf-controller 0 ready)" "$(printf '%s\n' "$T_STDOUT" | cut -f1-3)"
+  t_equals k5_group_start_makes_the_pods_and_the_claim "0 2 1 yes" "$T_STATUS $(grep -c \
+    '^pherf-agent-5c9f7d8b6-' "$T_K8S_STATE/k8s-pods.txt") $(grep -c \
+    '^pherf-controller-5c9f7d8b6-' "$T_K8S_STATE/k8s-pods.txt") $(grep -qx \
+    data-pherf-controller-0 "$T_K8S_STATE/k8s-pvc.txt" && echo yes || echo no)"
+  # Because Deployment pods carry no StatefulSet ordinal, the backend assigns replica indices for
+  # a role in pod-name order, sorting live pods first and Terminating pods after them.
+  t_k8s_pod pherf-agent-5c9f7d8b6-fk0000 pherf-agent '' '' '' Deployment | awk -F '|' \
+    -v OFS='|' '{ $7 = "2026-01-03T00:00:09Z"; print }' >>"$T_K8S_STATE/k8s-pods.txt"
+  t_k8s_sb sb_list fake/px-selftest pherf-agent
+  t_equals k5_list_numbers_replicas_by_pod_name "$(t_rows 4 pherf-agent 0 "$T_K5_A0" running \
+    pherf-agent 1 "$T_K5_A1" running pherf-agent 2 pherf-agent-5c9f7d8b6-fk0000 stopped)" \
+    "$(printf '%s\n' "$T_STDOUT" | cut -f1-4)"
+  grep -v '^pherf-agent-5c9f7d8b6-fk0000|' "$T_K8S_STATE/k8s-pods.txt" >"$T_K1/pods.new"
+  mv "$T_K1/pods.new" "$T_K8S_STATE/k8s-pods.txt"
+  # Because an evicted Deployment pod remains in the pod listing alongside the replacement created
+  # by its ReplicaSet, it is ordered after the live pods and the role's readiness barrier does not
+  # stop on it.
+  t_k8s_pod pherf-agent-5c9f7d8b6-fk0000 pherf-agent '' '' '' Deployment evicted \
+    >>"$T_K8S_STATE/k8s-pods.txt"
+  t_k8s_sb sb_list fake/px-selftest pherf-agent
+  t_equals k5_list_numbers_a_failed_replica_after_the_live_ones "$(t_rows 3 pherf-agent 0 \
+    "$T_K5_A0" pherf-agent 1 "$T_K5_A1" pherf-agent 2 pherf-agent-5c9f7d8b6-fk0000)" \
+    "$(printf '%s\n' "$T_STDOUT" | cut -f1-3)"
+  t_k8s_sb sb_wait_ready fake/px-selftest 10 pherf-agent
+  t_equals k5_wait_passes_beside_an_evicted_replica 0 "$T_STATUS"
+  grep -v '^pherf-agent-5c9f7d8b6-fk0000|' "$T_K8S_STATE/k8s-pods.txt" >"$T_K1/pods.new"
+  mv "$T_K1/pods.new" "$T_K8S_STATE/k8s-pods.txt"
+  # Verify that scaling a Deployment down waits until the removed replica has fully disappeared,
+  # which is delayed while the removed pod remains in the Terminating state.
+  t_mgen --class validation --cluster selftest -e PX_PHERF=1 -e PX_PHERF_AGENT_COUNT=1
+  printf '2\n' >"$T_K8S_STATE/scale-lingers"
+  t_shim_log_reset
+  t_k8s_sb sb_scale fake/px-selftest pherf-agent 1 10
+  t_equals k5_scale_waits_until_the_removed_replica_is_gone "0 yes 1 no" "$T_STATUS $(t_flag \
+    'scale deployment pherf-agent --replicas=1' "$(cat "$T_SHIM_LOG")") $(grep -c \
+    '^pherf-agent-' "$T_K8S_STATE/k8s-pods.txt") $(t_flag doomed \
+    "$(cat "$T_K8S_STATE/k8s-pods.txt")")"
+  rm -f "$T_K8S_STATE/scale-lingers"
+  t_equals k5_scale_applies_the_env_and_not_the_deployment "yes no" "$(t_flag \
+    "apply -f $dir/manifests/10-env.yaml" "$(cat "$T_SHIM_LOG")") $(t_flag \
+    '52-pherf-agent.yaml' "$(cat "$T_SHIM_LOG")")"
+  # Verify that stopping the group deletes the group's Deployments while retaining the controller's
+  # persistent volume claim.
+  t_shim_log_reset
+  t_k8s_sb sb_group_stop fake/px-selftest pherf 10
+  t_equals k5_group_stop_deletes_the_deployments_and_keeps_the_claim "0 yes 0 yes yes" \
+    "$T_STATUS $(t_flag \
+    'delete statefulsets,deployments -l px.harness.cluster=selftest,px.harness.group=pherf' \
+    "$(cat "$T_SHIM_LOG")") $(grep -c '^pherf-' "$T_K8S_STATE/k8s-pods.txt") $(grep -qx \
+    data-pherf-controller-0 "$T_K8S_STATE/k8s-pvc.txt" && echo yes || echo no) $(grep -q \
+    '^regionserver-0|' "$T_K8S_STATE/k8s-pods.txt" && echo yes || echo no)"
+  # Verify that a full teardown deletes both the Deployments and the persistent volume claim,
+  # whereas a retained teardown (--keep) preserves the claim.
+  t_k5_provision
+  t_k8s_sb sb_group_start fake/px-selftest pherf 10
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down --keep
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k5_teardown_keep_retains_the_claim "0 yes no yes 0" "$T_STATUS $(t_flag \
+    'delete statefulsets,deployments,jobs,pods -l px.harness.cluster=selftest' "$calls")\
+ $(t_flag 'delete pvc' "$calls") $(grep -qx data-pherf-controller-0 \
+    "$T_K8S_STATE/k8s-pvc.txt" && echo yes || echo no) $(grep -c . "$T_K8S_STATE/k8s-deploy.txt")"
+  t_k5_provision
+  t_k8s_sb sb_group_start fake/px-selftest pherf 10
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k5_teardown_deletes_the_deployments_and_the_claim "0 yes yes yes" "$T_STATUS $(t_flag \
+    'delete statefulsets,deployments,jobs,pods -l px.harness.cluster=selftest' "$calls")\
+ $(t_flag 'delete pvc -l px.harness.cluster=selftest' "$calls") $(t_flag \
+    'get statefulsets,deployments,jobs,pods,pvc -l px.harness.cluster=selftest' "$calls")"
+  t_k8s_provision
+  t_shim_log_reset
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down
+  t_equals k5_teardown_of_a_render_without_the_tier_names_no_deployment "0 no" "$T_STATUS\
+ $(t_flag deployments "$(cat "$T_SHIM_LOG")")"
+  # When a newly scheduled pod has not yet been authorized for its assigned node by the node
+  # authorizer, the kubelet transiently reports CreateContainerConfigError with "failed to sync
+  # configmap cache" and retries container creation. The readiness barrier treats that transient
+  # condition as pending until its timeout expires, whereas any other configuration error aborts
+  # the barrier immediately.
+  t_k5_config_pod 'failed to sync configmap cache: timed out waiting for the condition'
+  cp "$T_K1/ready-pods" "$T_K8S_STATE/k8s-next.txt"
+  printf '2\n' >"$T_K8S_STATE/k8s-next-after"
+  t_k8s_sb sb_wait_ready fake/px-selftest 10
+  t_equals k5_wait_holds_a_configmap_sync_error_as_pending "0 ready no" "$T_STATUS $(printf \
+    '%s\n' "$T_STDOUT" | awk -F '\t' '$1 == "client" { print $3 }') $(t_flag \
+    'terminated while the barrier waited' "$T_STDERR")"
+  # If a pod disappears between the inventory listing and the subsequent query for its waiting
+  # message, the readiness barrier treats it as pending and defers the decision to the next poll.
+  t_k5_config_pod 'configmap "px-env" not found'
+  awk -F '|' -v OFS='|' '$1 == "client-0" { $25 = "doomed:1" } { print }' \
+    "$T_K8S_STATE/k8s-pods.txt" >"$T_K1/pod"
+  mv "$T_K1/pod" "$T_K8S_STATE/k8s-pods.txt"
+  cp "$T_K1/ready-pods" "$T_K8S_STATE/k8s-next.txt"
+  printf '2\n' >"$T_K8S_STATE/k8s-next-after"
+  t_k8s_sb sb_wait_ready fake/px-selftest 10
+  t_equals k5_wait_holds_a_pod_gone_before_its_message_read_as_pending "0 ready no no" \
+    "$T_STATUS $(printf '%s\n' "$T_STDOUT" | awk -F '\t' '$1 == "client" { print $3 }') $(t_flag \
+    'did not read the waiting message' "$T_STDERR") $(t_flag 'terminated while' "$T_STDERR")"
+  t_k5_config_pod 'configmap "px-env" not found'
+  t_k8s_sb sb_wait_ready fake/px-selftest 10
+  t_equals k5_wait_stops_on_another_config_error "3 yes" "$T_STATUS $(t_flag \
+    'client/0(CreateContainerConfigError: configmap "px-env" not found)' "$T_STDERR")"
+  t_k5_config_pod 'failed to sync configmap cache: timed out waiting for the condition'
+  t_k8s_sb sb_wait_ready fake/px-selftest 1
+  t_equals k5_wait_expiry_reports_the_last_configmap_message "4 yes yes" "$T_STATUS $(t_flag \
+    'readiness barrier expired' "$T_STDERR") $(t_flag \
+    'client/0(failed to sync configmap cache: timed out waiting for the condition)' "$T_STDERR")"
+}
+
+## @description  Seeds the core scope with pod client-0 waiting on CreateContainerConfigError with
+##               a given waiting message (message), saving the ready pods in T_K1/ready-pods.
+## @return       Exit 0.
+t_k5_config_pod() {
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  cp "$T_K8S_STATE/k8s-pods.txt" "$T_K1/ready-pods"
+  t_k8s_pod client-0 client 0 '' '' '' config >"$T_K1/pod"
+  grep -v '^client-0|' "$T_K8S_STATE/k8s-pods.txt" >>"$T_K1/pod"
+  mv "$T_K1/pod" "$T_K8S_STATE/k8s-pods.txt"
+  printf 'client-0|%s\n' "$1" >"$T_K8S_STATE/k8s-waiting.txt"
+}
+
+## @description  Verifies px-pherf and the pherf-distributed driver on Kubernetes, covering the
+##               loopback tunnel, pod-name agent IDs, and kubectl agent scaling.
+## @return       Records test assertions. Exit 0.
+t_group_k5_fleet() {
+  local calls record pid run line args=() scenario schema new dir="$T_A2_OUT/deploy/a2"
+  printf '# K5: px-pherf and the driver through a loopback tunnel\n'
+  t_k5_provision
+  t_shim_log_reset
+  t_k5_pherf start
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k5_px_pherf_reaches_the_api_through_a_loopback_tunnel "0 yes no yes" "$T_STATUS\
+ $(t_flag "port-forward --address 127.0.0.1 pod/$T_K5_C :8780" "$calls") $(t_flag \
+    " exec -i $T_K5_C " "$calls") $(t_flag \
+    'GET /v1/agents' "$(cat "$T_K8S_STATE/pherf/calls.log" 2>/dev/null)")"
+  t_equals k5_agent_wait_expects_the_pod_names "$T_K5_A0 IDLE|$T_K5_A1 IDLE" \
+    "$(printf '%s\n' "$T_STDOUT" | cut -f1,2 | tr '\t' ' ' | paste -sd '|' -)"
+  record="$T_K8S_OUT/state/k8s/tunnel-fake_px-selftest_pherf-controller_0_rest.tsv"
+  pid="$(cut -f1 "$record" 2>/dev/null)"
+  t_k5_pherf status
+  t_equals k5_px_pherf_status_reuses_the_tunnel "0 pherf 3 3 up 2 $pid run" "$T_STATUS $(printf \
+    '%s\n' "$T_STDOUT" | sed -n 1p | tr '\t' ' ') $(printf '%s\n' "$T_STDOUT" |
+    grep -c '^pherf-agent-5c9f7d8b6-') $(cut -f1 "$record" 2>/dev/null) $(t_k5_tunnel_state "$pid")"
+  # Verify that on Kubernetes the agent readiness wait counts IDLE agents and aborts immediately
+  # if any agent reports the FAULTED state.
+  t_k5_agents "$T_K5_A0:IDLE"
+  t_k5_pherf -e PX_TIMEOUT_READY=2 --keep start
+  t_equals k5_agent_wait_counts_the_idle_agents "4 yes" "$T_STATUS $(t_flag \
+    ' 1 of 2 agents IDLE' "$T_STDERR")"
+  t_k5_agents "$T_K5_A0:IDLE" "$T_K5_A1:FAULTED"
+  t_k5_pherf -e PX_TIMEOUT_READY=2 --keep start
+  t_equals k5_agent_wait_stops_on_a_faulted_agent "3 yes" "$T_STATUS $(t_flag \
+    "$T_K5_A1 is FAULTED, and only a reset clears it: the fixture fault" "$T_STDERR")"
+  t_k5_agents "$T_K5_A0:IDLE" "$T_K5_A1:IDLE"
+  # Verify that replacing the controller pod terminates the existing port-forward tunnel and opens
+  # a new tunnel to the replacement pod.
+  t_k8s "$T_SHIM_DIR/kubectl" --context fake --namespace px-selftest delete pod "$T_K5_C"
+  t_shim_log_reset
+  : >"$T_K8S_STATE/k8s-forward.log"
+  t_k5_pherf status
+  new="$(awk -F '|' '$3 == "pherf-controller" { print $1 }' "$T_K8S_STATE/k8s-pods.txt")"
+  t_equals k5_controller_replacement_opens_a_new_tunnel "0 yes yes gone yes" "$T_STATUS\
+ $([ -n "$new" ] && [ "$new" != "$T_K5_C" ] && echo yes || echo no) $(t_flag \
+    "port-forward --address 127.0.0.1 pod/$new :8780" "$(cat "$T_SHIM_LOG")")\
+ $(t_k5_tunnel_state "$pid") $(t_flag "ended pod/$T_K5_C" "$(cat "$T_K8S_STATE/k8s-forward.log")")"
+  pid="$(cut -f1 "$record" 2>/dev/null)"
+  # Verify that px-pherf scale executes kubectl scale against the pherf-agent Deployment and waits
+  # for the target number of agents to become IDLE.
+  t_k5_agents "$T_K5_A0:IDLE"
+  t_shim_log_reset
+  # Because the seeded cluster has no persisted cluster record, the scale invocation passes
+  # PX_PHERF=1 explicitly just as cluster bring-up would have.
+  t_k5_pherf -e PX_K8S_STORAGE_CLASS=local-path -e PX_PHERF=1 scale 1
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k5_px_pherf_scale_issues_kubectl_scale "0 yes 0 1 1" "$T_STATUS $(t_flag \
+    'kubectl --context fake --namespace px-selftest scale deployment pherf-agent --replicas=1' \
+    "$calls") $(printf '%s\n' "$calls" | sed -n '/ scale deployment /,$p' | grep -c \
+    'apply -f .*52-pherf-agent.yaml') $(grep -c \
+    "${PX_TAB}pherf-agent$PX_TAB" "$T_K8S_OUT/deploy-k8s/selftest/services.tsv") $(printf '%s\n' \
+    "$T_STDOUT" | awk -F '\t' '$2 == "IDLE"' | grep -c .)"
+  t_k5_pherf scale 0
+  t_equals k5_px_pherf_scale_refuses_a_count_out_of_range "2 yes" "$T_STATUS $(t_flag \
+    'an agent count of 1 to 9' "$T_STDERR")"
+  # Verify that failure to establish a port-forward tunnel to the controller is reported as an
+  # infrastructure anomaly.
+  : >"$T_K8S_STATE/k8s-forward-fails"
+  [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+  t_k5_pherf status
+  t_equals k5_controller_without_a_tunnel_is_an_anomaly "3 yes" "$T_STATUS $(t_flag \
+    'unable to forward port' "$T_STDERR")"
+  rm -f "$T_K8S_STATE/k8s-forward-fails"
+  t_k5_pherf status
+  pid="$(cut -f1 "$record" 2>/dev/null)"
+  line="$T_STATUS $(t_k5_tunnel_state "$pid")"
+  t_k5_pherf stop
+  t_equals k5_px_pherf_stop_releases_the_tunnel "0 run 0 no gone 0" "$line $T_STATUS $(t_exists \
+    "$record") $(t_k5_tunnel_state "$pid") $(grep -c '^pherf-' "$T_K8S_STATE/k8s-pods.txt")"
+  # Verify that a failed start command stops the tier group by default and releases the tunnel
+  # opened during startup. The preceding scale command left one agent in the rendered topology,
+  # while the stub controller reports zero registered agents.
+  t_k5_agents
+  : >"$T_K8S_STATE/k8s-forward.log"
+  line="$(grep -c . "$T_WORK/forward.pids" 2>/dev/null)" || line=0
+  t_k5_pherf -e PX_TIMEOUT_READY=2 start
+  pid="$(sed -n "$((line + 1))p" "$T_WORK/forward.pids" 2>/dev/null)"
+  t_equals k5_failed_start_releases_the_tunnel "4 no gone yes 0" "$T_STATUS $(t_exists \
+    "$record") $(t_k5_tunnel_state "$pid") $(t_flag 'ended pod/pherf-controller-' \
+    "$(cat "$T_K8S_STATE/k8s-forward.log")") $(grep -c '^pherf-' "$T_K8S_STATE/k8s-pods.txt")"
+  t_k5_agents "$T_K5_A0:IDLE" "$T_K5_A1:IDLE"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down
+  # Verify that the pherf-distributed driver executes unchanged against an external-target
+  # Kubernetes deployment: it interacts only through backend contract calls, running curl inside
+  # pherf-controller 0, and waits for the required count of IDLE agents just as px-pherf does on
+  # Kubernetes.
+  rm -rf "$T_K1_A5"
+  mkdir -p "$T_K1_A5"
+  # Configure the fake metrics server to report 256 MiB per pod so the post-run peak memory check
+  # passes cleanly.
+  printf '256Mi\n' >"$T_K1_A5/top-mem"
+  t_mgen --class validation --cluster selftest -e PX_PHERF=1 -e PX_PHERF_TARGET=external \
+    -e PX_PHERF_ZOOKEEPER=zk1.k5.invalid:2181 --out deploy-k8s/k5drv
+  rm -rf "$PX_OUT/state/k8s" "$PX_OUT/state/scope-k8s-selftest" \
+    "$PX_OUT/state/cluster-selftest.env"
+  t_k8s "PX_FAKE_STATE_DIR=$T_K1_A5" "PX_OUT=$PX_OUT" "$T_BASH" "$T_WORK/probe/sb.sh" \
+    sb_scope_create selftest
+  printf 'fake/px-selftest\n' >"$PX_OUT/state/scope-k8s-selftest"
+  printf '%s\n' "$T_K8S_OUT/deploy-k8s/k5drv" >"$PX_OUT/state/deployment-k8s-selftest"
+  t_k8s "PX_FAKE_STATE_DIR=$T_K1_A5" "PX_OUT=$PX_OUT" "$T_BASH" "$T_WORK/probe/sb.sh" \
+    sb_provision fake/px-selftest "$T_K8S_OUT/deploy-k8s/k5drv" 30
+  t_k8s "PX_FAKE_STATE_DIR=$T_K1_A5" "PX_OUT=$PX_OUT" "$T_BASH" "$T_WORK/probe/sb.sh" \
+    sb_group_start fake/px-selftest pherf 10
+  line="$T_STATUS"
+  t_h3_driver_reset
+  cp -R "$T_A5_STATE/pherf" "$T_K1_A5/pherf"
+  sed -e "s/pherf-agent-0/$T_K5_A0/g" -e "s/pherf-agent-1/$T_K5_A1/g" "$T_A5_STATE/pherf/agents" \
+    >"$T_K1_A5/pherf/agents"
+  scenario="$PX_HOME/suites/pherf/px_fleet_scenario.xml"
+  schema="$PX_HOME/suites/pherf/px_fleet_schema.sql"
+  args=(--scenario "$scenario" --schema "$schema" --agents 2 --rows 2000 --rate 40
+    --duration-ms 15000 --threads 4)
+  t_shim_log_reset
+  t_k1_a5 "PATH=$T_H3_BIN:$T_A5/bin:$T_SHIM_DIR:$PATH" "PX_PHOENIX_HOME=$T_A5/phoenix" \
+    "PX_HBASE_HOME=$T_A5/hbase" "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest pherf-distributed -- "${args[@]}"
+  run="$(t_bundle)"
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals k5_driver_runs_unchanged_on_kubernetes "0 0 describe:0 validate:0 prepare:0 run:0\
+ restore:0 report:0 7 0 no yes" "$line $T_STATUS $(t_verb_codes "$run") $(find \
+    "$run/drivers/pherf-distributed/controller" -type f 2>/dev/null | grep -c .) $(t_validate \
+    "$run" >/dev/null; printf '%s' "$T_STATUS") $(t_flag 'port-forward' "$calls") $(t_flag \
+    " exec -i $T_K5_C -c px -- " "$calls")"
+  rm -rf "$PX_OUT/state/k8s" "$PX_OUT/state/scope-k8s-selftest" \
+    "$PX_OUT/state/deployment-k8s-selftest" "$PX_OUT/state/cluster-selftest.env"
+  t_a5_state_reset
+  # Verify that on the Compose backend, px-pherf scale delegates scaling of the agent service to
+  # px-cluster scale.
+  # Bringing up a cluster from a rendered directory persists the render settings in the cluster
+  # record, so a subsequent scale requires neither the run class nor PX_PHERF=1.
+  t_h3 "$T_BASH" "$T_BIN/px-cluster" --cluster a2 --class validation -e PX_PHERF=1 render
+  t_a2_provision "$dir"
+  printf '%s\n' "$((64 * 1073741824))" >"$T_A2_STATE/mem-total"
+  t_h3 "$T_BASH" "$T_BIN/px-cluster" --cluster a2 up "$dir" --no-wait
+  t_equals up_of_a_render_records_its_settings "0 yes yes" "$T_STATUS $(t_flag "PX_PHERF='1'" \
+    "$(cat "$T_A2_OUT/state/cluster-a2.env" 2>/dev/null)") $(t_flag \
+    "PX_RUN_CLASS='validation'" "$(cat "$T_A2_OUT/state/cluster-a2.env" 2>/dev/null)")"
+  t_h3_reset
+  t_h3_agents agents pherf-agent-0:IDLE pherf-agent-1:IDLE
+  t_h3_pherf --cluster a2 start
+  t_h3_agents agents pherf-agent-0:IDLE
+  t_shim_log_reset
+  line="$(cat "$dir/preflight.tsv" 2>/dev/null)"
+  t_h3_pherf --cluster a2 scale 1
+  t_equals px_pherf_scale_on_compose_scales_the_agent_service "0 1 yes 1" "$T_STATUS $(grep -c \
+    "${PX_TAB}pherf-agent$PX_TAB" "$dir/services.tsv") $(t_flag 'rm -f' "$(cat "$T_SHIM_LOG")")\
+ $(printf '%s\n' "$T_STDOUT" | awk -F '\t' '$2 == "IDLE"' | grep -c .)"
+  # Verify that re-rendering during a scale operation preserves the preflight rows from cluster
+  # bring-up for subsequent runs.
+  t_equals scale_keeps_the_preflight_rows_of_the_bring_up "yes yes" "$(t_flag \
+    "engine_memory${PX_TAB}ok" "$line") $([ "$line" = "$(cat "$dir/preflight.tsv" \
+    2>/dev/null)" ] && echo yes || echo no)"
+  t_h3 "$T_BASH" "$T_BIN/px-cluster" --cluster a2 down
+  printf '25165824000\n' >"$T_A2_STATE/mem-total"
+}
+
+# ---------------------------------------------------------------------------
+# Multi-node target verification on the fakes
+# ---------------------------------------------------------------------------
+# These test cases verify against the fakes every multi-node property that the runbook in
+# docs/backends.md ("Multi-node proof") inspects on a real cluster: the preflight capacity sum
+# across nodes, the placement configuration of every pod, the promoted digests of both images, the
+# external tier, and the placement map recorded in a run bundle.
+
+## @description  Populates the fake cluster state with three nodes (memory MiB, processors, labels
+##               of node 3).
+## @return       Writes the fake node inventory file. Exit 0.
+t_k7_nodes() {
+  printf 'n1|%sMi|%s||pool=phx\nn2|%sMi|%s||pool=phx\nn3|%sMi|%s||%s\n' "$1" "$2" "$1" "$2" \
+    "$1" "$2" "${3:-pool=phx}" >"$T_K8S_STATE/k8s-nodes.txt"
+}
+
+## @description  Extracts and flattens every workload manifest document in a rendered deployment
+##               directory (directory), including the tier manifests.
+## @return       Writes one line per StatefulSet, Job, Pod, or Deployment to stdout. Exit 0.
+t_k7_workloads() {
+  local file
+  for file in "$1"/manifests/*.yaml "$1"/groups/*/*.yaml; do
+    [ -f "$file" ] && t_k8s_docs "$file"
+  done | sed 's/| */|/g' | grep -E '\|kind: (StatefulSet|Job|Pod|Deployment)\|'
+}
+
+## @description  Extracts the pod placement entries from a run bundle (bundle) as sorted
+##               "role node" lines.
+## @return       Writes the sorted placement lines to stdout. Exit 0.
+t_k7_placement() {
+  local i=0 role
+  while :; do
+    role="$(t_manifest "$1" "/kubernetes/placement/$i/role")"
+    [ -n "$role" ] || break
+    printf '%s %s\n' "$role" "$(t_manifest "$1" "/kubernetes/placement/$i/node")"
+    i=$((i + 1))
+  done | LC_ALL=C sort
+}
+
+## @description  Verifies against the fakes the multi-node behavior inspected by the multi-node
+##               runbook (capacity, placement, digests, tier, and bundle map).
+## @return       Records test assertions. Exit 0.
+t_group_k7_multinode() {
+  local dir file total milli largest node cpu target d1 d2 tier docs bad="" line want bundle run
+  printf '# K7: a multi-node target, on the fakes\n'
+  # Verify that preflight sums allocatable memory and CPU across all selected nodes so that three
+  # nodes, none of which can host the deployment alone, together admit it.
+  t_k2_reset
+  t_mgen --class validation --cluster selftest
+  file="$T_K8S_OUT/deploy-k8s/selftest/requests.tsv"
+  total="$(awk -F '\t' '!/^#/ && NF { s += $3 * $5 } END { print s }' "$file")"
+  milli="$(awk -F '\t' '!/^#/ && NF { s += $3 * $4 } END { print s }' "$file")"
+  largest="$(awk -F '\t' '!/^#/ && NF && $5 > m { m = $5 } END { print m }' "$file")"
+  node=$(((total + 2) / 3 + 1))
+  cpu=$(((milli + 2999) / 3000))
+  t_k7_nodes "$node" "$cpu"
+  t_pfk
+  t_equals k7_preflight_sums_three_nodes "0 ok ok ok yes yes yes yes" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" memory_fit) $(t_k2_row "$T_STDOUT" pod_fit) $(t_k2_row "$T_STDOUT" cpu_fit)\
+ $(t_flag "$((3 * node * 1048576)) bytes allocatable on the selected nodes" "$T_STDOUT")\
+ $(t_flag "$((node * 1048576)) bytes allocatable on the largest selected node" "$T_STDOUT")\
+ $(t_flag "$((cpu * 1000)) millicores allocatable on the largest selected node" "$T_STDOUT")\
+ $([ "$node" -lt "$total" ] && [ $((cpu * 1000)) -lt "$milli" ] && echo yes || echo no)"
+  # Verify that three nodes whose combined capacity falls short reject the deployment even when
+  # each individual node can accommodate the largest pod.
+  node=$((total / 3 - 1))
+  t_k7_nodes "$node" "$cpu"
+  t_pfk
+  t_equals k7_preflight_refuses_three_nodes_short_in_sum "3 fail ok yes" "$T_STATUS $(t_k2_row \
+    "$T_STDOUT" memory_fit) $(t_k2_row "$T_STDOUT" pod_fit) $([ "$largest" -le "$node" ] &&
+    echo yes || echo no)"
+  # Verify that a node selector matching only two of the three nodes restricts the capacity sum to
+  # those two matching nodes.
+  node=$(((total + 2) / 3 + 1))
+  t_k7_nodes "$node" "$cpu" pool=other
+  t_shim_log_reset
+  t_pfk PX_K8S_NODE_SELECTOR=pool=phx
+  t_equals k7_preflight_counts_two_of_three_selected_nodes "3 fail yes yes" "$T_STATUS \
+$(t_k2_row "$T_STDOUT" memory_fit) $(t_flag "$((2 * node * 1048576)) bytes allocatable on the\
+ selected nodes" "$T_STDOUT") $(t_flag 'get nodes -l pool=phx' "$(cat "$T_SHIM_LOG")")"
+  rm -f "$T_K8S_STATE/k8s-nodes.txt"
+  # Verify that when rendering for a remote multi-node target with the tier enabled, every workload
+  # manifest, including the tier Deployments, carries the node selector, both tolerations, and the
+  # pull secret, references its image by the promoted digest, and spreads the 3 DataNode and 3
+  # RegionServer replicas across hosts.
+  d1="sha256:$(printf '1%.0s' $(seq 1 64))"
+  d2="sha256:$(printf '2%.0s' $(seq 1 64))"
+  t_mgen --class validation --cluster k7t -e PX_PHERF=1
+  tier="$(t_env_value "$T_K8S_OUT/deploy-k8s/k7t/topology.env" PX_PHERF_IMAGE_TAG)"
+  target="$(t_k2_target k7 PX_K8S_STORAGE_CLASS=gp3 PX_K8S_REGISTRY=reg.example:5000/phx \
+    PX_K8S_PULL_SECRET=regcred PX_K8S_NODE_SELECTOR=pool=phx,tier=perf \
+    PX_K8S_TOLERATIONS=dedicated=phoenix:NoSchedule,spot:PreferNoSchedule \
+    PX_K8S_DEDICATED_NODES=1)"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" --class validation \
+    --cluster k7 -e PX_PHERF=1 -e PX_RS_COUNT=3 -e PX_DN_COUNT=3 \
+    -e PX_IMAGE_TAG=phoenix-harness:selftest \
+    -e "PX_K8S_IMAGE_DIGESTS=phoenix-harness:selftest=$d1,$tier=$d2"
+  dir="$T_K8S_OUT/deploy-k8s/k7"
+  docs="$(t_k7_workloads "$dir")"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    [[ $line == *'|nodeSelector:|pool: "phx"|tier: "perf"|'* ]] || bad="$bad selector;"
+    [[ $line == *'|- key: "dedicated"|operator: Equal|value: "phoenix"|effect: NoSchedule|'* ]] ||
+      bad="$bad equal;"
+    [[ $line == *'|- key: "spot"|operator: Exists|effect: PreferNoSchedule|'* ]] ||
+      bad="$bad exists;"
+    [[ $line == *'|imagePullSecrets:|- name: regcred|'* ]] || bad="$bad secret;"
+    case "$line" in
+    *'|kind: Deployment|'*) want="reg.example:5000/phx/${tier%%:*}@$d2" ;;
+    *) want="reg.example:5000/phx/phoenix-harness@$d1" ;;
+    esac
+    [[ $line == *"|image: \"$want\"|imagePullPolicy: IfNotPresent|"* ]] ||
+      bad="$bad image:${line:0:50};"
+  done <<EOF
+$docs
+EOF
+  t_equals k7_remote_tier_render_places_every_pod "0 2 yes" "$T_STATUS $(printf '%s\n' \
+    "$docs" | grep -c '|kind: Deployment|') $([ "$(printf '%s\n' "$docs" | grep -c .)" -gt 2 ] &&
+    echo yes || echo no)$bad"
+  bad=""
+  for line in datanode regionserver; do
+    file="$(t_k8s_role_file "$dir" "$line")"
+    t_k8s_docs "$file" | sed 's/| */|/g' | grep '|kind: StatefulSet|' | grep -q \
+      "|replicas: 3|.*|podAntiAffinity:|preferredDuringSchedulingIgnoredDuringExecution:|.*\
+|topologyKey: kubernetes.io/hostname|labelSelector:|matchLabels:|.*role: \"$line\"|" ||
+      bad="$bad $line;"
+  done
+  t_empty k7_three_datanodes_and_regionservers_spread_by_host "$bad"
+  line="$(printf '%s\n' "$docs" | sed 's/| */|/g' | grep '|kind: Deployment|' |
+    grep 'role: "pherf-agent"' || true)"
+  case "$line" in
+  *'|podAntiAffinity:|'*'|topologyKey: kubernetes.io/hostname|'*) line=yes ;;
+  *) line=no ;;
+  esac
+  t_equals k7_agents_spread_by_host yes "$line"
+  rm -rf "$T_K8S_OUT/deploy-k8s/k7x"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" --class validation \
+    --cluster k7x -e PX_PHERF=1 -e PX_IMAGE_TAG=phoenix-harness:selftest \
+    -e "PX_K8S_IMAGE_DIGESTS=phoenix-harness:selftest=$d1"
+  t_equals k7_remote_tier_render_without_the_tier_digest_is_refused "2 yes no" "$T_STATUS \
+$(t_flag 'px-cluster push' "$T_STDERR") $(t_exists "$T_K8S_OUT/deploy-k8s/k7x")"
+  # Verify that rendering the external tier for a remote target emits manifests for the tier alone,
+  # records the three-host quorum only in the tier ConfigMap, and applies the target placement rules
+  # to the tier pods.
+  line=zk1.k7.invalid:2181,zk2.k7.invalid:2181,zk3.k7.invalid:2181
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$PX_HOME/k8s/manifests.gen.sh" --class validation \
+    --cluster k7e -e PX_PHERF=1 -e PX_PHERF_TARGET=external -e "PX_PHERF_ZOOKEEPER=$line" \
+    -e "PX_K8S_IMAGE_DIGESTS=$tier=$d2"
+  dir="$T_K8S_OUT/deploy-k8s/k7e"
+  docs="$(t_k7_workloads "$dir")"
+  t_equals k7_external_tier_on_a_remote_target "0 00-namespace.yaml 10-env.yaml 11-conf.yaml\
+ 50-pherf-target.yaml 51-pherf-controller.yaml 52-pherf-agent.yaml|groups/pherf/50-pherf-target.\
+yaml|2 2 2" "$T_STATUS $(t_k5_names "$dir/manifests") $(t_k5_names "$dir/groups")|$(cd "$dir" \
+    2>/dev/null && grep -rl zk2.k7.invalid . | sed 's|^\./||' | paste -sd ' ' -)|$(printf \
+    '%s\n' "$docs" | grep -c '|kind: Deployment|') $(printf '%s\n' "$docs" | grep -c \
+    "|nodeSelector:|pool: \"phx\"|tier: \"perf\"|.*|imagePullSecrets:|- name: regcred|") $(printf \
+    '%s\n' "$docs" | grep -c "|image: \"reg.example:5000/phx/${tier%%:*}@$d2\"|")"
+  # Verify that for a three-node run with the tier active, the bundle placement map records the
+  # assigned node of every pod and the per-role host spread inspected by the runbook, and the
+  # bundle image inventory records both images.
+  t_k8s_seed "$T_K1_A5" "$PX_OUT"
+  dir="$T_K1/deploy-selftest"
+  {
+    t_rows 9 regionserver-1 regionserver 1 '' '' 3584 3072 512 17
+    t_rows 9 regionserver-2 regionserver 2 '' '' 3584 3072 512 17
+    t_rows 9 pherf-agent-0 pherf-agent 0 pherf on-demand 1536 537 0 17
+    t_rows 9 pherf-agent-1 pherf-agent 1 pherf on-demand 1536 537 0 17
+  } >>"$dir/services.tsv"
+  {
+    t_k8s_pod regionserver-1 regionserver '' 1 regionmover StatefulSet
+    t_k8s_pod regionserver-2 regionserver '' 2 regionmover StatefulSet
+    t_k8s_pod pherf-agent-5c9f7d8b6-fk0001 pherf-agent '' '' '' Deployment
+    t_k8s_pod pherf-agent-5c9f7d8b6-fk0002 pherf-agent '' '' '' Deployment
+  } >>"$T_K1_A5/k8s-pods.txt"
+  printf 'regionserver|3|OnDelete|0|no\n' >"$T_K1_A5/k8s-sts.txt"
+  awk -F '|' -v OFS='|' -v t="$tier" -v d="$d2" '
+    $1 ~ /^regionserver-/ { $22 = "n" (substr($1, 14) + 1) }
+    $1 == "client-0" { $22 = "n1" } $1 == "tooling-0" { $22 = "n2" }
+    $1 ~ /^pherf-agent-/ { $20 = t; $21 = d; $22 = "n" (substr($1, 28) + 1) }
+    { print }' "$T_K1_A5/k8s-pods.txt" >"$T_K1/k7-pods" && mv "$T_K1/k7-pods" \
+    "$T_K1_A5/k8s-pods.txt"
+  t_k1_a5 "$T_BASH" "$T_BIN/px-run" --backend k8s --class validation \
+    -e PX_SCOPE_ID=fake/px-selftest "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  t_equals k7_bundle_places_each_pod_on_its_node "0 client n1|pherf-agent n2|pherf-agent n3|\
+regionserver n1|regionserver n2|regionserver n3|tooling n2 3 2" "$T_STATUS $(t_k7_placement \
+    "$run" | paste -sd '|' -) $(t_k7_placement "$run" | awk '$1 == "regionserver" { n[$2] = 1 }
+    END { print length(n) }') $(t_k7_placement "$run" | awk '$1 == "pherf-agent" { n[$2] = 1 }
+    END { print length(n) }')"
+  t_validate "$run"
+  t_equals k7_bundle_of_three_nodes_validates "0 ok" "$T_STATUS $(t_check_status "$T_STDOUT" \
+    kubernetes.placement)"
+  # Verify that promoting that run bundle pushes both images to the target registry and renders the
+  # target manifests, including the tier, with each image pinned by its promoted digest.
+  bundle="$(t_bundle_copy "$run" k7-pass "$T_K8S_OUT")"
+  sed 's/"result": "[A-Z]*"/"result": "PASS"/' "$bundle/manifest.json" >"$bundle/m.json" &&
+    mv "$bundle/m.json" "$bundle/manifest.json"
+  printf '%s|phoenix-harness:selftest\n%s|%s\n' "$T_K8S_IMAGE_ID" "$d2" "$tier" \
+    >"$T_K8S_STATE/local-images.txt"
+  rm -f "$T_K8S_STATE/registry.log"
+  t_k8s "PX_K8S_TARGET=$target" "$T_BASH" "$T_BIN/px-cluster" push "$bundle" \
+    --class validation -e PX_PHERF=1 -e PX_IMAGE_TAG=phoenix-harness:selftest
+  dir="$(printf '%s\n' "$T_STDOUT" | sed -n 1p)"
+  docs="$(t_k7_workloads "$dir")"
+  t_equals k7_push_promotes_both_images_of_the_bundle "0 2 yes yes 2 yes" "$T_STATUS $(grep -c \
+    '^push ' "$T_K8S_STATE/registry.log" 2>/dev/null) $(t_flag \
+    "push reg.example:5000/phx/$tier $d2" "$(cat "$T_K8S_STATE/registry.log" 2>/dev/null)")\
+ $(t_flag "push reg.example:5000/phx/phoenix-harness:selftest $T_K8S_IMAGE_ID" \
+    "$(cat "$T_K8S_STATE/registry.log" 2>/dev/null)") $(printf '%s\n' "$docs" | grep -c \
+    "|kind: Deployment|.*|image: \"reg.example:5000/phx/${tier%%:*}@$d2\"|") $(t_flag \
+    "$tier=$d2" "$(cat "$dir/render.env" 2>/dev/null)")"
+  rm -f "$T_K8S_STATE/local-images.txt" "$T_K8S_STATE/registry.log"
+}
+
+# ---------------------------------------------------------------------------
+# Cluster sizing record and digest verification
+# ---------------------------------------------------------------------------
+
+## @description  Renders a validation-class deployment with the Compose generator (cluster,
+##               option...) and outputs the exit status paired with PX_SIZING_DIGEST.
+## @return       Writes STATUS:DIGEST to stdout and exits 0.
+t_sizing_digest() {
+  t_gen --class validation --cluster "$1" "${@:2}"
+  printf '%s:%s\n' "$T_STATUS" "$(t_env_value "$T_A2_OUT/deploy/$1/topology.env" \
+    PX_SIZING_DIGEST)"
+}
+
+## @description  Extracts the sizing column value from report/run-summary.tsv in a bundle (bundle).
+## @return       Writes the sizing column value to stdout and exits 0.
+t_sizing_column() {
+  awk -F '\t' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "sizing") c = i; next }
+    c { print $c }' "$1/report/run-summary.tsv" 2>/dev/null
+}
+
+## @description  Verifies cluster/sizing.tsv generation and digests across both backend generators,
+##               override tracking, the manifest sizing member, bundle validation, and run summary.
+## @return       Records test assertions and exits 0.
+t_group_sizing_record() {
+  local base bad="" got pair dir file k8s run copy digest
+  printf '# The sizing record: the digest, the manifest member and the run summary\n'
+  base="$(t_sizing_digest szbase)"
+  got="$(t_sizing_digest szsame)"
+  [[ $base =~ ^0:[0-9a-f]{16}$ ]] && [ "$got" = "$base" ] || bad="two renders [$base] [$got];"
+  for pair in PX_RS_JDK=21 PX_COLLECTORS=host PX_QUIET_HOST_WAIT_S=60; do
+    got="$(t_sizing_digest szkeep -e "$pair")"
+    [ "$got" = "$base" ] || bad="$bad $pair changes it [$got];"
+  done
+  for pair in PX_RS_COUNT=2 PX_RS_HEAP_MIB=2048 PX_YARN=1; do
+    got="$(t_sizing_digest szmove -e "$pair")"
+    [ "${got%%:*}" = 0 ] && [ "$got" != "$base" ] || bad="$bad $pair keeps it [$got];"
+  done
+  got="$(t_sizing_digest szrs5 --config "$PX_HOME/docker/env/override-rs5.env")"
+  [ "${got%%:*}" = 0 ] && [ "$got" != "$base" ] || bad="$bad the rs5 override keeps it [$got];"
+  t_mgen --class validation --cluster szk8s
+  got="$T_STATUS:$(t_env_value "$T_K8S_OUT/deploy-k8s/szk8s/topology.env" PX_SIZING_DIGEST)"
+  [[ $got =~ ^0:[0-9a-f]{16}$ ]] && [ "$got" != "$base" ] || bad="$bad k8s keeps it [$got];"
+  t_empty sizing_digest_is_stable_and_sensitive "$bad"
+  # The sizing record is sorted lexicographically and lists each rendered role with its instance
+  # count and memory sizes, recording derived tier sizes as - and including the Kubernetes CPU
+  # request millicores (which Compose leaves unset as -).
+  dir="$T_A2_OUT/deploy/szbase"
+  t_mgen --class validation --cluster szk8st -e PX_PHERF=1
+  k8s="$T_K8S_OUT/deploy-k8s/szk8st"
+  file="$(cat "$dir/sizing.tsv" "$k8s/sizing.tsv" 2>/dev/null)"
+  t_equals sizing_tsv_is_sorted_and_names_cpu_on_k8s "0 sorted sorted|backend compose|\
+hdfs_replication 3|role regionserver 3 2560 1792 256 -|backend k8s|hdfs_replication 3|\
+role pherf-agent 2 1536 - - 375|role regionserver 3 2560 1792 256 625|no" \
+    "$T_STATUS $(LC_ALL=C sort -c "$dir/sizing.tsv" 2>/dev/null && printf sorted) $(LC_ALL=C \
+      sort -c "$k8s/sizing.tsv" 2>/dev/null && printf sorted)|$(printf '%s\n' "$file" | grep -E \
+      '^(backend|role.regionserver|hdfs_replication|role.pherf-agent)' | tr '\t' ' ' |
+      paste -sd '|' -)|$(t_flag 'jdk' "$file")"
+  t_gen --class validation --cluster szyarn -e PX_YARN=1
+  t_equals sizing_tsv_names_yarn_when_rendered "0 yarn 1536 2 512 1536 1024 512" \
+    "$T_STATUS $(grep '^yarn' "$T_A2_OUT/deploy/szyarn/sizing.tsv" 2>/dev/null | tr '\t' ' ')"
+  t_gen --class validation --cluster szext -e PX_PHERF=1 -e PX_PHERF_TARGET=external \
+    -e PX_PHERF_ZOOKEEPER=zk1.sz.invalid:2181
+  t_equals sizing_tsv_names_the_external_cluster \
+    "0 cluster external|0|yes" "$T_STATUS $(grep '^cluster' \
+    "$T_A2_OUT/deploy/szext/sizing.tsv" 2>/dev/null | tr '\t' ' ')|$(grep -c '^hdfs' \
+    "$T_A2_OUT/deploy/szext/sizing.tsv" 2>/dev/null)|$(t_flag PX_SIZING_DIGEST= \
+    "$(cat "$T_A2_OUT/deploy/szext/topology.env" 2>/dev/null)")"
+  # Every sizing variable defined in the run-class file is recorded when overridden, including role
+  # instance counts and JDK selections.
+  t_gen --class validation --cluster szover -e PX_RS_COUNT=2 -e PX_RS_JDK=21 -e PX_COLLECTORS=host
+  t_equals generator_names_topology_overrides "0 PX_RS_COUNT PX_RS_JDK" "$T_STATUS $(t_env_value \
+    "$T_A2_OUT/deploy/szover/topology.env" PX_SIZING_OVERRIDES)"
+
+  # The manifest sizing member records the cluster sizing metadata, and bundle validation
+  # recomputes and verifies the sizing.tsv digest.
+  t_a5_state_reset
+  dir="$T_WORK/deploy-selftest"
+  t_rows 7 role regionserver 1 3584 3072 512 - | sort - <(printf 'backend\tcompose\n') \
+    >"$dir/sizing.tsv"
+  digest="$(px_sha512 "$dir/sizing.tsv" | cut -c 1-16)"
+  printf '%s\n' PX_RUN_CLASS=validation 'PX_SIZING_OVERRIDES=PX_RS_COUNT PX_RS_HEAP_MIB' \
+    PX_TOPOLOGY_MEM_MIB=3584 "PX_SIZING_DIGEST=$digest" >>"$dir/topology.env"
+  t_a5_run exit-code
+  run="$(t_bundle)"
+  t_equals manifest_records_the_sizing \
+    "0 validation compose 3584 PX_RS_COUNT PX_RS_HEAP_MIB 2 $digest" "$T_STATUS $(t_manifest \
+    "$run" /sizing/table) $(t_manifest "$run" /sizing/backend) $(t_manifest "$run" \
+    /sizing/mem_mib) $(t_manifest "$run" /sizing/overrides/0) $(t_manifest "$run" \
+    /sizing/overrides/1) $(t_manifest "$run" /sizing/overrides) $(t_manifest "$run" \
+    /sizing/digest)"
+  t_equals run_summary_names_the_sizing "$digest" "$(t_sizing_column "$run")"
+  t_validate "$run"
+  t_equals manifest_sizing_passes_validate "0 ok" "$T_STATUS $(t_check_status "$T_STDOUT" sizing)"
+  copy="$(t_bundle_copy "$run" sizing)"
+  printf 'role\tclient\t1\t1536\t1024\t128\t-\n' >>"$copy/cluster/sizing.tsv"
+  t_validate "$copy"
+  t_equals manifest_sizing_with_a_tampered_record_fails_validate "1 fail yes" \
+    "$T_STATUS $(t_check_status "$T_STDOUT" sizing) $(t_flag "'$digest' is not" "$T_STDOUT")"
+  t_a5_state_reset
+  t_a5_run exit-code
+  run="$(t_bundle)"
+  t_lib t_a5_json_type "$run/manifest.json" /sizing
+  got="$T_STDOUT"
+  t_validate "$run"
+  t_equals manifest_sizing_is_null_without_a_record "null ok -" \
+    "$got $(t_check_status "$T_STDOUT" sizing) $(t_sizing_column "$run")"
+}
+
+# ---------------------------------------------------------------------------
+# Resource evidence verification for measurement runs
+# ---------------------------------------------------------------------------
+
+## @description  Formats a garbage collection log line (epoch_ms, text) with the timestamp
+##               decoration emitted by the container image.
+## @return       Writes the formatted log line to stdout. Exit 0.
+t_gc_line() {
+  px_utc_fields "$(($1 / 1000))"
+  printf '[%s.000+0000][12.345s][info][gc] %s\n' "${PX_UTC_TEXT%Z}" "$2"
+}
+
+# The steady-state window spans from 30 s to 10 s ago, whereas any sample prefixed with a leading -
+# is recorded at 45 s ago so that it falls outside the window.
+## @description  Creates a measurement fixture bundle (name, role:index:cpu_pct sample...) with one
+##               container collector pass of the specified samples inside its steady window.
+## @return       Writes the bundle directory path to stdout. Exit 0.
+t_resources_bundle() {
+  local dir now sample ts role index pct file
+  now="$(px_epoch_ms)"
+  dir="$(t_check_bundle "$1" "$(t_rows 6 run checks measurement compose px-selftest driver)" \
+    "$(t_rows 6 quiet quiet_host quiet 1 0 0.5)" \
+    "$(t_rows 4 preflight engine_cpus ok '4 processors reported by the engine')")"
+  shift
+  t_rows 5 "$((now - 30000))" begin steady@stub driver:x '' "$((now - 10000))" end steady@stub \
+    driver:x '' >"$dir/stages.tsv"
+  mkdir -p "$dir/metrics/container"
+  for sample in "$@"; do
+    ts=$((now - 20000))
+    case "$sample" in -*) ts=$((now - 45000)) sample=${sample#-} ;; esac
+    IFS=: read -r role index pct <<<"$sample"
+    file="$dir/metrics/container/$role-$index.tsv"
+    [ -f "$file" ] || t_rows 12 ts_ms role index cpu_pct mem_bytes mem_limit_bytes rx_bytes \
+      tx_bytes blk_read_bytes blk_write_bytes run_class contamination >"$file"
+    t_rows 12 "$ts" "$role" "$index" "$pct" 1 2 0 0 0 0 measurement none >>"$file"
+  done
+  printf '%s\n' "$dir"
+}
+
+## @description  Populates a fixture bundle (bundle) with the sizing record of a Kubernetes cluster
+##               configured with per-role CPU limits.
+## @return       Writes the Kubernetes sizing record into the bundle. Exit 0.
+t_resources_k8s() {
+  t_rows 7 role client 1 4096 3072 256 1000 role pherf-agent 2 1536 - - 375 \
+    role regionserver 1 4608 3072 512 1125 | sort - <(printf 'backend\tk8s\n') \
+    >"$1/cluster/sizing.tsv"
+}
+
+# Verifies the cluster.resources evaluation across signals S1 (memory), S2 (heap), and S3 (CPU),
+# together with run-scoped GC window filtering and the resulting sizing contamination cause and
+# metric restamping performed by px-run.
+## @description  Verifies cluster.resources (S1 memory, S2 heap, S3 CPU), the run GC window, and
+##               the sizing contamination cause and metric restamp performed by px-run.
+## @return       Records test assertions. Exit 0.
+t_group_resources() {
+  local dir run copy line one two now record
+  printf '# The resource evidence of a measurement run\n'
+  t_a5_state_reset
+  now="$(px_epoch_ms)"
+  # Verify that a clean measurement run records the measured values across all resource signals as
+  # its PASS verdict evidence.
+  dir="$(t_resources_bundle clean regionserver:1:20.0 client:0:10.0)"
+  t_gc_line "$((now - 20000))" \
+    'GC(3) Pause Young (Normal) (G1 Evacuation Pause) 51M->12M(256M) 4.567ms' \
+    >"$T_A5_STATE/copy-out.txt"
+  t_cluster_checks "$dir"
+  line="$(t_detail_of "$dir" cluster.resources)"
+  t_equals resources_clean_run_records_its_values "PASS yes yes yes" "${line%% *} $(t_flag \
+    'peak memory 25.0% in regionserver/0' "$line") $(t_flag '0 full collections' "$line")\
+ $(t_flag 'engine CPU mean 7.5% of 4 processors in steady@stub' "$line")"
+  # Signal S2: a full garbage collection pause or an evacuation failure occurring during the
+  # steady-state window constitutes a heap resource shortfall, whereas an event occurring prior to
+  # the window does not.
+  t_gc_line "$((now - 20000))" 'GC(7) Pause Full (G1 Compaction Pause) 200M->180M(256M) 812.345ms' \
+    >"$T_A5_STATE/copy-out.txt"
+  dir="$(t_resources_bundle fullgc regionserver:1:20.0)"
+  t_cluster_checks "$dir"
+  one="$(t_detail_of "$dir" cluster.resources)"
+  line='GC(9) Pause Young (Normal) (G1 Evacuation Pause) (Evacuation Failure)'
+  t_gc_line "$((now - 20000))" "$line 250M->240M(256M) 45.678ms" >"$T_A5_STATE/copy-out.txt"
+  dir="$(t_resources_bundle evacuation regionserver:1:20.0)"
+  t_cluster_checks "$dir"
+  two="$(t_detail_of "$dir" cluster.resources)"
+  t_equals resources_full_gc_in_steady_tags_sizing "ADVISORY yes yes ADVISORY" "${one%% *}\
+ $(t_flag 'S2 ' "$one") $(t_flag 'gc.full.max=0' "$one") ${two%% *}"
+  t_gc_line "$((now - 45000))" 'GC(7) Pause Full (G1 Compaction Pause) 200M->180M(256M) 812.345ms' \
+    >"$T_A5_STATE/copy-out.txt"
+  dir="$(t_resources_bundle earlygc regionserver:1:20.0)"
+  t_cluster_checks "$dir"
+  line="$(t_detail_of "$dir" cluster.resources)"
+  t_equals resources_full_gc_before_the_window_is_clean "PASS yes" "${line%% *} $(t_flag \
+    '0 full collections' "$line")"
+  # Confirm that cluster.gc evaluates only garbage collection pauses occurring during the run
+  # window, ignoring a long pause that occurred before the run began.
+  {
+    t_gc_line "$((now - 120000))" \
+      'GC(1) Pause Young (Normal) (G1 Evacuation Pause) 51M->12M(256M) 1500.250ms'
+    t_gc_line "$((now - 20000))" \
+      'GC(2) Pause Young (Normal) (G1 Evacuation Pause) 51M->12M(256M) 10.000ms'
+  } >"$T_A5_STATE/copy-out.txt"
+  dir="$(t_resources_bundle gcrun regionserver:1:20.0)"
+  t_cluster_checks "$dir"
+  t_equals gc_pause_before_the_run_is_ignored "PASS yes" "$(t_severity_of "$dir" cluster.gc)\
+ $(t_flag 'the longest pause is 10.000 ms' "$(t_detail_of "$dir" cluster.gc)")"
+  rm -f "$T_A5_STATE/copy-out.txt"
+  # Signal S3a: evaluate the mean engine-wide container CPU utilization across the steady-state
+  # window relative to the total processor count of the container engine.
+  dir="$(t_resources_bundle engine regionserver:1:300.0 client:0:70.0)"
+  t_cluster_checks "$dir"
+  line="$(t_detail_of "$dir" cluster.resources)"
+  t_equals resources_engine_cpu_tags_sizing_on_compose "ADVISORY yes yes" "${line%% *} $(t_flag \
+    'engine CPU mean 92.5% of 4 processors in steady@stub' "$line") $(t_flag \
+    'cpu.saturation_pct.max=90' "$line")"
+  dir="$(t_resources_bundle outside -regionserver:1:300.0 -client:0:70.0 regionserver:1:20.0)"
+  t_cluster_checks "$dir"
+  line="$(t_detail_of "$dir" cluster.resources)"
+  t_equals resources_cpu_outside_steady_is_clean "PASS yes" "${line%% *} $(t_flag \
+    'engine CPU mean 5.0% of 4 processors' "$line")"
+  # Signal S3b: on Kubernetes, any non-RegionServer container saturating its CPU limit constitutes
+  # a resource shortfall, whereas RegionServer CPU utilization represents the measured outcome of
+  # the system under test rather than a harness shortfall. Furthermore, a remote Kubernetes target
+  # whose nodes were evaluated by px-run in place of the local host does not require an engine
+  # processor count.
+  dir="$(t_resources_bundle agent pherf-agent:0:36.0 regionserver:1:20.0 client:0:5.0)"
+  t_resources_k8s "$dir"
+  t_cluster_checks "$dir"
+  line="$(t_detail_of "$dir" cluster.resources)"
+  t_equals resources_agent_at_its_k8s_limit_tags_sizing "ADVISORY yes" "${line%% *} $(t_flag \
+    'S3b pherf-agent/0 mean 96.0% of its 375m limit in steady@stub' "$line")"
+  dir="$(t_resources_bundle rslimit regionserver:1:112.5 client:0:5.0 pherf-agent:0:10.0)"
+  t_resources_k8s "$dir"
+  grep -v "^preflight$PX_TAB" "$dir/run-record.tsv" >"$dir/record.tmp"
+  t_rows 6 quiet quiet_host dedicated 0 0 '' >>"$dir/record.tmp"
+  mv -f "$dir/record.tmp" "$dir/run-record.tsv"
+  t_cluster_checks "$dir"
+  line="$(t_detail_of "$dir" cluster.resources)"
+  t_equals resources_regionserver_at_its_limit_does_not_tag "PASS yes no" "${line%% *}\
+ $(t_flag 'pherf-agent/0 at most 26.7% of its 375m limit' "$line") $(t_flag 'engine' "$line")"
+  # Because every node in a local px-k3d cluster shares a single container engine and individually
+  # reports all processors of that engine, the engine processor count is determined from the
+  # largest single node rather than from the sum across all three nodes.
+  dir="$(t_resources_bundle k3d regionserver:1:300.0 client:0:55.0 pherf-agent:0:5.0)"
+  t_resources_k8s "$dir"
+  grep -v "^preflight$PX_TAB" "$dir/run-record.tsv" >"$dir/record.tmp"
+  t_rows 4 preflight engine_cpus ok \
+    '12000 millicores (12 processors) allocatable on the selected nodes' preflight node_cpus ok \
+    '4000 millicores allocatable on the largest selected node' >>"$dir/record.tmp"
+  mv -f "$dir/record.tmp" "$dir/run-record.tsv"
+  t_cluster_checks "$dir"
+  line="$(t_detail_of "$dir" cluster.resources)"
+  t_equals resources_k3d_engine_is_one_node "ADVISORY yes" "${line%% *} $(t_flag \
+    'S3a engine CPU mean 90.0% of 4 processors in steady@stub' "$line")"
+  # Verify missing-evidence handling: signal S3 reports missing evidence when collectors sampled
+  # only a subset of deployed instances, signal S3b reports missing evidence when no container
+  # configured with a CPU limit was sampled during the steady-state window, and signal S1 reports
+  # missing evidence when cluster.oom observed no memory sample carrying a limit.
+  dir="$(t_resources_bundle subset regionserver:1:20.0)"
+  t_resources_k8s "$dir"
+  t_rows 9 client-0 client 0 '' '' 1536 1024 128 17 pherf-agent-0 pherf-agent 0 pherf on-demand \
+    1536 1024 128 17 >>"$dir/cluster/services.tsv"
+  grep -v "^preflight$PX_TAB" "$dir/run-record.tsv" >"$dir/record.tmp"
+  t_rows 6 quiet quiet_host dedicated 0 0 '' >>"$dir/record.tmp"
+  mv -f "$dir/record.tmp" "$dir/run-record.tsv"
+  t_cluster_checks "$dir"
+  line="$(t_detail_of "$dir" cluster.resources)"
+  t_equals resources_sampled_subset_is_unmeasured "SKIP yes yes" "${line%% *} $(t_flag \
+    'no container sample of client/0;' "$line") $(t_flag \
+    'no container with a CPU limit sampled in steady@stub' "$line")"
+  dir="$(t_resources_bundle nolimit regionserver:1:20.0)"
+  grep -v "^sample$PX_TAB" "$dir/run-record.tsv" >"$dir/record.tmp"
+  mv -f "$dir/record.tmp" "$dir/run-record.tsv"
+  t_cluster_checks "$dir"
+  line="$(t_detail_of "$dir" cluster.resources)"
+  t_equals resources_oom_without_a_limited_sample_is_unmeasured "PASS SKIP yes" \
+    "$(t_severity_of "$dir" cluster.oom) ${line%% *} $(t_flag \
+    'cluster.oom has no memory sample with a limit' "$line")"
+  # Confirm that cluster.resources is skipped for the validation run class because validation runs
+  # do not establish authoritative timing, and that a missing threshold property produces an ERROR
+  # verdict.
+  dir="$(t_check_bundle validation)"
+  t_cluster_checks "$dir"
+  t_equals resources_skip_in_validation "SKIP yes" "$(t_severity_of "$dir" cluster.resources)\
+ $(t_flag 'never authoritative' "$(t_detail_of "$dir" cluster.resources)")"
+  dir="$(t_resources_bundle nothreshold regionserver:1:20.0)"
+  grep -v '^cpu.saturation_pct.max=' "$PX_HOME/suites/thresholds.properties" \
+    >"$dir/thresholds.properties"
+  t_cluster_checks "$dir"
+  t_equals resources_missing_threshold_errors "ERROR yes" "$(t_severity_of "$dir" \
+    cluster.resources) $(t_flag 'cpu.saturation_pct.max is absent' "$(t_detail_of "$dir" \
+    cluster.resources)")"
+  # Verify that px-run derives the sizing contamination cause from the cluster.resources verdict
+  # row evaluated after workload execution: missing evidence is recorded as unmeasured, whereas a
+  # resource shortfall names the offending signal.
+  t_a5_state_reset
+  t_a5 "$T_BASH" "$T_BIN/px-run" --class measurement --collect none -e PX_SCOPE_ID=px-selftest \
+    -e PX_REQUIRE_QUIET_HOST=0 -e PX_QUIET_HOST_WAIT_S=0 "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  t_equals resources_unmeasured_tags_sizing "0 SKIP quiet-host sizing yes" "$T_STATUS\
+ $(t_severity_of "$run" cluster.resources) $(t_manifest "$run" /quiet_host/tags/0) $(t_manifest \
+    "$run" /quiet_host/tags/1) $(t_flag "${PX_TAB}unmeasured: " "$(grep \
+    "^contamination${PX_TAB}sizing" "$run/run-record.tsv")")"
+  # Confirm that an ERROR verdict from cluster.resources means the resource evidence could not be
+  # evaluated and therefore also tags the run with an unmeasured sizing contamination cause.
+  t_a5_state_reset
+  copy="$T_A5/home-nothreshold"
+  rm -rf "$copy"
+  mkdir -p "$copy"
+  (cd "$PX_HOME" && tar cf - --exclude ./test .) | (cd "$copy" && tar xf -)
+  grep -v '^cpu.saturation_pct.max=' "$PX_HOME/suites/thresholds.properties" \
+    >"$copy/suites/thresholds.properties"
+  t_a5 "PX_HOME=$copy" "$T_BASH" "$copy/bin/px-run" --class measurement --collect none \
+    -e PX_SCOPE_ID=px-selftest -e PX_REQUIRE_QUIET_HOST=0 -e PX_QUIET_HOST_WAIT_S=0 \
+    "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  rm -rf "$copy"
+  t_equals resources_error_tags_sizing_unmeasured "ERROR yes" "$(t_severity_of "$run" \
+    cluster.resources) $(t_flag "${PX_TAB}unmeasured: cluster.resources is ERROR: " "$(grep \
+    "^contamination${PX_TAB}sizing" "$run/run-record.tsv")")"
+  # Signal S1 reuses the cluster.oom evaluation: an out-of-memory or near-limit memory condition
+  # retains its count-category FAIL verdict to fail the run, while simultaneously tagging the run
+  # with a sizing shortfall that demotes any duration-category latency FAIL verdict to ADVISORY.
+  t_a5_state_reset
+  t_seed_evidence measurement
+  mkdir -p "$T_A5/monitor-seed"
+  : >"$T_A5/monitor-seed/samples.tsv"
+  px_tsv_row 1 "px-tool monitor" "$T_A5/monitor-seed" >"$PX_OUT/state/monitor-px-selftest"
+  t_a5 "PX_FAKE_MONITOR_SAMPLES=$T_A5/monitor-seed/samples.tsv" PX_FAKE_CPU=regionserver:1:5.0 \
+    "$T_BASH" "$T_BIN/px-run" --class measurement -e PX_SCOPE_ID=px-selftest \
+    -e PX_REQUIRE_QUIET_HOST=0 -e PX_QUIET_HOST_WAIT_S=0 "$T_WORK/drivers/monitor-peak.sh"
+  run="$(t_bundle)"
+  : >"$PX_OUT/state/monitor-px-selftest"
+  line="$T_STATUS $(t_severity_of "$run" cluster.oom) $(t_severity_of "$run" cluster.resources)\
+ $(t_flag 'a resource shortfall: S1 cluster.oom is FAIL' "$(grep "^contamination${PX_TAB}sizing" \
+    "$run/run-record.tsv")")"
+  copy="$(t_bundle_copy "$run" oomlatency)"
+  printf 'latency\tFAIL\tduration\tdriver:x\tslow\n' >>"$copy/verdicts.tsv"
+  t_run "$T_BASH" "$T_BIN/px-report" "$copy"
+  t_equals resources_memory_reuses_cluster_oom "1 FAIL ADVISORY yes ADVISORY FAIL" "$line\
+ $(awk -F '\t' '$1 == "latency" { print $2 }' "$copy/report/verdicts.tsv") $(t_result)"
+  # Confirm that a run whose workload phase never executed does not record a sizing contamination
+  # cause.
+  t_a5_state_reset
+  t_a5 "$T_BASH" "$T_BIN/px-run" --class measurement -e PX_SCOPE_ID=px-selftest \
+    -e PX_REQUIRE_QUIET_HOST=0 -e PX_QUIET_HOST_WAIT_S=0 "$T_WORK/drivers/validate-fails.sh"
+  run="$(t_bundle)"
+  t_equals blocked_run_gets_no_resources_tag "quiet-host 1 0" "$(t_manifest "$run" \
+    /quiet_host/tags/0) $(t_manifest "$run" /quiet_host/tags) $(grep -c \
+    "^contamination${PX_TAB}sizing" "$run/run-record.tsv")"
+  # Verify that a sizing contamination cause discovered after workload execution is restamped onto
+  # every metric record emitted earlier in the run while preserving bundle validity, and that a
+  # restamp failure caused by an unwritable metrics directory produces an ERROR verdict.
+  t_a5_state_reset
+  t_a5 PX_FAKE_CPU=regionserver:1:5.0 "$T_BASH" "$T_BIN/px-run" --class measurement \
+    -e PX_SCOPE_ID=px-selftest -e PX_REQUIRE_QUIET_HOST=0 -e PX_QUIET_HOST_WAIT_S=0 \
+    "$T_WORK/drivers/phase-kill.sh"
+  run="$(t_bundle)"
+  line="$(cat "$run/metrics/aggregate.tsv" "$run/metrics/timeline.tsv" \
+    "$run"/metrics/container/*.tsv 2>/dev/null | awk -F '\t' '$1 != "start_ms" &&
+    $1 != "ts_ms" { print $NF }' | sort -u | paste -sd '|' -)"
+  t_validate "$run"
+  t_equals restamp_reaches_every_metric_record "quiet-host,sizing 3 0" "$line $(cat \
+    "$run/metrics/aggregate.tsv" "$run/metrics/timeline.tsv" "$run"/metrics/container/*.tsv \
+    2>/dev/null | grep -c 'quiet-host,sizing$') $T_STATUS"
+  t_a5_state_reset
+  t_a5 "$T_BASH" "$T_BIN/px-run" --class measurement -e PX_SCOPE_ID=px-selftest \
+    -e PX_REQUIRE_QUIET_HOST=0 -e PX_QUIET_HOST_WAIT_S=0 "$T_WORK/drivers/metrics-lock.sh"
+  run="$(t_bundle)"
+  chmod 755 "$run/metrics" 2>/dev/null || true
+  t_equals restamp_failure_is_error "3 ERROR 1" "$T_STATUS $(t_severity_of "$run" \
+    metrics.contamination) $(grep -c "^contamination${PX_TAB}sizing" "$run/run-record.tsv")"
+  # Confirm that a threshold override flows through the bundle threshold configuration into the
+  # cluster.resources evaluation.
+  t_a5_state_reset
+  t_seed_evidence measurement
+  t_a5 PX_FAKE_CPU=regionserver:1:500.0 "$T_BASH" "$T_BIN/px-run" --class measurement \
+    -e PX_SCOPE_ID=px-selftest -e PX_REQUIRE_QUIET_HOST=0 -e PX_QUIET_HOST_WAIT_S=0 \
+    -e PX_THRESHOLD_CPU_SATURATION_PCT_MAX=50 "$T_WORK/drivers/exit-code.sh"
+  run="$(t_bundle)"
+  line="$(t_detail_of "$run" cluster.resources)"
+  t_equals threshold_override_flows "0 yes ADVISORY yes yes sizing" "$T_STATUS $(grep -qx \
+    'cpu.saturation_pct.max=50' "$run/thresholds.properties" && echo yes || echo no)\
+ ${line%% *} $(t_flag 'engine CPU mean 55.6% of 9 processors' "$line") $(t_flag \
+    'cpu.saturation_pct.max=50' "$line") $(t_manifest "$run" /quiet_host/tags/1)"
   t_a5_state_reset
 }
 
@@ -14011,6 +19574,26 @@ t_group_h3_suite
 t_group_h3_gate
 t_group_d7_suites
 t_group_cli_output
+t_group_k1_render
+t_group_k1_backend
+t_group_k1_faults
+t_group_k1_runs
+t_group_k1_boundary
+t_group_k2_render
+t_group_k2_target
+t_group_k2_preflight
+t_group_k2_tunnels
+t_group_k2_evidence
+t_group_k2_k3d
+t_group_k2_promotion
+t_group_k2_runs
+t_group_k2_boundary
+t_group_k5_render
+t_group_k5_backend
+t_group_k5_fleet
+t_group_k7_multinode
+t_group_sizing_record
+t_group_resources
 t_group_tree
 
 t_daemons_stop
