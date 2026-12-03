@@ -34,6 +34,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
@@ -101,10 +102,28 @@ public class UpdateCacheIT extends ParallelStatsDisabledIT {
     for (TransactionFactory.Provider provider : TransactionFactory.Provider.available()) {
       String tableName = generateUniqueName();
       String fullTableName = INDEX_DATA_SCHEMA + QueryConstants.NAME_SEPARATOR + tableName;
-      Connection conn =
-        DriverManager.getConnection(getUrl(), PropertiesUtil.deepCopy(TEST_PROPERTIES));
-      conn.createStatement().execute("create table " + fullTableName + TestUtil.TEST_TABLE_SCHEMA
-        + "TRANSACTIONAL=true,TRANSACTION_PROVIDER='" + provider + "'");
+      try (Connection conn =
+        DriverManager.getConnection(getUrl(), PropertiesUtil.deepCopy(TEST_PROPERTIES))) {
+        conn.createStatement().execute("create table " + fullTableName + TestUtil.TEST_TABLE_SCHEMA
+          + "TRANSACTIONAL=true,TRANSACTION_PROVIDER='" + provider + "'");
+        int[] expectedRPCs = new int[] { 1, 3 };
+        if (isLastDDLTimestampValidationEnabled) {
+          // when validating last_ddl_timestamps, no getTable RPCs will be performed
+          // since schema has not changed.
+          expectedRPCs = new int[] { 0, 0 };
+        }
+        helpTestUpdateCache(fullTableName, expectedRPCs, false);
+      }
+    }
+  }
+
+  @Test
+  public void testUpdateCacheForNonTxnTable() throws Exception {
+    String tableName = generateUniqueName();
+    String fullTableName = INDEX_DATA_SCHEMA + QueryConstants.NAME_SEPARATOR + tableName;
+    try (Connection conn =
+      DriverManager.getConnection(getUrl(), PropertiesUtil.deepCopy(TEST_PROPERTIES))) {
+      conn.createStatement().execute("create table " + fullTableName + TestUtil.TEST_TABLE_SCHEMA);
       int[] expectedRPCs = new int[] { 1, 3 };
       if (isLastDDLTimestampValidationEnabled) {
         // when validating last_ddl_timestamps, no getTable RPCs will be performed
@@ -113,22 +132,6 @@ public class UpdateCacheIT extends ParallelStatsDisabledIT {
       }
       helpTestUpdateCache(fullTableName, expectedRPCs, false);
     }
-  }
-
-  @Test
-  public void testUpdateCacheForNonTxnTable() throws Exception {
-    String tableName = generateUniqueName();
-    String fullTableName = INDEX_DATA_SCHEMA + QueryConstants.NAME_SEPARATOR + tableName;
-    Connection conn =
-      DriverManager.getConnection(getUrl(), PropertiesUtil.deepCopy(TEST_PROPERTIES));
-    conn.createStatement().execute("create table " + fullTableName + TestUtil.TEST_TABLE_SCHEMA);
-    int[] expectedRPCs = new int[] { 1, 3 };
-    if (isLastDDLTimestampValidationEnabled) {
-      // when validating last_ddl_timestamps, no getTable RPCs will be performed
-      // since schema has not changed.
-      expectedRPCs = new int[] { 0, 0 };
-    }
-    helpTestUpdateCache(fullTableName, expectedRPCs, false);
   }
 
   @Test
@@ -145,11 +148,12 @@ public class UpdateCacheIT extends ParallelStatsDisabledIT {
     String fullTableName = INDEX_DATA_SCHEMA + QueryConstants.NAME_SEPARATOR + tableName;
     Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
     AtomicBoolean isSysMutexEmpty = new AtomicBoolean(true);
+    AtomicBoolean stop = new AtomicBoolean(false);
     ExecutorService executorService = Executors.newFixedThreadPool(5,
       new ThreadFactoryBuilder().setDaemon(true).setNameFormat("check-sys-mutex-count-%d").build());
     for (int i = 0; i < 5; i++) {
       executorService
-        .submit(new SystemMutexCaller(isSysMutexEmpty, props, INDEX_DATA_SCHEMA, tableName));
+        .submit(new SystemMutexCaller(isSysMutexEmpty, stop, props, INDEX_DATA_SCHEMA, tableName));
     }
     Thread.sleep(500);
     try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
@@ -161,7 +165,8 @@ public class UpdateCacheIT extends ParallelStatsDisabledIT {
     // ALTER TABLE SET <props> query was being executed
     assertTrue("Mutex should not have been acquired", isSysMutexEmpty.get());
     try {
-      executorService.shutdown();
+      stop.set(true);
+      executorService.shutdownNow();
       executorService.awaitTermination(5, TimeUnit.SECONDS);
     } catch (Exception e) {
       // no action needed
@@ -205,11 +210,12 @@ public class UpdateCacheIT extends ParallelStatsDisabledIT {
     }
     helpTestUpdateCache(fullTableName, new int[] { 0, 0 }, false);
     AtomicBoolean isSysMutexEmpty = new AtomicBoolean(true);
+    AtomicBoolean stop = new AtomicBoolean(false);
     ExecutorService executorService = Executors.newFixedThreadPool(5,
       new ThreadFactoryBuilder().setDaemon(true).setNameFormat("check-sys-mutex-count-%d").build());
     for (int i = 0; i < 5; i++) {
       executorService
-        .submit(new SystemMutexCaller(isSysMutexEmpty, props, INDEX_DATA_SCHEMA, tableName));
+        .submit(new SystemMutexCaller(isSysMutexEmpty, stop, props, INDEX_DATA_SCHEMA, tableName));
     }
     Thread.sleep(500);
     try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
@@ -220,7 +226,8 @@ public class UpdateCacheIT extends ParallelStatsDisabledIT {
     // ALTER TABLE SET <props> query was being executed
     assertTrue("Mutex should not have been acquired", isSysMutexEmpty.get());
     try {
-      executorService.shutdown();
+      stop.set(true);
+      executorService.shutdownNow();
       executorService.awaitTermination(5, TimeUnit.SECONDS);
     } catch (Exception e) {
       // no action needed
@@ -366,13 +373,15 @@ public class UpdateCacheIT extends ParallelStatsDisabledIT {
   private static class SystemMutexCaller implements Runnable {
 
     private final AtomicBoolean isSysMutexEmpty;
+    private final AtomicBoolean stop;
     private final Properties props;
     private final String schemaName;
     private final String tableName;
 
-    public SystemMutexCaller(final AtomicBoolean isSysMutexEmpty, final Properties props,
-      final String schemaName, final String tableName) {
+    public SystemMutexCaller(final AtomicBoolean isSysMutexEmpty, final AtomicBoolean stop,
+      final Properties props, final String schemaName, final String tableName) {
       this.isSysMutexEmpty = isSysMutexEmpty;
+      this.stop = stop;
       this.props = props;
       this.schemaName = schemaName;
       this.tableName = tableName;
@@ -381,12 +390,12 @@ public class UpdateCacheIT extends ParallelStatsDisabledIT {
     @Override
     public void run() {
       try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
-        while (!Thread.interrupted() && !conn.isClosed()) {
-          try {
-            ResultSet resultSet = conn.createStatement()
+        while (!stop.get() && !Thread.currentThread().isInterrupted() && !conn.isClosed()) {
+          try (Statement stmt = conn.createStatement();
+            ResultSet resultSet = stmt
               .executeQuery("SELECT * FROM " + PhoenixDatabaseMetaData.SYSTEM_MUTEX_NAME
                 + " WHERE TENANT_ID IS NULL AND TABLE_SCHEM='" + schemaName + "' AND TABLE_NAME='"
-                + tableName + "' AND COLUMN_NAME IS NULL AND COLUMN_FAMILY IS NULL");
+                + tableName + "' AND COLUMN_NAME IS NULL AND COLUMN_FAMILY IS NULL")) {
             if (resultSet.next()) {
               isSysMutexEmpty.set(false);
               break;
