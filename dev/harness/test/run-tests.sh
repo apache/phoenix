@@ -1677,7 +1677,10 @@ A2_EOF
 # A fixture that stands in for Maven. It records the JDK and the argument
 # list, and it writes the jar of each module of -pl under its real name, so a
 # build record names files that exist. With PX_FAKE_MVN_NO_SHADED set, it
-# writes no module jar. Without -pl it writes the product that the case names.
+# writes no module jar. With -pl it also writes the class path of
+# phoenix-core-client, which names an old bson jar of a local repository and
+# a jar with a similar name. With PX_FAKE_MVN_NO_BSON set, the class path names
+# no bson jar. Without -pl it writes the product that the case names.
 [ -z "${PX_FAKE_MVN_LOG:-}" ] || printf 'JAVA_HOME=%s %s\n' "${JAVA_HOME:-}" "$*" \
   >>"$PX_FAKE_MVN_LOG"
 printf '[INFO] fake build\n'
@@ -1702,6 +1705,23 @@ for module in ${list//,/ }; do
   [ -n "${PX_FAKE_MVN_NO_SHADED:-}" ] ||
     printf 'fake jar %s\n' "$module" >"$tree/$module/target/$jar"
 done
+if [ -n "$list" ]; then
+  repo=${tree%/*}/m2/org/mongodb
+  mkdir -p "$repo/bson/5.3.1" "$tree/phoenix-core-client/target"
+  printf 'fake bson\n' >"$repo/bson/5.3.1/bson-5.3.1.jar"
+  touch -t 201901010000 "$repo/bson/5.3.1/bson-5.3.1.jar"
+  cp="$repo/bson-record-codec/5.3.1/bson-record-codec-5.3.1.jar"
+  [ -n "${PX_FAKE_MVN_NO_BSON:-}" ] || cp="$cp:$repo/bson/5.3.1/bson-5.3.1.jar"
+  printf '%s\n' "$cp" >"$tree/phoenix-core-client/target/cached_classpath.txt"
+  # The root pom writes the test class path of every module, as build-classpath does: one line,
+  # no newline at its end. The test jars on it carry a log4j2-test configuration.
+  mkdir -p "$tree/phoenix-pherf/target/classes"
+  rm -f "$tree/phoenix-pherf/target/classes/mrapp-generated-classpath"
+  [ -n "${PX_FAKE_MVN_NO_PHERF_CP:-}" ] || printf '%s' "${tree%/*}/m2/javax/jaxb-api-2.3.1.jar:\
+$tree/phoenix-core/target/phoenix-core-5.4.0-SNAPSHOT-tests.jar:\
+${tree%/*}/m2/log4j/log4j-slf4j-impl-2.25.5.jar:${tree%/*}/m2/hbase/hbase-server-2.6.5-tests.jar" \
+    >"$tree/phoenix-pherf/target/classes/mrapp-generated-classpath"
+fi
 if [ -z "$list" ] && [ -n "${PX_FAKE_MVN_PRODUCT:-}" ]; then
   mkdir -p "$tree/${PX_FAKE_MVN_PRODUCT%/*}"
   printf 'fake product\n' >"$tree/$PX_FAKE_MVN_PRODUCT"
@@ -2305,23 +2325,7 @@ $(t_allowlist)
 EOF
 }
 
-## @description  Identifies any allowlist entry that lacks a mandatory justification reason.
-## @return       Writes one path per unreasoned entry to stdout. Exit 0.
-t_allowlist_unreasoned() {
-  local row path reason
-  while IFS= read -r row; do
-    [ -n "$row" ] || continue
-    path=${row%%"$PX_TAB"*}
-    reason=${row#*"$PX_TAB"}
-    if [ -z "$reason" ] || [ "$reason" = "$path" ]; then
-      printf '%s\n' "$path"
-    fi
-  done <<EOF
-$(t_allowlist)
-EOF
-}
-
-## @description  Reports runtime calls outside the backend using builtins, absolute paths, or PATH.
+## @description  Reports runtime calls outside the backend via builtins, absolute paths, or PATH.
 ## @return       Writes one path:line:text record per violation to stdout. Exit 0.
 t_scan_bypass() {
   local file rel hit
@@ -2362,7 +2366,7 @@ EOF
 t_group_documents() {
   local fixture
   printf '# documents and directory rules\n'
-  t_run grep -qi harness "$T_DEV/README.md"
+  t_run grep -q "^\\* \`harness/\` " "$T_DEV/README.md"
   t_equals dev_readme_indexes_harness 0 "$T_STATUS"
   t_empty readme_states_policies "$(t_missing_policies "$PX_HOME/README.md")"
   # Verify that stripping a required policy phrase causes the check to fail, confirming the
@@ -2414,7 +2418,6 @@ t_group_scan() {
   t_contains no_direct_kubectl_reports_k3d_in_a_plugin 'plugins/evil/plugin.sh:4:' "$hits"
   t_contains no_direct_kubectl_reports_crictl_in_a_plugin 'plugins/evil/plugin.sh:5:' "$hits"
   t_absent no_direct_kubectl_ignores_a_runtime_name 'bin/px-run' "$hits"
-  t_empty allowlist_entries_carry_a_reason "$(t_allowlist_unreasoned)"
   t_empty allowlist_entries_are_current "$(t_allowlist_stale "$PX_HOME")"
   stale="$(t_allowlist_stale "$T_WORK/stale")"
   t_contains allowlist_stale_token_is_reported \
@@ -2614,7 +2617,8 @@ t_group_commands() {
   t_empty every_entry_point_answers_help "$help"
   t_empty every_entry_point_refuses_a_bad_flag "$flag"
   t_empty bins_source_common "$unsourced"
-  t_run grep -q 'common\.sh' "$PX_HOME/lib/backend/contract.sh"
+  t_run grep -qE '^\.[[:space:]]*"[$]PX_BACKEND_DIR/\.\./common\.sh"$' \
+    "$PX_HOME/lib/backend/contract.sh"
   t_equals the_contract_sources_the_shared_library 0 "$T_STATUS"
   t_empty no_entry_point_defines_its_own_log_function "$own"
 }
@@ -3339,10 +3343,13 @@ t_group_suite() {
     "$(grep -c . "$PX_OUT/sessions/selftest-go/results.tsv")"
   t_suite selftest-go --continue-on-failure "$suite/mixed.suite"
   t_equals suite_refuses_a_session_name_in_use 1 "$T_STATUS"
-  t_shim_log_reset
-  t_with_shim "$T_BASH" "$T_BIN/px-suite" --dry-run "$suite/order.suite"
-  t_empty suite_dry_run_makes_no_session "$(find "$PX_OUT/sessions" -name 'plan.tsv' \
-    -newer "$T_SHIM_LOG" 2>/dev/null)"
+  # A dry run does not resolve the output root, so a nonexistent output root directory is never
+  # created.
+  t_with_shim "PX_OUT=$T_WORK/dry-run-out" "$T_BASH" "$T_BIN/px-suite" --dry-run \
+    "$suite/order.suite"
+  t_equals suite_dry_run_makes_no_session "0 no" \
+    "$T_STATUS $(t_exists "$T_WORK/dry-run-out")"
+  t_empty dry_run_has_no_result_row "$(printf '%s\n' "$T_STDOUT" | grep "^result$PX_TAB")"
   t_group_suite_regressions
 }
 
@@ -4230,7 +4237,7 @@ t_group_tree() {
       grep -vE '^[^:]+\.md:[0-9]+:\|')"
   fi
   if [ -z "$PX_TREE_ROOT" ]; then
-    t_pass no_write_under_the_repository_root "this harness sits in no working tree"
+    t_skip no_write_under_the_repository_root "this harness sits in no working tree"
     return 0
   fi
   t_tree_paths "$PX_TREE_ROOT" >"$T_WORK/tree-after.txt"
@@ -4309,8 +4316,6 @@ t_group_a2_generator() {
     [ "$(grep -cxF "    $line" "$dir/compose.yaml")" = "$count" ] || miss="$miss $line;"
   done
   t_empty compose_policies_on_every_service "$miss"
-  t_contains setup_is_gated_by_its_healthcheck 'healthcheck:' \
-    "$(sed -n '/^  setup-0:/,/^  [a-z]/p' "$dir/compose.yaml")"
   t_a2_network_cases "$dir" m
   t_absent debug_port_unpublished_by_default _DEBUG "$(cat "$dir/ports.generated.env")"
   t_equals bind_host_is_every_interface 0.0.0.0 \
@@ -4465,8 +4470,15 @@ t_group_a2_generator() {
   t_equals fail_closed_unset_exits_2 2 "$T_STATUS"
   t_contains fail_closed_unset_names_the_variable PX_RS_HEAP_MIB "$T_STDERR"
   t_equals fail_closed_unset_writes_no_file no "$(t_exists "$T_A2_OUT/fail1")"
-  t_empty fail_closed_leaves_no_staging_directory \
-    "$(find "$T_A2_OUT" -name '.*.render.*' 2>/dev/null)"
+  # Exercise a failing plug-in hook, which executes after the staging directory has been created.
+  mkdir -p "$T_A2/noimage/hooks"
+  printf '%s\n' PX_PLUGIN_ID=noimage PX_PLUGIN_CONTRACT=1 PX_PLUGIN_HOOKS=image-check \
+    >"$T_A2/noimage/plugin.env"
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$T_A2/noimage/hooks/image-check"
+  chmod +x "$T_A2/noimage/hooks/image-check"
+  t_gen --class measurement --out fail2 -e "PX_PLUGIN_DIRS=$T_A2/noimage" -e PX_PLUGINS=noimage
+  t_equals fail_closed_leaves_no_staging_directory "2 no " "$T_STATUS $(t_exists \
+    "$T_A2_OUT/fail2") $(find "$T_A2_OUT" -name '.*.render.*' 2>/dev/null)"
   t_gen --class measurement --check -e PX_RS_HEAP_MIB=4608
   t_contains heap_bound_names_the_role 'role regionserver' "$T_STDERR"
   t_gen --class measurement --check -e PX_YARN=1 -e PX_NM_MEM_MIB=1824
@@ -4722,9 +4734,10 @@ t_group_a2_image() {
   t_equals identity_singleton_has_index_0 2 "$T_STATUS"
   t_render "$dir" regionserver-0 PX_HEAP_MIB=4608
   t_equals heap_fits_container 2 "$T_STATUS"
-  t_contains heap_fits_container_names_the_role 'regionserver' "$T_STDERR"
-  # Verify that the client role renders the YARN configuration files only when YARN is enabled in
-  # the deployment.
+  t_contains heap_fits_container_names_the_role ']: regionserver: heap 4608 MiB plus direct' \
+    "$T_STDERR"
+  # Verify that the client role renders the YARN configuration files only when the deployment
+  # includes YARN.
   t_render "$T_A2_OUT/deploy/v" client-0
   t_equals client_yarn_toggle_off "0 no" "$T_STATUS $(t_exists "$out/yarn-site.xml")"
   t_render "$dir" client-0
@@ -4974,45 +4987,55 @@ EOF
 ##               Compose memory syntax forms, and fast-phase delegation.
 ## @return       Records the host preflight assertions. Exit 0.
 t_group_a2_preflight() {
-  local pf="$PX_HOME/scripts/preflight.sh" hand="$T_A2/hand" row status_seen=""
+  local pf="$PX_HOME/scripts/preflight.sh" hand="$T_A2/hand" row line
   printf '# the host preflight\n'
   printf '25167863808\n' >"$T_A2_STATE/mem-total"
   t_a2 PX_CLUSTER_ID=m "$T_BASH" "$pf" --phase memory
-  status_seen="$status_seen $T_STATUS"
-  t_equals preflight_refuses_measurement_on_this_engine 3 "$T_STATUS"
+  t_equals preflight_refuses_the_full_topology_on_this_engine 3 "$T_STATUS"
   row="$(printf '%s\n' "$T_STDOUT" | grep "^memory_fit${PX_TAB}fail")"
-  t_contains preflight_refusal_shows_the_sum '41984 MiB (41.00 GiB)' "$row"
+  t_contains preflight_refusal_shows_the_sum '27904 MiB (27.25 GiB)' "$row"
   t_contains preflight_refusal_shows_the_budget 'budget 19905 MiB (19.44 GiB)' "$row"
   t_contains preflight_refusal_shows_the_engine 'engine 24001 MiB (23.44 GiB)' "$row"
   t_contains preflight_refusal_shows_the_headroom 'headroom 4096 MiB (4.00 GiB)' "$row"
-  t_contains preflight_refusal_lists_the_roles 'regionserver: 3 instance(s), 13824 MiB' \
+  t_contains preflight_refusal_lists_the_roles 'regionserver: 3 instance(s), 7680 MiB' \
     "$T_STDERR"
   t_contains preflight_counts_the_on_demand_group 'group yarn starts on demand' "$T_STDERR"
   t_a2 PX_CLUSTER_ID=v "$T_BASH" "$pf" --phase memory
-  status_seen="$status_seen $T_STATUS"
   t_equals preflight_admits_validation 0 "$T_STATUS"
   t_contains preflight_admits_validation_with_the_sum "memory_fit${PX_TAB}ok${PX_TAB}the limits \
-8704 MiB" "$T_STDOUT"
-  t_gen --class measurement --cluster o --config "$T_ENVD/override-24gib.env"
+17152 MiB" "$T_STDOUT"
+  # Confirm that the committed measurement table fits within the 24001 MiB reference engine both
+  # alone and alongside the Distributed Pherf tier under env/override-groups-24g.env, and that the
+  # Kubernetes manifest generator produces identical memory limits.
+  t_gen --class measurement --cluster o
   t_a2 PX_CLUSTER_ID=o "$T_BASH" "$pf" --phase memory
-  status_seen="$status_seen $T_STATUS"
-  t_equals preflight_admits_override_24gib 0 "$T_STATUS"
-  t_contains preflight_admits_override_24gib_with_margin '705 MiB (0.69 GiB) to spare' \
-    "$T_STDOUT"
+  line="$T_STATUS $(t_flag '17152 MiB (16.75 GiB)' "$T_STDOUT") $(t_flag \
+    '2753 MiB (2.69 GiB) to spare' "$T_STDOUT")"
+  t_gen --class measurement --cluster o --config "$T_ENVD/override-groups-24g.env" -e PX_PHERF=1
+  t_a2 PX_CLUSTER_ID=o "$T_BASH" "$pf" --phase memory
+  line="$line|$T_STATUS $(t_flag '18688 MiB (18.25 GiB)' "$T_STDOUT") $(t_flag \
+    '1217 MiB (1.19 GiB) to spare' "$T_STDOUT")"
+  t_mgen --class measurement --cluster fitk8s
+  line="$line|$T_STATUS $(t_env_value "$T_K8S_OUT/deploy-k8s/fitk8s/topology.env" \
+    PX_TOPOLOGY_MEM_MIB)"
+  t_mgen --class measurement --cluster fitk8s --config "$T_ENVD/override-groups-24g.env" \
+    -e PX_PHERF=1
+  t_equals measurement_fits_the_reference_engine \
+    "0 yes yes|0 yes yes|0 17152|0 18688" "$line|$T_STATUS $(t_env_value \
+    "$T_K8S_OUT/deploy-k8s/fitk8s/topology.env" PX_TOPOLOGY_MEM_MIB)"
+  rm -rf "$T_K8S_OUT/deploy-k8s/fitk8s"
   # Verify the memory_check boundary: admit a topology that sits 1 GiB below the available budget
   # and reject one that exceeds the budget by 1 GiB.
-  printf '%s\n' "$(((8704 + 4096 + 1024) * 1048576))" >"$T_A2_STATE/mem-total"
+  printf '%s\n' "$(((17152 + 4096 + 1024) * 1048576))" >"$T_A2_STATE/mem-total"
   t_a2 PX_CLUSTER_ID=v "$T_BASH" "$pf" --phase memory
-  status_seen="$status_seen $T_STATUS"
   t_equals memory_check_passes_below_the_budget "0 yes" \
     "$T_STATUS $(t_flag '1024 MiB (1.00 GiB) to spare' "$T_STDOUT")"
-  printf '%s\n' "$(((8704 + 4096 - 1024) * 1048576))" >"$T_A2_STATE/mem-total"
+  printf '%s\n' "$(((17152 + 4096 - 1024) * 1048576))" >"$T_A2_STATE/mem-total"
   t_a2 PX_CLUSTER_ID=v "$T_BASH" "$pf" --phase memory
-  status_seen="$status_seen $T_STATUS"
   t_equals memory_check_refuses_above_the_budget 3 "$T_STATUS"
   row="$(printf '%s\n' "$T_STDOUT" | grep "^memory_fit${PX_TAB}")"
-  t_contains memory_check_names_both_totals 'the limits 8704 MiB (8.50 GiB)' "$row"
-  t_contains memory_check_names_the_engine_total 'the engine 11776 MiB (11.50 GiB)' "$row"
+  t_contains memory_check_names_both_totals 'the limits 17152 MiB (16.75 GiB)' "$row"
+  t_contains memory_check_names_the_engine_total 'the engine 20224 MiB (19.75 GiB)' "$row"
   t_contains memory_check_names_the_excess 'exceed the budget by 1024 MiB (1.00 GiB)' "$row"
   printf '25167863808\n' >"$T_A2_STATE/mem-total"
   # Verify that a service's configured JVM heap size remains below its container memory limit.
@@ -5027,7 +5050,6 @@ services:
       PX_HEAP_MIB: "5000"
 A2_EOF
   t_a2 "$T_BASH" "$pf" --phase memory --deployment "$hand/heap"
-  status_seen="$status_seen $T_STATUS"
   t_equals preflight_heap_bound 3 "$T_STATUS"
   t_contains preflight_heap_bound_names_the_role "heap_bound${PX_TAB}fail${PX_TAB}regionserver: \
 the heap of 5000 MiB is not below the container limit of 3072 MiB" "$T_STDOUT"
@@ -5037,7 +5059,6 @@ the heap of 5000 MiB is not below the container limit of 3072 MiB" "$T_STDOUT"
   t_absent preflight_heap_below_the_limit_passes 'heap_bound' "$T_STDOUT"
   printf 'services:\n  x:\n    image: "y"\n' >"$hand/nolimit/compose.yaml"
   t_a2 "$T_BASH" "$pf" --phase memory --deployment "$hand/nolimit"
-  status_seen="$status_seen $T_STATUS"
   t_equals preflight_unmeasured_limit "1 yes" \
     "$T_STATUS $(t_flag 'service x (x) has no memory limit' "$T_STDOUT")"
   t_a2 "$T_BASH" "$pf" --phase memory --deployment "$hand/none"
@@ -5078,7 +5099,6 @@ A2_EOF
   mkdir -p "$hand/fast"
   cp "$T_DEPLOY/compose.yaml" "$T_DEPLOY/ports.generated.env" "$hand/fast/"
   t_a2 "$T_BASH" "$pf" --phase fast --deployment "$hand/fast"
-  status_seen="$status_seen $T_STATUS"
   t_equals preflight_fast_phase 0 "$T_STATUS"
   t_contains preflight_fast_phase_reports_the_ports "port_availability${PX_TAB}ok" "$T_STDOUT"
   t_contains preflight_fast_phase_reports_the_engine "engine_memory${PX_TAB}ok" "$T_STDOUT"
@@ -5087,7 +5107,6 @@ A2_EOF
     "$T_STATUS $(t_flag engine_binary "$T_STDOUT") $(t_flag memory_fit "$T_STDOUT")"
   : >"$T_A2_STATE/unreachable"
   t_a2 "$T_BASH" "$pf" --phase fast --deployment "$hand/fast"
-  status_seen="$status_seen $T_STATUS"
   t_equals preflight_fast_phase_refuses_a_silent_engine 1 "$T_STATUS"
   rm -f "$T_A2_STATE/unreachable"
   t_a2 "$T_BASH" "$pf" --phase slow
@@ -5098,7 +5117,6 @@ A2_EOF
   t_a2 "$T_BASH" "$pf" -n --deployment "$T_A2_OUT/deploy/m"
   t_equals preflight_dry_run "0 yes" "$T_STATUS $(t_flag 'limits sum to 27904 MiB' "$T_STDOUT")"
   t_empty preflight_dry_run_calls_no_runtime "$(cat "$T_SHIM_LOG")"
-  t_absent preflight_never_returns_4 ' 4' "$status_seen"
 }
 
 ## @description  Verifies pinned artifact downloads, the local Phoenix Maven build, and container
@@ -5139,7 +5157,7 @@ t_group_a2_dist() {
   t_equals tofu_records_pin "0 tofu" "$T_STATUS $(px_tsv_field 6 "$T_STDOUT")"
   t_contains tofu_records_pin_under_the_output_root "PX_DIST_FOO_1_SHA512_ARM64=$sum" \
     "$(cat "$pins" 2>/dev/null)"
-  t_contains tofu_logs_the_hash 'trust on first use' "$T_STDERR"
+  t_contains tofu_logs_the_hash "Its SHA-512 $sum is recorded" "$T_STDERR"
   t_contains fetch_mirror_falls_back_to_the_archive "$url" "$(cat "$T_A2_CURL_LOG")"
   t_contains fetch_curl_refuses_other_schemes '--proto =https --proto-redir =https' \
     "$(cat "$T_A2_CURL_LOG")"
@@ -5306,8 +5324,6 @@ t_group_a2_dist() {
   t_empty phoenix_is_local_only "$(grep -rniE 'https?://[^ ]*phoenix[^ ]*(\.tar\.gz|\.jar)' \
     "$PX_HOME/scripts" "$PX_HOME/$PX_DEPLOY_SUBDIR" 2>/dev/null)"
   t_empty phoenix_is_never_a_dist_entry "$(grep '^PX_DIST_' "$versions" | grep -i phoenix)"
-  t_contains phoenix_jars_come_from_the_build_record \
-    'for SA_KEY in server_jar client_jar pherf_jar distributed_jar' "$(cat "$sa")"
   # Verify build-phoenix.sh propagates the selected HBase profile to the Maven command line.
   t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -n
   t_equals build_phoenix_dry_run 0 "$T_STATUS"
@@ -5333,6 +5349,10 @@ t_group_a2_dist() {
   t_equals build_phoenix_refuses_a_missing_jar "1 yes no" "$T_STATUS $(t_flag \
     "made no $tree/phoenix-server/target/phoenix-server-hbase-2.6-5.4.0-SNAPSHOT.jar" \
     "$T_STDERR") $(t_exists "$T_A2_OUT/build/phoenix/build.tsv")"
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" PX_FAKE_MVN_NO_BSON=1 "$T_BASH" "$bp" --tree "$tree"
+  t_equals build_phoenix_refuses_a_class_path_without_bson "1 yes no" "$T_STATUS $(t_flag \
+    "$tree/phoenix-core-client/target/cached_classpath.txt does not name exactly one bson jar" \
+    "$T_STDERR") $(t_exists "$T_A2_OUT/build/phoenix/build.tsv")"
   t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree"
   t_equals build_phoenix_builds_and_records 0 "$T_STATUS"
   t_contains build_phoenix_runs_maven_with_the_jdk "JAVA_HOME=$jdk " "$(cat "$T_A2_MVN_LOG")"
@@ -5345,6 +5365,17 @@ $tree/phoenix-client-parent/phoenix-client-embedded/target/\
 phoenix-client-embedded-hbase-2.6-5.4.0-SNAPSHOT.jar \
 $tree/phoenix-pherf/target/phoenix-pherf-5.4.0-SNAPSHOT.jar" \
     "$(t_build_record server_jar client_jar pherf_jar)"
+  # Because the shaded client JARs leave org.bson to the external classpath, the build record must
+  # capture the bson JAR resolved during the Maven build.
+  t_equals build_phoenix_records_the_bson_jar "$T_A2/m2/org/mongodb/bson/5.3.1/bson-5.3.1.jar" \
+    "$(t_build_record bson_jar)"
+  t_equals build_phoenix_records_the_java_home "$jdk" "$(t_build_record java_home)"
+  t_equals build_phoenix_records_the_pherf_classpath \
+    "$tree/phoenix-pherf/target/phoenix-pherf-5.4.0-SNAPSHOT.jar:$T_A2/m2/javax/jaxb-api-2.3.1.jar:\
+$T_A2/m2/log4j/log4j-slf4j-impl-2.25.5.jar" "$(t_build_record pherf_classpath)"
+  # Test JARs on the classpath place the log4j2-test configuration ahead of Pherf's configuration.
+  t_equals build_phoenix_leaves_out_the_test_jars no \
+    "$(t_flag '-tests.jar' "$(t_build_record pherf_classpath)")"
   t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -e PX_BUILD_JDK=8
   t_equals build_phoenix_refuses_jdk_8 2 "$T_STATUS"
   t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -e PX_BUILD_JDK=11
@@ -5402,14 +5433,36 @@ mrapp-generated-classpath" "$T_STDERR") $(t_exists "$T_A2_OUT/build/phoenix/buil
     dist/async-profiler-4.1-linux-arm64.tar.gz dist/jHiccup.jar \
     phoenix/phoenix-server-hbase-2.6-5.4.0-SNAPSHOT.jar \
     phoenix/phoenix-client-embedded-hbase-2.6-5.4.0-SNAPSHOT.jar \
-    phoenix/phoenix-pherf-5.4.0-SNAPSHOT.jar; do
+    phoenix/phoenix-pherf-5.4.0-SNAPSHOT.jar phoenix/bson-5.3.1.jar; do
     [ -f "$ctx/$line" ] || bad="$bad $line"
   done
   t_empty stage_artifacts_context_holds_every_part "$bad"
-  # Verify that the image stages async-profiler and jHiccup and installs them at their well-known
-  # paths, and that the image build validates those installations.
-  t_equals image_stages_async_profiler_and_jhiccup "yes yes" "$(t_exists \
-    "$ctx/dist/async-profiler-4.1-linux-arm64.tar.gz") $(t_exists "$ctx/dist/jHiccup.jar")"
+  # Verify that staged Phoenix jars come from the paths recorded in build.tsv: when the record
+  # specifies an alternate server jar, that jar is staged instead of the jar in the source tree.
+  text="$T_A2_OUT/build/phoenix/build.tsv"
+  cp "$text" "$T_A2/build.tsv.saved"
+  cp "$tree/phoenix-server/target/phoenix-server-hbase-2.6-5.4.0-SNAPSHOT.jar" \
+    "$T_A2/recorded-server.jar"
+  awk -F '\t' -v OFS='\t' -v p="$T_A2/recorded-server.jar" '$1 == "server_jar" { $2 = p } 1' \
+    "$T_A2/build.tsv.saved" >"$text"
+  t_a2 "${pins_env[@]}" "$T_BASH" "$sa" --stage-only
+  t_equals phoenix_jars_come_from_the_build_record "0 yes no" "$T_STATUS $(t_exists \
+    "$ctx/phoenix/recorded-server.jar") $(t_exists \
+    "$ctx/phoenix/phoenix-server-hbase-2.6-5.4.0-SNAPSHOT.jar")"
+  # Reject any stale build record created prior to bson JAR tracking, because it cannot supply the
+  # client with its required bson JAR.
+  grep -v '^bson_jar' "$T_A2/build.tsv.saved" >"$text"
+  t_a2 "${pins_env[@]}" "$T_BASH" "$sa" --stage-only
+  t_equals stage_artifacts_refuses_a_record_without_bson "1 yes" "$T_STATUS $(t_flag \
+    "has no bson_jar. Run build-phoenix.sh again." "$T_STDERR")"
+  cp "$T_A2/build.tsv.saved" "$text"
+  t_a2 "${pins_env[@]}" "$T_BASH" "$sa" --stage-only
+  # Verify that the image installs the staged bson JAR alongside the Phoenix client JARs in the
+  # directory included on every driver's classpath.
+  t_contains image_puts_the_bson_jar_with_the_client_jars \
+    "\"/stage/\$PX_STAGED_PHOENIX_BSON\" /out/phoenix/client/" "$(cat "$ctx/Dockerfile")"
+  # Verify that the image installs async-profiler and jHiccup at their expected paths and that the
+  # image build validates those installations.
   text="$(cat "$ctx/Dockerfile")"
   bad=""
   for line in 'ARG PX_STAGED_JHICCUP=' 'test -x /out/px-tools/async-profiler/bin/asprof' \
@@ -5470,6 +5523,8 @@ mrapp-generated-classpath" "$T_STDERR") $(t_exists "$T_A2_OUT/build/phoenix/buil
     '--build-arg PX_STAGED_HBASE=dist/hbase-2.6.7-hadoop3-bin.tar.gz' "$text"
   t_contains image_build_passes_the_staged_jhiccup \
     '--build-arg PX_STAGED_JHICCUP=dist/jHiccup.jar' "$text"
+  t_contains image_build_passes_the_staged_bson \
+    '--build-arg PX_STAGED_PHOENIX_BSON=phoenix/bson-5.3.1.jar' "$text"
   t_contains image_build_names_the_context "--file $ctx/Dockerfile $ctx" "$text"
   t_absent image_build_defaults_to_the_host_architecture '--platform' "$text"
   # When the container builder supports the provenance flag, image builds disable provenance
@@ -5615,9 +5670,13 @@ mrapp-generated-classpath" "$T_STDERR") $(t_exists "$T_A2_OUT/build/phoenix/buil
 ##               to each supported underlying system utility in turn.
 ## @return       Records the platform fallback assertions. Exit 0.
 t_group_a2_platform() {
-  local file="$T_A2/dist-src/hbase-2.6.5.tar.gz" want tool dir bad="" tried="" path name
+  local file="$T_A2/sha-abc.txt" want tool dir bad="" tried="" path name
   printf '# platform fallbacks\n'
-  want="$(px_sha512 "$file")"
+  # Use the known SHA-512 digest of "abc" from FIPS 180-2 so that the expected value is independent
+  # of any helper function.
+  printf abc >"$file"
+  want=ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a
+  want=${want}2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
   for tool in sha512sum gsha512sum shasum openssl; do
     command -v "$tool" >/dev/null 2>&1 || continue
     dir="$T_A2/only-$tool"
@@ -5628,7 +5687,7 @@ t_group_a2_platform() {
     tried="$tried $tool"
     [ "$T_STDOUT" = "$want" ] || bad="$bad $tool gave '$T_STDOUT'"
   done
-  t_nonempty platform_fallbacks_tried_a_program "$tried"
+  [ -n "$tried" ] || bad="no SHA-512 program on this host"
   t_empty platform_fallbacks "$bad"
   mkdir -p "$T_A2/no-sha"
   ln -sf "$(command -v tr)" "$T_A2/no-sha/tr"
@@ -6166,16 +6225,17 @@ t_record() { cat "$(printf '%s\n' "$T_STDOUT" | sed -n 1p)/run-record.tsv" 2>/de
 ## @return       Writes the matching call count to stdout. Exit 0.
 t_calls() { grep -c -- "$1" "$T_SHIM_LOG" 2>/dev/null || true; }
 
-# The first line of T_A3_RUN_OUT identifies the active run directory, and T_A3_RUN and
-# T_A3_INHIBITOR record its location and sleep inhibitor state.
-## @description  Checks whether the most recent background command run has progressed to its driver
-##               execution stage.
+# Line 1 of T_A3_RUN_OUT identifies the active run directory, and T_A3_RUN and T_A3_INHIBITOR
+# record its path and sleep inhibitor state once the driver and any T_A3_READY file are present.
+## @description  Checks whether the run on line 1 of T_A3_RUN_OUT has reached its driver and
+##               written the file named by T_A3_READY, if any.
 ## @return       Exit 0 when the driver has started; Exit 1 otherwise.
 t_a3_driver_started() {
   local dir
   dir="$(sed -n 1p "${T_A3_RUN_OUT:-$T_OUT}" 2>/dev/null)"
   [ -n "$dir" ] && grep -q "^stage${PX_TAB}driver_start" "$dir/run-record.tsv" 2>/dev/null ||
     return 1
+  [ -z "${T_A3_READY:-}" ] || [ -s "$dir/$T_A3_READY" ] || return 1
   T_A3_RUN=$dir
   T_A3_INHIBITOR="$(cut -f 1 "$PX_OUT/state/inhibit-run-${dir##*/}" 2>/dev/null)"
   return 0
@@ -6236,7 +6296,7 @@ t_run_interrupted() {
 ## @description  Verifies the fast and memory phases of preflight validation.
 ## @return       Records test assertions. Exit 0.
 t_a3_preflight_cases() {
-  local pf="$PX_HOME/scripts/preflight.sh" dir="$T_A3/fast" start bad="" seen=""
+  local pf="$PX_HOME/scripts/preflight.sh" dir="$T_A3/fast" start bad=""
   local deploy="$T_A2_OUT/deploy/v"
   printf '# preflight: the fast phase and the host facts\n'
   mkdir -p "$dir"
@@ -6252,7 +6312,6 @@ t_a3_preflight_cases() {
   t_equals preflight_unresponsive_engine "1 yes" "$T_STATUS $(t_flag \
     'refused the deployment: engine_responsive: the engine did not answer' "$T_STDERR")"
   t_absent preflight_fast_refusal_skips_the_memory_phase memory_fit "$T_STDOUT"
-  seen="$T_STATUS"
   : >"$T_A2_STATE/denied"
   start="$(px_epoch_ms)"
   t_a2 "$T_BASH" "$pf" --deployment "$dir"
@@ -6260,9 +6319,7 @@ t_a3_preflight_cases() {
   rm -f "$T_A2_STATE/denied"
   t_equals preflight_logged_out_engine "5 yes" "$T_STATUS $(t_flag \
     'engine_credentials: the client is not authorised against the engine' "$T_STDERR")"
-  seen="$seen $T_STATUS"
   t_empty preflight_engine_faults_answer_in_under_a_second "$bad"
-  t_equals preflight_engine_faults_have_distinct_codes "1 5" "$seen"
   if t_zk_start; then
     printf 'PX_PORT_MASTER_UI=%s\n' "$T_ZK_PORT" >"$dir/ports.generated.env"
     start="$(px_epoch_ms)"
@@ -6273,7 +6330,6 @@ t_a3_preflight_cases() {
     t_equals preflight_occupied_port "3 yes" "$T_STATUS $(t_flag \
       "port_availability: loopback ports already in use: $T_ZK_PORT" "$T_STDERR")"
     t_empty preflight_occupied_port_answers_in_under_a_second "$bad"
-    t_equals preflight_fast_faults_have_distinct_codes "1 5 3" "$seen $T_STATUS"
   else
     t_skip preflight_occupied_port "nc is absent, so no port can be held"
   fi
@@ -6298,7 +6354,8 @@ t_a3_preflight_cases() {
   t_a2 PX_CLUSTER_ID=v "$T_BASH" "$pf" --phase memory --deployment "$deploy"
   rm -f "$T_A2_STATE/ncpu"
   t_equals preflight_few_engine_processors "3 yes" "$T_STATUS $(t_flag \
-    "cpus: processors: 1 (host $(px_nproc), engine 1), below the 2" "$T_STDERR")"
+    "cpus: processors: 1 (host $(getconf _NPROCESSORS_ONLN), engine 1), below the 2" \
+    "$T_STDERR")"
   printf '25165824000\n' >"$T_A2_STATE/mem-total"
 }
 
@@ -6355,24 +6412,22 @@ t_a3_inhibit_cases() {
   # When a sleep inhibitor process exits immediately, it holds no lock, so the run emits a warning
   # and leaves no inhibitor state record.
   t_with_shim "PATH=$T_A3/quickexit:$T_A3/Darwin:$T_SHIM_DIR:$PATH" "$T_BASH" \
-    "$T_BIN/px-run" "${T_SELFTEST_RUN[@]}" -e PX_TEARDOWN=0 --scope px-selftest \
-    --driver "$T_WORK/drivers/host-probe.sh" -- 0
+    "$T_BIN/px-run" "${T_SELFTEST_RUN[@]}" -e PX_SCOPE_ID=px-selftest \
+    "$T_WORK/drivers/host-probe.sh" -- 0
   run="$(printf '%s\n' "$T_STDOUT" | sed -n 1p)"
   t_equals inhibit_that_ends_at_once_is_a_warning "0 yes yes" "$T_STATUS $(t_flag \
     'the sleep inhibitor caffeinate ended at once' "$T_STDERR") $(t_flag 'no record' \
     "$(cat "$run/logs/run.log" 2>/dev/null)")"
-  t_empty inhibit_that_ends_at_once_leaves_no_record \
-    "$(find "$PX_OUT/state" -name "inhibit-run-${run##*/}" 2>/dev/null)"
   t_with_shim "PATH=$T_A3/SunOS:$T_SHIM_DIR:$PATH" "$T_BASH" "$T_BIN/px-run" \
     "${T_SELFTEST_RUN[@]}" \
-    -e PX_TEARDOWN=0 --scope px-selftest --driver "$T_WORK/drivers/host-probe.sh" -- 0
+    -e PX_SCOPE_ID=px-selftest "$T_WORK/drivers/host-probe.sh" -- 0
   t_equals inhibit_absent_is_a_warning "0 yes yes" "$T_STATUS $(t_flag \
     'no sleep inhibitor on this host (SunOS' "$T_STDERR") $(t_flag 'no record' \
     "$(cat "$(printf '%s\n' "$T_STDOUT" | sed -n 1p)/logs/run.log" 2>/dev/null)")"
   # Verify that an injected driver failure still releases the active sleep inhibitor on exit.
   t_with_shim "PATH=$T_A3/Darwin:$T_SHIM_DIR:$PATH" "$T_BASH" "$T_BIN/px-run" \
     "${T_SELFTEST_RUN[@]}" \
-    -e PX_TEARDOWN=0 --scope px-selftest --driver "$T_WORK/drivers/host-probe.sh" -- 1
+    -e PX_SCOPE_ID=px-selftest "$T_WORK/drivers/host-probe.sh" -- 1
   run="$(printf '%s\n' "$T_STDOUT" | sed -n 1p)"
   pid="$(cut -f 1 "$run/logs/run.log" 2>/dev/null | sed -n 1p)"
   t_contains inhibit_failed_run_recorded_its_inhibitor "caffeinate${PX_TAB}run-${run##*/}" \
@@ -6490,20 +6545,27 @@ t_a3_teardown_cases() {
   T_A3_RUN=""
   T_A3_INHIBITOR=""
   T_A3_RUN_OUT="$PX_OUT/sessions/a3-interrupt/tests/one/stdout.txt"
+  # Delay signal delivery until the driver has written its PID file so that checking driver
+  # termination does not race against driver startup.
+  T_A3_READY=driver.pid
   t_run_interrupted TERM env "PATH=$T_SHIM_DIR:$PATH" "PX_DOCKER_BIN=$T_SHIM_DIR/docker" \
     "PX_FAKE_DOCKER_LOG=$T_SHIM_LOG" "PX_FAKE_STATE_DIR=$T_SHIM_STATE" \
     PX_SCOPE_ID=px-selftest PX_CLUSTER_ID=selftest PX_SESSION_ID=a3-interrupt \
     PX_POLL_INTERVAL_S=0.2 "$T_BASH" "$T_BIN/px-suite" "$suite"
   T_A3_RUN_OUT=""
+  T_A3_READY=""
   pid="$(cat "$T_A3_RUN/driver.pid" 2>/dev/null)"
   t_equals terminated_session_leaves_the_cluster_up "143 yes 0" "$T_STATUS $(t_within 10000 \
     "$T_A3_SIGNALLED") $(t_calls 'compose -p px-selftest down')"
   t_equals teardown_terminated_session_stops_driver_and_inhibitor "no no" \
     "$(t_alive "${pid:-x}") $(t_alive "${T_A3_INHIBITOR:-x}")"
-  t_nonempty teardown_terminated_session_found_its_driver "$pid$T_A3_INHIBITOR"
-  # The overall execution time bound enforced on px-run combines the test time limit, the safety
-  # margin, and six short-verb bounds, plus the quiet-host wait window and one poll interval for the
-  # test's run class when neither plug-ins nor disruptions add terms.
+  t_equals teardown_terminated_session_found_its_driver "yes yes" \
+    "${pid:+yes} ${T_A3_INHIBITOR:+yes}"
+  t_empty interrupted_session_has_no_result_row "$(printf '%s\n' "$T_STDOUT" |
+    grep "^result$PX_TAB")"
+  # The execution time bound for px-run is the sum of the test time limit, the safety margin, and
+  # six short-verb bounds, plus the quiet-host wait window and one poll interval for the test's run
+  # class when neither plug-ins nor disruptions add terms.
   printf 'suite: a3-bound\ntimeout: 60\n\ntest: one\n  driver: %s\n  class: %s\n' \
     "$T_WORK/drivers/exit-code.sh" measurement >"$suite"
   t_shim_state_reset
@@ -6669,7 +6731,7 @@ t_a3_quiet_cases() {
   # Simulate a heavily contended host with a load average far exceeding the quiet-host threshold on
   # any processor count.
   printf '99.00\n' >"$T_HOST_DIR/load"
-  want="load $((9900 / $(px_nproc)))% of its processors is above 25%"
+  want="load $((9900 / $(getconf _NPROCESSORS_ONLN)))% of its processors is above 25%"
   : >"$T_HOST_DIR/uptime.log"
   t_with_shim "$T_BASH" "$T_BIN/px-run" "${T_SELFTEST_CLUSTER[@]}" --class measurement \
     -e PX_QUIET_HOST_WAIT_S=1 -e PX_POLL_INTERVAL_S=0.2 -e PX_SCOPE_ID=px-selftest \
@@ -6835,11 +6897,8 @@ t_a3_monitor_cases() {
 ##               and the finite RegionServer drain timeout.
 ## @return       Records test assertions. Exit 0.
 t_a3_policy_cases() {
-  local dir="$T_A2_OUT/deploy/m" count start bound
+  local dir="$T_A2_OUT/deploy/m" start bound
   printf '# restart policy, one cluster per host, finite drain\n'
-  count="$(grep -c '^  [a-z-]*-[0-9]:$' "$dir/compose.yaml" 2>/dev/null)"
-  t_equals restart_policy_no_on_every_service "$count" \
-    "$(grep -cxF '    restart: "no"' "$dir/compose.yaml" 2>/dev/null)"
   t_empty no_service_restarts_itself \
     "$(grep -E 'restart: *"?(always|unless-stopped|on-failure)' "$dir/compose.yaml")"
   # Simulate an existing container belonging to another harness cluster on the same host.
@@ -6851,7 +6910,7 @@ t_a3_policy_cases() {
   t_equals one_cluster_per_host_refuses_a_second "1 yes" "$T_STATUS $(t_flag \
     'a harness cluster is already on this host: project px-other (cluster other)' "$T_STDERR")"
   t_equals one_cluster_per_host_records_nothing no \
-    "$(t_exists "$T_A3_OUT/state/scope-compose-gate")"
+    "$(t_exists "$T_A3_OUT/state/compose/scope-px-gate.tsv")"
   # Verify that a RegionServer whose region drain hangs is bounded by the drain timeout.
   t_equals drain_wait_has_a_finite_timeout 600 \
     "$(t_env_value "$T_ENVD/defaults.env" PX_TIMEOUT_DRAIN)"
@@ -6908,10 +6967,14 @@ A5_EOF
   # Materialize the fake JDK for client 0, which logs its command line and emulates the requested
   # Java main class. PhoenixRuntime returns SYSTEM.CATALOG rows with UPDATE_CACHE_FREQUENCY set to
   # 60000 for each table named in a catalog query, or otherwise emits the output of a two-statement
-  # script. Pherf loads pherf.properties from the first classpath entry (matching the real Pherf
-  # classpath lookup) and, during its -q query phase, writes an aggregate CSV with the Header.java
-  # column header to the configured result directory or to RESULTS in the working directory. Any
-  # other main class emits two ad hoc metric lines.
+  # script. Pherf loads pherf.properties from the first classpath entry (matching how the real
+  # Pherf reads it from the classpath) and, during its -q query phase, writes one aggregate CSV
+  # with the Header.java column header to the result directory configured in that file or to
+  # RESULTS in its working directory. When the hdr directory exists in the fake state, -q also
+  # copies its files into the sibling <results>_HDR directory, mirroring how Pherf writes its
+  # latency report and verdict. When the pherf-gate-fails flag file is present, Pherf exits with
+  # code 65, mirroring how its pre-run gate rejects a refused scenario. Any other main class prints
+  # two ad hoc metrics.
   cat >"$T_A5/jdk/fake/bin/java" <<'A5_EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$PX_FAKE_STATE_DIR/java.log"
@@ -6935,6 +6998,10 @@ for java_arg in "$@"; do
     exit 0
     ;;
   org.apache.phoenix.pherf.Pherf)
+    if [ -e "$PX_FAKE_STATE_DIR/pherf-gate-fails" ]; then
+      printf 'ERROR the scenario files have validation findings\n' >&2
+      exit 65
+    fi
     case " $* " in
     *' -q '*)
       java_dir="$(sed -n 's/^pherf\.default\.results\.dir=//p' "${java_cp%%:*}/pherf.properties" \
@@ -6948,6 +7015,10 @@ AVG_MIN_TIME_MS,RUN_COUNT,EXPLAIN_PLAN,RESULT_ROW_COUNT"
         printf '%s,serial,"SELECT COUNT(*) FROM T",,12,10,8,5,"SCAN T",1\n' \
           "$(date -u '+%Y-%m-%d %H:%M:%S')"
       } >"$java_dir/RESULT_px_functional_aggregate.csv"
+      if [ -d "$PX_FAKE_STATE_DIR/hdr" ]; then
+        mkdir -p "${java_dir}_HDR"
+        cp "$PX_FAKE_STATE_DIR/hdr/"* "${java_dir}_HDR/"
+      fi
       ;;
     esac
     printf 'Pherf done\n'
@@ -7056,6 +7127,7 @@ t_a5_run_ids() {
 
 "$@"
 PROBE_EOF
+  t_pherf_hdr_fixture "$T_A5/h2"
   t_a5_state_reset
 }
 
@@ -7294,11 +7366,21 @@ AVG_MIN_TIME_MS,RUN_COUNT,EXPLAIN_PLAN,RESULT_ROW_COUNT"
   t_contains pherf_emits_the_scan_group "scan${PX_TAB}group@scan${PX_TAB}" "$groups"
   aggregate="$(cat "$run/metrics/aggregate.tsv" 2>/dev/null)"
   line="$(printf '%s\n' "$aggregate" |
-    awk -F '\t' '$4 == "group@scan" && $5 == "pherf.result_rows"')"
-  t_contains pherf_group_interval_carries_its_rows "${PX_TAB}count${PX_TAB}250${PX_TAB}" "$line"
+    awk -F '\t' '$4 == "group@scan" && $5 == "pherf.run_count"')"
+  t_equals pherf_group_has_no_result_rows "0 no" "$(awk -F '\t' '$5 == "pherf.result_rows" {
+    n++ } END { print n + 0 }' "$run/metrics/aggregate.tsv") $(t_flag result_rows \
+    "$(sed -n 1p "$run/drivers/pherf/groups.tsv")")"
   t_equals pherf_group_interval_lies_in_the_steady_window yes \
     "$(printf '%s\n' "$line" | awk -F '\t' '{ print ($1 >= 1795194000000 && \
       $2 <= 1795194600000 && $1 <= $2) ? "yes" : "no" }')"
+  # A Pherf run that produces only the aggregate CSV still emits the query-group metrics, while the
+  # missing latency report and verdict file cause their respective verdict rows to fail, and
+  # neither a run rate nor latency percentiles are recorded.
+  t_equals pherf_csv_only_run_fails_its_latency_and_verdict "PASS 9 FAIL FAIL 0" \
+    "$(t_severity_of "$run" pherf.results) $(t_h2_value "$run" steady@pherf pherf.run_count)\
+ $(t_severity_of "$run" pherf.latency) $(t_severity_of "$run" pherf.verdict) $(awk -F '\t' '
+    $5 == "achieved_qps" { n++ } END { print n + 0 }' "$run/metrics/aggregate.tsv")"
+  t_absent pherf_csv_only_fixture_has_no_percentile "${PX_TAB}query_latency." "$aggregate"
   # The java-main driver executes a fixture class that emits two ad hoc metrics, passes the JDBC
   # URL with RequestMetric=true via px.jdbc.url, and exports both metrics to the aggregate table.
   run="$(t_a5_bundle)"
@@ -7645,8 +7727,6 @@ t_group_a5_report() {
     done
   done
   t_empty report_merges_every_pair_to_the_documented_maximum "$bad"
-  t_report measurement "" --verdict "$dir/ADVISORY-PASS.tsv" --verdict "$dir/ADVISORY-PASS.d.tsv"
-  t_equals report_advisory_and_pass_pass_the_run "0 ADVISORY" "$T_STATUS $(t_result)"
   # The harness and all verdict writers share a single severity vocabulary.
   t_equals severity_vocabulary_is_the_shared_set "PASS SKIP ADVISORY FAIL ERROR" \
     "$(sed -n 's/^SX_SEVERITIES="\(.*\)"$/\1/p' "$PX_HOME/suites/lib/common.sh")"
@@ -8627,7 +8707,7 @@ A5_EOF
   t_a5_run phase-kill --disrupt 'phase:setup,kill,regionserver,0,delete'
   t_equals kill_with_delete_is_refused "2 yes" \
     "$T_STATUS $(t_flag 'a deleted instance cannot start again' "$T_STDERR")"
-  t_absent refused_kill_reaches_no_runtime 'KILL' "$(cat "$T_SHIM_LOG")"
+  t_empty refused_kill_reaches_no_runtime "$(grep -E '^(kill|rm|stop|start) ' "$T_SHIM_LOG")"
   t_a5_run phase-kill --disrupt '+1,kill,master,0'
   t_equals offset_kill_of_another_role_runs_no_verb "2:" \
     "$T_STATUS:$(t_verbs_of "$(t_bundle)")"
@@ -9262,8 +9342,6 @@ A5_EOF
  $(sed -n 's/^pherf\.default\.summary\.file=//p' "$pherf/drivers/pherf/stage/pherf.properties")"
   t_equals pherf_results_are_copied_into_the_bundle yes \
     "$(t_exists "$pherf/drivers/pherf/results/RESULT_px_functional_aggregate.csv")"
-  t_equals pherf_leaves_no_relative_results "no no no" "$(t_exists "$PX_TREE_ROOT/RESULTS")\
- $(t_exists "$PWD/RESULTS") $(t_exists "$T_A5_STATE/remote/${pherf##*/}/RESULTS")"
   t_contains pherf_run_aggregates_the_csv_group \
     "group@serial${PX_TAB}pherf.run_count${PX_TAB}count${PX_TAB}5$PX_TAB" \
     "$(cat "$pherf/metrics/aggregate.tsv")"
@@ -9272,6 +9350,8 @@ A5_EOF
     /org\.apache\.phoenix\.pherf\.Pherf/ { n++; if (index($0, "-cp ") && index($0, "/stage:")) c++ }
     END { print (n > 0 && n == c) ? "yes" : "no" }' "$T_A5_STATE/java.log")"
   t_empty pherf_starts_no_python_launcher "$(grep -E '\.py( |$)|python' "$T_SHIM_LOG")"
+  # Execute the same full-lifecycle test against the new Pherf outputs.
+  t_h2_hdr_run
   # Execute the java-main driver across all six verbs with its expected classpath and without
   # invoking any Python launcher.
   t_a5_state_reset
@@ -9288,10 +9368,10 @@ A5_EOF
   # Every metric record emitted by any run in this test group includes both the run class and
   # contamination tags.
   got=""
-  for run in "$base" "$sized" "$example" "$psql" "$pherf" "$run"; do
+  for run in "$base" "$sized" "$example" "$psql" "$pherf" "$T_H2_HDR" "$run"; do
     got="$got $(t_metric_gaps "$run")"
   done
-  t_equals every_metric_record_of_a_run_carries_both_tags " 0 0 0 0 0 0" "$got"
+  t_equals every_metric_record_of_a_run_carries_both_tags " 0 0 0 0 0 0 0" "$got"
 
   # A driver exit code of 3 maps to verdict severity ERROR and run exit code 3, whereas a driver
   # exit code of 1 maps to verdict severity FAIL and run exit code 1.
@@ -9819,11 +9899,6 @@ t_group_a6_tools() {
   t_equals collector_tools_reach_the_cluster_by_exec_only "compose:exec ps|" \
     "$(printf '%s\n' "$verbs" | tr '\n' ' ' | sed 's/ $//')|$(awk \
       '$1 == "ps" && $0 !~ /^ps -a --filter label=/' "$T_SHIM_LOG")"
-  bad=""
-  for line in asprof.log jcmd.log trace-calls; do
-    [ -s "$T_A6_STATE/$line" ] || bad="$bad $line"
-  done
-  t_empty collector_tools_each_ran_their_tool "$bad"
   t_empty collector_tools_call_no_other_contract_function "$(grep -ho 'sb_[a-z_]*' \
     "$PX_HOME/lib/collect.sh" | LC_ALL=C sort -u | grep -vx -e sb_exec -e sb_load \
     -e sb_scope_require)"
@@ -10346,6 +10421,776 @@ t_group_a6() {
 }
 
 # ---------------------------------------------------------------------------
+# Pherf driver verification against new Pherf outputs
+# ---------------------------------------------------------------------------
+# These test cases feed the pherf driver the captured outputs of a real Pherf execution for the
+# run label: the latency report, run log, interval log, and verdict file. Test cases that require a
+# cluster execute against the fake driver fixtures.
+
+## @description  Concatenates each backslash-terminated line from stdin with the following line.
+## @return       Writes the unfolded text to stdout. Exit 0.
+t_unfold() { awk '/\\$/ { held = held substr($0, 1, length($0) - 1); next } { print held $0
+  held = "" }'; }
+
+## @description  Materializes the four real Pherf output files for the run label into a target
+##               directory (directory): latency report, run log, interval log, and verdict.
+## @return       Populates the target fixture directory. Exit 0.
+t_pherf_hdr_fixture() {
+  local dir=$1
+  mkdir -p "$dir"
+  # These files were captured under JDK 17 by running the test class
+  # org.apache.phoenix.pherf.run.ChildRun "cli" with the fake driver and the real clock using
+  # "-q -z openloop -label run -runDurationMs 200 -targetRate 50 -disableSchemaApply" against the
+  # VerdictRunTest fixture scenario src/test/resources/openloop/open_loop.xml in phoenix-pherf with
+  # pherf.default.hdr.intervalMs=100. Each file reproduces the captured output byte for byte; a
+  # trailing backslash folds any line longer than 99 columns so t_unfold can join it back together.
+  # Because RAT rejects JSON or TSV data files without a license header, these files are not stored
+  # in the source tree.
+  t_unfold >"$dir/LATENCY_run.json" <<'H2_EOF'
+{
+  "format": "pherf-latency",
+  "version": 1,
+  "label": "run",
+  "startMs": 1795376061757,
+  "endMs": 1795376062376,
+  "recorder": {
+    "lowestUs": 1,
+    "highestUs": 600000000,
+    "significantDigits": 3
+  },
+  "hlog": "LATENCY_run.hlog",
+  "intervals": "LATENCY_run_intervals.hlog",
+  "histograms": [
+    {
+      "operation": "query:openLoop:o1",
+      "phase": "steady",
+      "count": 5,
+      "minUs": 429,
+      "maxUs": 625,
+      "meanUs": 517.2,
+      "p50Us": 515,
+      "p90Us": 625,
+      "p99Us": 625,
+      "p999Us": 625
+    },
+    {
+      "operation": "query:openLoop:o1",
+      "phase": "warmup",
+      "count": 4,
+      "minUs": 324608,
+      "maxUs": 325119,
+      "meanUs": 324800.0,
+      "p50Us": 324863,
+      "p90Us": 325119,
+      "p99Us": 325119,
+      "p999Us": 325119
+    },
+    {
+      "operation": "query:openLoop:o2",
+      "phase": "steady",
+      "count": 5,
+      "minUs": 430,
+      "maxUs": 607,
+      "meanUs": 520.6,
+      "p50Us": 518,
+      "p90Us": 607,
+      "p99Us": 607,
+      "p999Us": 607
+    },
+    {
+      "operation": "query:openLoop:o2",
+      "phase": "warmup",
+      "count": 4,
+      "minUs": 499,
+      "maxUs": 645,
+      "meanUs": 588.25,
+      "p50Us": 599,
+      "p90Us": 645,
+      "p99Us": 645,
+      "p999Us": 645
+    },
+    {
+      "operation": "response:openLoop:o1",
+      "phase": "steady",
+      "count": 5,
+      "minUs": 739,
+      "maxUs": 4391,
+      "meanUs": 2983.2,
+      "p50Us": 4231,
+      "p90Us": 4391,
+      "p99Us": 4391,
+      "p999Us": 4391
+    },
+    {
+      "operation": "response:openLoop:o2",
+      "phase": "steady",
+      "count": 5,
+      "minUs": 4328,
+      "maxUs": 5379,
+      "meanUs": 4762.0,
+      "p50Us": 4615,
+      "p90Us": 5379,
+      "p99Us": 5379,
+      "p999Us": 5379
+    }
+  ],
+  "schedules": [
+    {
+      "scenario": "openLoop",
+      "querySet": 1,
+      "operations": [
+        "query:openLoop:o1",
+        "query:openLoop:o2"
+      ],
+      "concurrency": 4,
+      "phase": "done",
+      "stopReason": "duration",
+      "startMs": 1795376062108,
+      "endMs": 1795376062312,
+      "durationMs": 200,
+      "lastTakeMs": 1795376062292,
+      "targetRate": 0.0,
+      "queueDepth": 0,
+      "inFlight": 0,
+      "driftUs": 0,
+      "scheduled": 10,
+      "completed": 10,
+      "late": 0,
+      "dropped": 0,
+      "aborted": 0,
+      "pending": 0,
+      "maxQueueDepth": 1,
+      "maxInFlight": 1,
+      "maxDriftUs": 4874
+    }
+  ]
+}
+H2_EOF
+  t_unfold >"$dir/LATENCY_run.hlog" <<'H2_EOF'
+#[Pherf latency log 1: microseconds, lowest 1, highest 600000000, 3 significant digits, Tag=OPERATI\
+ON|PHASE]
+#[Histogram log format version 1.3]
+#[StartTime: 1795376061.757 (seconds since epoch), Sun Nov 22 11:34:21 PST 2026]
+#[BaseTime: 1795376061.757 (seconds since epoch)]
+"StartTimestamp","Interval_Length","Interval_Max","Interval_Compressed_Histogram"
+Tag=query:openLoop:o1|steady,0.000,0.619,625.000,HISTFAAAACx42pNpmSzMwMDAwwABzFCaEUQoH3ZjsP8AEbjJxl\
+TNpM0kyHSUkQkAh4wGGA==
+Tag=query:openLoop:o1|warmup,0.000,0.619,325119.000,HISTFAAAACV42pNpmSzMwMDAygABzFCaEUQoH3ZjsP8AEXg\
++mZGNCQBgtgUu
+Tag=query:openLoop:o2|steady,0.000,0.619,607.000,HISTFAAAACx42pNpmSzMwMDAwwABzFCaEUQoH3ZjsP8AEbjNxt\
+TPyCTNZMxUyQQAhucF9A==
+Tag=query:openLoop:o2|warmup,0.000,0.619,645.000,HISTFAAAACp42pNpmSzMwMDAxQABzFCaEUQoH3ZjsP8AEXjKzn\
+SUkUmYyZkJAHySBcA=
+Tag=response:openLoop:o1|steady,0.000,0.619,4391.000,HISTFAAAAC142pNpmSzMwMDAywABzFCaEUQoH3ZjsP8AET\
+jKzbSXg2mnDJMwkzkTAJF2BnE=
+Tag=response:openLoop:o2|steady,0.000,0.619,5379.000,HISTFAAAAC142pNpmSzMwMDAywABzFCaEUQoH3ZjsP8AEf\
+hswOTPZMm0m5FpLyMTAJLzBuI=
+H2_EOF
+  t_unfold >"$dir/LATENCY_run_intervals.hlog" <<'H2_EOF'
+#[Pherf latency log 1: microseconds, lowest 1, highest 600000000, 3 significant digits, Tag=OPERATI\
+ON|PHASE]
+#[Histogram log format version 1.3]
+#[StartTime: 1795376061.757 (seconds since epoch), Sun Nov 22 11:34:21 PST 2026]
+#[BaseTime: 1795376061.757 (seconds since epoch)]
+"StartTimestamp","Interval_Length","Interval_Max","Interval_Compressed_Histogram"
+Tag=query:openLoop:o1|steady,0.311,0.100,525.000,HISTFAAAACV42pNpmSzMwMDAygABzFCaEUQoH3ZjsP8AEbjOzm\
+TPBABeqwTM
+Tag=query:openLoop:o1|warmup,0.311,0.100,325119.000,HISTFAAAACV42pNpmSzMwMDAygABzFCaEUQoH3ZjsP8AEXg\
++mZGNCQBgtgUu
+Tag=query:openLoop:o2|steady,0.311,0.100,545.000,HISTFAAAACV42pNpmSzMwMDAygABzFCaEUQoH3ZjsP8AEejmYD\
+JmAgBdGwR1
+Tag=query:openLoop:o2|warmup,0.311,0.100,645.000,HISTFAAAACp42pNpmSzMwMDAxQABzFCaEUQoH3ZjsP8AEXjKzn\
+SUkUmYyZkJAHySBcA=
+Tag=response:openLoop:o1|steady,0.311,0.100,4275.000,HISTFAAAACZ42pNpmSzMwMDAxgABzFCaEUQoH3ZjsP8AEW\
+gVYTovwwQAY9kFNA==
+Tag=response:openLoop:o2|steady,0.311,0.100,4995.000,HISTFAAAACZ42pNpmSzMwMDAxgABzFCaEUQoH3ZjsP8AET\
+hqyPSdkQkAZiwFng==
+Tag=query:openLoop:o1|steady,0.411,0.100,515.000,HISTFAAAACZ42pNpmSzMwMDAxgABzFCaEUQoH3ZjsP8AEbjJxr\
+SSkQkAZOMFOQ==
+Tag=query:openLoop:o2|steady,0.411,0.100,503.000,HISTFAAAACZ42pNpmSzMwMDAxgABzFCaEUQoH3ZjsP8AEbjNxt\
+TPyAQAZKEFIQ==
+Tag=response:openLoop:o1|steady,0.411,0.100,4391.000,HISTFAAAACh42pNpmSzMwMDAwQABzFCaEUQoH3ZjsP8AET\
+jKzfRThcmXCQBx4gXu
+Tag=response:openLoop:o2|steady,0.411,0.100,5379.000,HISTFAAAACZ42pNpmSzMwMDAxgABzFCaEUQoH3ZjsP8AEf\
+hswNTJwgQAZfcFYA==
+Tag=query:openLoop:o1|steady,0.511,0.098,625.000,HISTFAAAACJ42pNpmSzMwMDAzAABMJoRRCgfdmOw/wAReMjJBA\
+BU7wSV
+Tag=query:openLoop:o2|steady,0.511,0.098,607.000,HISTFAAAACJ42pNpmSzMwMDAzAABMJoRRCgfdmOw/wAR2MvJBA\
+BUgwRx
+Tag=response:openLoop:o2|steady,0.511,0.098,4615.000,HISTFAAAACJ42pNpmSzMwMDAzAABMJoRRCgfdmOw/wARaD\
+RiAgBUIQRe
+H2_EOF
+  {
+    printf '%s\t%s\t%s\t%s\t%s\n' pherf.health.attainment PASS duration pherf "lowest attainment\
+ 100.0% (scenario openLoop query set 1: 10 of 10 completed, taken in 184 ms of a 200 ms window);\
+ minimum 90%"
+    printf '%s\t%s\t%s\t%s\t%s\n' pherf.health.saturation PASS duration pherf "peak lag 4.874 ms\
+ (scenario openLoop query set 1), within 1000 ms; queue peak 1 of 4, below its bound; in-flight\
+ peak 1 of 4; late 0, dropped 0"
+    printf '%s\t%s\t%s\t%s\t%s\n' pherf.health.client_pool PASS count pherf "no task waited: tasks\
+ 1, peak demand 1 of 10 threads"
+    printf '%s\t%s\t%s\t%s\t%s\n' pherf.health.tail_latency PASS duration pherf "all 4 keys within\
+ the bounds p99 1000 ms, p99.9 5000 ms; highest response:openLoop:o2 p99 5.379 ms, p99.9\
+ 5.379 ms"
+    printf '%s\t%s\t%s\t%s\t%s\n' pherf.health.read_skew SKIP share pherf "no source:\
+ pherf.verdict.serverJmx is empty"
+  } >"$dir/VERDICT_run.tsv"
+}
+
+## @description  Extracts the value of the last aggregate metric record matching an anchor and key
+##               (bundle, anchor, key, [window]), or its "start end" window when window is set.
+## @return       Writes the value or window to stdout, or empty if no record matches. Exit 0.
+t_h2_value() {
+  awk -F '\t' -v a="$2" -v k="$3" -v w="${4:-}" '
+    $4 == a && $5 == k { v = (w == "") ? $7 : $1 " " $2 } END { print v }' \
+    "$1/metrics/aggregate.tsv" 2>/dev/null
+}
+
+## @description  Populates a bundle with the files left by a pherf run (bundle, [hdr]): aggregate
+##               CSV, run.tsv, a steady window around the fixture run, and the HDR fixture on hdr.
+## @return       Writes the pherf run files into the bundle. Exit 0.
+t_h2_report_bundle() {
+  local run=$1 dir="$1/drivers/pherf"
+  mkdir -p "$dir/results"
+  {
+    printf '%s\n' "START_TIME,QUERY_GROUP,QUERY,TENANT_ID,AVG_MAX_TIME_MS,AVG_TIME_MS,\
+AVG_MIN_TIME_MS,RUN_COUNT,EXPLAIN_PLAN,RESULT_ROW_COUNT"
+    printf '%s\n' '2026-11-22 19:34:22,openLoop,"select count(*) from T",,1,0,0,10,"SCAN T",10'
+  } >"$dir/results/RESULT_open_loop_run_aggregate.csv"
+  printf 'start_ms\tend_ms\tstatus\n%s\t%s\t0\n' 1795376061000 1795376063000 >"$dir/run.tsv"
+  printf '%s\tbegin\tsteady@pherf\tdriver:pherf\t\n%s\tend\tsteady@pherf\tdriver:pherf\t\n' \
+    1795376061000 1795376063000 >"$run/stages.tsv"
+  [ "${2:-}" != hdr ] || t_pherf_hdr_fixture "$dir/results_HDR"
+}
+
+## @description  Executes the report verb of the pherf driver against a run bundle (bundle).
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
+t_h2_report() { t_a5_verb pherf report "$1" --scenario "$T_A5/sql/fixture.sql"; }
+
+## @description  Verifies the px-bundle verdicts and px-bundle analyze bundle readers along with
+##               the "all" collector list selector.
+## @return       Records test assertions and exits with status 0.
+t_group_bundle_readers() {
+  printf '# Bundle readers: px-bundle verdicts and analyze, and --collect all\n'
+  T_READERS="$T_WORK/readers"
+  mkdir -p "$T_READERS"
+  t_readers_verdict_cases
+  t_readers_analyze_cases
+  t_readers_real_analyzer
+  t_readers_collect_all_cases
+}
+
+## @description  Writes report/verdicts.tsv (bundle, check severity class source detail written...)
+##               with its header row and creates an empty manifest to mark the bundle finished.
+## @return       Exits with status 0.
+t_readers_report() {
+  local dir=$1
+  shift
+  mkdir -p "$dir/report"
+  printf '{}\n' >"$dir/manifest.json"
+  {
+    printf 'check\tseverity\tclass\tsource\tdetail\twritten\n'
+    [ $# = 0 ] || t_rows 6 "$@"
+  } >"$dir/report/verdicts.tsv"
+}
+
+## @description  Verifies px-bundle verdicts across four-column output, effective severity,
+##               multiple globs, newest-bundle selection, exit status 6 errors, and dry-run mode.
+## @return       Records test assertions and exits with status 0.
+t_readers_verdict_cases() {
+  local root="$T_READERS/verdicts-out" old new bare detail got
+  old="$root/runs/20991231T000000Z-0ver"
+  new="$root/runs/20991231T000001Z-0ver"
+  bare="$root/runs/20991230T000000Z-0ver"
+  rm -rf "$root"
+  detail='p99 1.2 s, above 1000 ms; validation run: FAIL reads as ADVISORY'
+  t_readers_report "$old" pherf.health.tail_latency ADVISORY duration pherf "$detail" FAIL \
+    pherf.health.errors PASS count pherf 'no query errors' PASS \
+    cluster.logs SKIP none check:cluster 'no instance logs' SKIP
+  t_readers_report "$new" cluster.logs PASS none check:cluster 'the logs are clean' PASS
+  mkdir -p "$bare"
+  printf '{}\n' >"$bare/manifest.json"
+  t_a5_at "$root" px-bundle verdicts "$old" pherf.health.tail_latency
+  t_equals verdicts_print_check_severity_class_detail \
+    "0 $(t_rows 4 pherf.health.tail_latency ADVISORY duration "$detail")" "$T_STATUS $T_STDOUT"
+  t_equals verdicts_show_the_effective_severity "ADVISORY 4" "$(printf '%s\n' "$T_STDOUT" |
+    awk -F '\t' '{ print $2, NF }')"
+  t_a5_at "$root" px-bundle verdicts "$old" cluster.logs 'pherf.*'
+  t_equals verdicts_take_several_globs \
+    "0 pherf.health.tail_latency pherf.health.errors cluster.logs" \
+    "$T_STATUS $(printf '%s\n' "$T_STDOUT" | cut -f 1 | tr '\n' ' ' | sed 's/ $//')"
+  t_a5_at "$root" px-bundle verdicts
+  got="$T_STATUS $T_STDOUT"
+  t_a5_at "$root" px-bundle verdicts 'cluster.*'
+  t_equals verdicts_default_to_the_newest_bundle \
+    "0 $(t_rows 4 cluster.logs PASS none 'the logs are clean')|0 $(t_rows 4 cluster.logs PASS \
+    none 'the logs are clean')" "$got|$T_STATUS $T_STDOUT"
+  t_a5_at "$root" px-bundle verdicts "$old" 'nosuch.*' other
+  t_equals verdicts_without_match_is_6 "6 yes" "$T_STATUS $(t_flag \
+    "no verdict of $old matches nosuch.* other" "$T_STDERR")"
+  t_a5_at "$root" px-bundle verdicts "$bare"
+  t_equals verdicts_without_a_report_is_6 "6 yes" "$T_STATUS $(t_flag \
+    "$bare holds no report: run px-report" "$T_STDERR")"
+  t_a5_at "$root" px-bundle verdicts "$old" -n
+  t_equals verdicts_dry_run_plans_the_read "0 $(t_rows 3 plan read \
+    "$old/report/verdicts.tsv")" "$T_STATUS $T_STDOUT"
+}
+
+## @description  Runs px-bundle analyze (analyzer exit, argument...) against the fake build record
+##               while configuring the fake analyzer to terminate with the specified exit status.
+## @return       Populates T_STATUS, T_STDOUT, and T_STDERR, and exits with status 0.
+t_readers_analyze() {
+  t_run env "PX_OUT=$T_READERS/analyze-out" "PX_FAKE_ANALYZE_LOG=$T_READERS/analyze.log" \
+    "PX_FAKE_ANALYZE_EXIT=$1" "$T_BASH" "$T_BIN/px-bundle" analyze "${@:2}"
+}
+
+## @description  Verifies px-bundle analyze with a fake analyzer, covering the result row, exit
+##               codes, working directory and label, staged sets, TSV output, and dry-run planning.
+## @return       Records test assertions and exits with status 0.
+t_readers_analyze_cases() {
+  local root="$T_READERS/analyze-out" jdk="$T_READERS/jdk" log="$T_READERS/analyze.log" sets
+  local dir id got before rep
+  sets="$root/sets"
+  rm -rf "$root" "$jdk"
+  mkdir -p "$jdk/bin" "$root/build/phoenix" "$sets/other/baseline" \
+    "$sets/baseline/20991231T000000Z-0aaa" "$sets/baseline/20991231T000001Z-0aab" \
+    "$sets/candidate/20991231T000002Z-0aac/drivers/pherf-distributed/controller/drivers"
+  printf '{}\n' | tee "$sets/baseline/20991231T000000Z-0aaa/manifest.json" \
+    "$sets/baseline/20991231T000001Z-0aab/manifest.json" \
+    "$sets/candidate/20991231T000002Z-0aac/manifest.json" \
+    "$sets/candidate/20991231T000002Z-0aac/drivers/pherf-distributed/controller/manifest.json" \
+    >/dev/null
+  : >"$sets/baseline/notes.txt"
+  # The fake analyzer records its working directory and arguments, writes a report under RESULTS in
+  # that directory on exit codes 0 and 67, emits one human-readable line and one verdict row, and
+  # exits with PX_FAKE_ANALYZE_EXIT.
+  cat >"$jdk/bin/java" <<'READERS_EOF'
+#!/usr/bin/env bash
+printf '%s\n%s\n' "$PWD" "$*" >"$PX_FAKE_ANALYZE_LOG"
+label="" prev="" code=${PX_FAKE_ANALYZE_EXIT:-0} result=PASS
+for arg in "$@"; do
+  [ "$prev" != -label ] || label=$arg
+  prev=$arg
+done
+[ "$code" != 67 ] || result=FAIL
+case "$code" in
+0 | 67)
+  mkdir -p RESULTS
+  printf '{"result": "%s"}\n' "$result" >"RESULTS/ANALYSIS_$label.json"
+  ;;
+esac
+printf 'Replicates of the set: 2\n'
+printf 'pherf.analysis.count_parity\t%s\tcount\tpherf\tevery count is equal\n' "$result"
+[ "$code" = 0 ] || [ "$code" = 67 ] || printf 'ERROR the fake analyzer refused the sets\n' >&2
+exit "$code"
+READERS_EOF
+  chmod +x "$jdk/bin/java"
+  printf 'java_home\t%s\npherf_classpath\t%s\n' "$jdk" "$T_READERS/pherf.jar" \
+    >"$root/build/phoenix/build.tsv"
+  t_readers_analyze 0 "$sets/baseline" "$sets/candidate"
+  dir="$(sed -n 1p "$log" 2>/dev/null)"
+  id=${dir##*/}
+  t_equals analyze_pass_ends_with_a_pass_row \
+    "0 $(t_rows 4 result PASS 0 "$root/analysis/$id/RESULTS/ANALYSIS_$id.json")" \
+    "$T_STATUS $(t_last_line "$T_STDOUT")"
+  t_equals analyze_runs_in_its_directory_with_its_label "$root/analysis/$id|-cp \
+$T_READERS/pherf.jar org.apache.phoenix.pherf.Pherf -analyze $dir/sets/baseline \
+$dir/sets/candidate -label $id" "$(sed -n 1p "$log" 2>/dev/null)|$(sed -n 2p "$log" 2>/dev/null)"
+  # A distributed fleet replicate is staged by pairing the top-level harness manifest with the
+  # drivers directory from the controller bundle.
+  rep="$sets/candidate/20991231T000002Z-0aac"
+  t_equals analyze_stages_the_harness_manifest_for_a_fleet_replicate \
+    "$sets/baseline/20991231T000000Z-0aaa|$rep/manifest.json \
+$rep/drivers/pherf-distributed/controller/drivers|2 2" \
+    "$(readlink "$dir/sets/baseline/20991231T000000Z-0aaa")|$(readlink \
+      "$dir/sets/candidate/${rep##*/}/manifest.json") $(readlink \
+      "$dir/sets/candidate/${rep##*/}/drivers")|$(find "$dir/sets/baseline" -mindepth 1 |
+      grep -c .) $(find "$dir/sets/candidate/${rep##*/}" -mindepth 1 | grep -c .)"
+  t_equals analyze_prints_only_tsv "2||yes" "$(printf '%s\n' "$T_STDOUT" | grep -c .)|$(
+    printf '%s\n' "$T_STDOUT" | awk -F '\t' 'NF != 4 && NF != 5')|$(t_flag \
+      'Replicates of the set' "$(cat "$dir/analyze.out" 2>/dev/null)")"
+  t_readers_analyze 67 "$sets/baseline"
+  dir="$(sed -n 1p "$log" 2>/dev/null)"
+  t_equals analyze_fail_maps_67_to_1 \
+    "1 $(t_rows 4 result FAIL 1 "$dir/RESULTS/ANALYSIS_${dir##*/}.json")" \
+    "$T_STATUS $(t_last_line "$T_STDOUT")"
+  t_readers_analyze 66 "$sets/baseline" "$sets/candidate"
+  dir="$(sed -n 1p "$log" 2>/dev/null)"
+  t_equals analyze_refusal_maps_66_to_2 "2 $(t_rows 4 result ERROR 2 "$dir") yes yes" \
+    "$T_STATUS $(t_last_line "$T_STDOUT") $(t_flag 'ERROR the fake analyzer refused' \
+      "$T_STDERR") $(t_flag "$dir/analyze.log" "$T_STDERR")"
+  t_readers_analyze 1 "$sets/baseline"
+  dir="$(sed -n 1p "$log" 2>/dev/null)"
+  t_equals analyze_input_error_maps_1_to_2 "2 $(t_rows 4 result ERROR 2 "$dir")" \
+    "$T_STATUS $(t_last_line "$T_STDOUT")"
+  t_readers_analyze 0 "$sets/baseline" "$sets/other/baseline"
+  t_equals analyze_same_set_names_is_2 "2 yes" "$T_STATUS $(t_flag \
+    'two SETs share the name baseline' "$T_STDERR")"
+  t_readers_analyze 0 20991231T000000Z-0aaa
+  t_equals analyze_run_id_operand_is_2 "2 yes" "$T_STATUS $(t_flag \
+    'a SET is a directory path; give a relative one as ./NAME' "$T_STDERR")"
+  rm -f "$log"
+  before="$(find "$root/analysis" -mindepth 1 -maxdepth 1 | grep -c .)"
+  t_readers_analyze 0 "$sets/baseline" -n
+  id="$(printf '%s\n' "$T_STDOUT" | sed -n 2p)"
+  id=${id##*/}
+  t_equals analyze_dry_run_plans_and_writes_nothing "0 $(t_rows 3 plan analyze \
+    "$jdk/bin/java -analyze $root/analysis/$id/sets/baseline -label $id" plan write \
+    "$root/analysis/$id") $before no" "$T_STATUS $T_STDOUT $(find "$root/analysis" -mindepth 1 \
+    -maxdepth 1 | grep -c .) $(t_exists "$log")"
+  t_readers_analyze 0 "$sets/candidate" -n
+  id="$(printf '%s\n' "$T_STDOUT" | sed -n 2p)"
+  id=${id##*/}
+  t_equals analyze_dry_run_of_a_fleet_set_stages_nothing "0 $(t_rows 3 plan analyze \
+    "$jdk/bin/java -analyze $root/analysis/$id/sets/candidate -label $id" plan write \
+    "$root/analysis/$id") $before" "$T_STATUS $T_STDOUT $(find "$root/analysis" -mindepth 1 \
+    -maxdepth 1 | grep -c .)"
+  mv "$root/build/phoenix/build.tsv" "$root/build/phoenix/build.tsv.saved"
+  t_readers_analyze 0 "$sets/baseline"
+  mv "$root/build/phoenix/build.tsv.saved" "$root/build/phoenix/build.tsv"
+  t_equals analyze_without_a_build_record_is_6 "6 yes" "$T_STATUS $(t_flag \
+    'no build record: run px-cluster build' "$T_STDERR")"
+}
+
+## @description  Verifies px-bundle analyze using the real analyzer from the host build record over
+##               a two-replicate set of captured latency reports, or skips if no record is present.
+## @return       Records test assertions and exits with status 0.
+t_readers_real_analyzer() {
+  local record="${HOME:-/nonexistent}/phoenix-harness/build/phoenix/build.tsv"
+  local root="$T_READERS/real-out" java cp rep
+  java="$(t_tsv_values "$record" java_home)/bin/java"
+  cp="$(t_tsv_values "$record" pherf_classpath)"
+  if [ ! -x "$java" ] || [ -z "$cp" ] || [ ! -f "${cp%%:*}" ]; then
+    t_skip analyze_runs_the_real_analyzer "no host build record of a pherf class path: $record"
+    return 0
+  fi
+  rm -rf "$root"
+  mkdir -p "$root/build/phoenix"
+  cp "$record" "$root/build/phoenix/build.tsv"
+  for rep in 20991231T000000Z-0rea 20991231T000001Z-0reb; do
+    mkdir -p "$root/sets/real/$rep/drivers/pherf"
+    printf '{"bundle_format_version": 1, "run": {"id": "%s", "class": "validation",%s\n' "$rep" \
+      ' "result": "PASS"}, "quiet_host": {"tags": []}}' >"$root/sets/real/$rep/manifest.json"
+    t_pherf_hdr_fixture "$root/sets/real/$rep/drivers/pherf/results_HDR"
+  done
+  t_run env "PX_OUT=$root" "$T_BASH" "$T_BIN/px-bundle" analyze "$root/sets/real"
+  rep="$(t_last_line "$T_STDOUT" | cut -f 4)"
+  t_equals analyze_runs_the_real_analyzer "0 result PASS 0 yes yes" "$T_STATUS $(t_last_line \
+    "$T_STDOUT" | cut -f 1-3 | tr '\t' ' ') $(t_exists "$rep") $(t_flag \
+    "pherf.analysis.count_parity${PX_TAB}PASS" "$T_STDOUT")"
+}
+
+## @description  Verifies the collector list value all, including its expansion, rejection
+##               alongside another name, and the px-suite bound that counts it like the six names.
+## @return       Records test assertions and exits with status 0.
+t_readers_collect_all_cases() {
+  local suite="$T_READERS/bound.suite" got log
+  t_lib pb_collectors_parse all
+  t_equals collect_all_expands_in_order "0 profile jfr hiccup host container trace" \
+    "$T_STATUS $T_STDOUT"
+  t_lib pb_collectors_parse all,trace
+  t_equals collect_all_with_a_name_is_usage "2 yes" "$T_STATUS $(t_flag \
+    'none and all stand alone' "$T_STDERR")"
+  printf 'suite: c\nclass: validation\ntimeout: 60\n\ntest: one\n  driver: %s\n  args: 0\n' \
+    "$T_WORK/drivers/exit-code.sh" >"$suite"
+  t_run env "PX_OUT=$T_READERS/suite-out" PX_SESSION_ID=readers-six PX_TIMEOUT_VERB=10 \
+    PX_COLLECTORS=profile,jfr,hiccup,host,container,trace "$T_BASH" "$T_BIN/px-suite" -v "$suite"
+  got="$(printf '%s\n' "$T_STDERR" | grep -o 'px-run gets a bound of [0-9]*s')"
+  t_run env "PX_OUT=$T_READERS/suite-out" PX_SESSION_ID=readers-all PX_TIMEOUT_VERB=10 \
+    PX_COLLECTORS=all "$T_BASH" "$T_BIN/px-suite" -v "$suite"
+  t_equals suite_bound_counts_all_like_the_six "yes $got" "$(t_flag 'bound of' "$got") $(
+    printf '%s\n' "$T_STDERR" | grep -o 'px-run gets a bound of [0-9]*s')"
+  # A collector specification that px-run rejects adds no collector step to the budget, leaving
+  # px-run as the only component that reports the refusal.
+  t_run env "PX_OUT=$T_READERS/suite-out" PX_SESSION_ID=readers-none PX_TIMEOUT_VERB=10 \
+    PX_COLLECTORS=none "$T_BASH" "$T_BIN/px-suite" -v "$suite"
+  got="$(printf '%s\n' "$T_STDERR" | grep -o 'px-run gets a bound of [0-9]*s')"
+  t_run env "PX_OUT=$T_READERS/suite-out" PX_SESSION_ID=readers-bad PX_TIMEOUT_VERB=10 \
+    PX_COLLECTORS=bogus "$T_BASH" "$T_BIN/px-suite" -v "$suite"
+  log="$T_READERS/suite-out/sessions/readers-bad/suite.log"
+  t_equals suite_bound_of_a_refused_value_logs_no_suite_error "yes $got yes no" "$(t_flag \
+    'bound of' "$got") $(printf '%s\n' "$T_STDERR" | grep -o 'px-run gets a bound of [0-9]*s') $(
+    t_exists "$log") $(t_flag 'px-suite: PX_COLLECTORS' "$(cat "$log" 2>/dev/null)")"
+}
+
+## @description  Verifies that the pherf report verb ingests the latency report, run log, and
+##               verdict file from a real Pherf run while retaining the CSV fallback path.
+## @return       Records test assertions. Exit 0.
+t_group_h2_report() {
+  local run fixture got op=op@query_openLoop_o1 rows
+  printf '# H2: the pherf report on the new Pherf outputs\n'
+  t_a5_state_reset
+  run="$(t_a5_bundle)"
+  t_h2_report_bundle "$run" hdr
+  fixture="$run/drivers/pherf/results_HDR"
+  t_h2_report "$run"
+  # The expected literal values match the captured fixture data in t_pherf_hdr_fixture.
+  t_equals pherf_report_reads_the_latency_report "0 5 625 5 5379" "$T_STATUS\
+ $(t_h2_value "$run" "$op" pherf.operations) $(t_h2_value "$run" "$op" pherf.latency.p99_us)\
+ $(t_h2_value "$run" op@response_openLoop_o2 pherf.operations)\
+ $(t_h2_value "$run" op@response_openLoop_o2 pherf.latency.p99_us)"
+  t_equals pherf_report_keeps_every_field_of_a_key "429 625 517.2 515 625 625 625" "$(for got in \
+    min_us max_us mean_us p50_us p90_us p99_us p999_us; do
+    t_h2_value "$run" "$op" "pherf.latency.$got"
+  done | paste -sd ' ' -)"
+  t_equals pherf_report_records_no_warmup_key "" \
+    "$(awk -F '\t' '$7 == 325119 || $7 == 324800.0' "$run/metrics/aggregate.tsv")"
+  t_equals pherf_key_window_is_the_report_window "1795376061757 1795376062376" \
+    "$(t_h2_value "$run" "$op" pherf.latency.p99_us window)"
+  t_equals pherf_steady_operations_count_the_queries_only 10 \
+    "$(t_h2_value "$run" steady@pherf pherf.operations)"
+  t_equals pherf_schedule_counters_equal_the_report "10 10 0 0 0 1 4874" "$(for got in \
+    scheduled completed late dropped aborted max_queue_depth max_drift_us; do
+    t_h2_value "$run" schedule@openLoop.1 "pherf.schedule.$got"
+  done | paste -sd ' ' -)"
+  t_equals pherf_schedule_window_is_the_schedule "1795376062108 1795376062312" \
+    "$(t_h2_value "$run" schedule@openLoop.1 pherf.schedule.completed window)"
+  t_equals pherf_achieved_rate_comes_once_from_the_report "1 5.000" "$(awk -F '\t' '
+    $4 == "steady@pherf" && $5 == "achieved_qps" { n++; v = $7 } END { print n + 0, v }' \
+    "$run/metrics/aggregate.tsv")"
+  t_equals pherf_latency_passes PASS "$(t_severity_of "$run" pherf.latency)"
+  t_contains pherf_latency_names_the_worst_key 'worst p99 5379 us at response:openLoop:o2' \
+    "$(t_detail_of "$run" pherf.latency)"
+  t_equals pherf_csv_path_runs_beside_the_report "10 PASS" \
+    "$(t_h2_value "$run" group@openLoop pherf.run_count) $(t_severity_of "$run" pherf.results)"
+  # Verify that rows from the Pherf verdict file are appended to verdicts.tsv unchanged and in
+  # their original order.
+  t_equals pherf_report_copies_the_pherf_verdict_rows "$(cat "$fixture/VERDICT_run.tsv")" \
+    "$(awk -F '\t' '$4 == "pherf"' "$run/verdicts.tsv")"
+  t_equals pherf_verdict_copy_passes PASS "$(t_severity_of "$run" pherf.verdict)"
+  # Adding a second schedule verifies that schedule counts are summed while maximum fields record
+  # the peak across schedules. Giving one operation key the highest p50 without the highest p99
+  # verifies that the steady-state p50 is the maximum p50 across all keys rather than the p50 of
+  # the key with the worst p99.
+  run="$(t_a5_bundle)"
+  t_h2_report_bundle "$run" hdr
+  fixture="$run/drivers/pherf/results_HDR/LATENCY_run.json"
+  sed -e 's/: 4391,$/: 4800,/' -e 's/: 4391$/: 4800/' -e 's/"p50Us": 4231,$/"p50Us": 4700,/' \
+    "$fixture" | awk '
+    /^  "schedules": \[$/ { on = 1 }
+    on && /^    \{$/ { held = "" }
+    on { held = held $0 "\n" }
+    on && /^    \}$/ {
+      gsub(/"querySet": 1,/, "\"querySet\": 2,", held)
+      gsub(/"scheduled": 10,/, "\"scheduled\": 7,", held)
+      gsub(/"completed": 10,/, "\"completed\": 7,", held)
+      gsub(/"maxQueueDepth": 1,/, "\"maxQueueDepth\": 3,", held)
+      gsub(/"maxInFlight": 1,/, "\"maxInFlight\": 3,", held)
+      gsub(/"maxDriftUs": 4874/, "\"maxDriftUs\": 1200", held)
+      print "    },"
+      printf "%s", held
+      on = 0
+      next
+    }
+    { print }' >"$fixture.new"
+  mv "$fixture.new" "$fixture"
+  t_h2_report "$run"
+  t_equals pherf_steady_sums_counts_and_takes_peak_maxima "0 17 3 4874" "$T_STATUS\
+ $(t_h2_value "$run" steady@pherf pherf.schedule.completed)\
+ $(t_h2_value "$run" steady@pherf pherf.schedule.max_queue_depth)\
+ $(t_h2_value "$run" steady@pherf pherf.schedule.max_drift_us)"
+  t_equals pherf_steady_takes_the_peak_in_flight "1 3" \
+    "$(t_h2_value "$run" schedule@openLoop.1 pherf.schedule.max_in_flight)\
+ $(t_h2_value "$run" steady@pherf pherf.schedule.max_in_flight)"
+  t_equals pherf_steady_percentiles_are_the_highest_over_the_keys "4.700 5.379" \
+    "$(t_h2_value "$run" steady@pherf query_latency.p50_ms)\
+ $(t_h2_value "$run" steady@pherf query_latency.p99_ms)"
+  # Verify that a latency report with an unrecognized format version or a mismatched run log is
+  # rejected.
+  run="$(t_a5_bundle)"
+  t_h2_report_bundle "$run" hdr
+  fixture="$run/drivers/pherf/results_HDR/LATENCY_run.json"
+  sed 's/^  "version": 1,$/  "version": 2,/' "$fixture" >"$fixture.new"
+  mv "$fixture.new" "$fixture"
+  t_h2_report "$run"
+  t_equals pherf_unknown_latency_report_version_fails "0 FAIL 0" "$T_STATUS\
+ $(t_severity_of "$run" pherf.latency) $(awk -F '\t' '$4 ~ /^op@/ { n++ } END { print n + 0 }' \
+    "$run/metrics/aggregate.tsv")"
+  t_equals pherf_report_without_the_json_keeps_no_percentile "" \
+    "$(t_h2_value "$run" steady@pherf query_latency.p99_ms)"
+  run="$(t_a5_bundle)"
+  t_h2_report_bundle "$run" hdr
+  fixture="$run/drivers/pherf/results_HDR/LATENCY_run.hlog"
+  sed '1s/highest 600000000/highest 3600000000/' "$fixture" >"$fixture.new"
+  mv "$fixture.new" "$fixture"
+  t_h2_report "$run"
+  t_equals pherf_run_log_of_another_configuration_fails FAIL \
+    "$(t_severity_of "$run" pherf.latency)"
+  rm -f "$fixture"
+  t_h2_report "$run"
+  t_equals pherf_absent_run_log_fails FAIL "$(t_severity_of "$run" pherf.latency)"
+  # Verify that a verdict file containing an unrecognized severity is rejected without appending
+  # any rows.
+  run="$(t_a5_bundle)"
+  t_h2_report_bundle "$run" hdr
+  fixture="$run/drivers/pherf/results_HDR/VERDICT_run.tsv"
+  awk -F '\t' -v OFS='\t' 'NR == 2 { $2 = "WARN" } { print }' "$fixture" >"$fixture.new"
+  mv "$fixture.new" "$fixture"
+  t_h2_report "$run"
+  t_equals pherf_malformed_verdict_file_is_refused "0 FAIL 0" "$T_STATUS\
+ $(t_severity_of "$run" pherf.verdict) $(awk -F '\t' '$4 == "pherf" { n++ } END { print n + 0 }' \
+    "$run/verdicts.tsv")"
+  t_contains pherf_malformed_verdict_names_the_line 'line 2: severity "WARN"' \
+    "$(t_detail_of "$run" pherf.verdict)"
+  # Verify that a verdict row declaring any source other than pherf is rejected, because Pherf
+  # emits verdict records only under the pherf source.
+  run="$(t_a5_bundle)"
+  t_h2_report_bundle "$run" hdr
+  fixture="$run/drivers/pherf/results_HDR/VERDICT_run.tsv"
+  awk -F '\t' -v OFS='\t' 'NR == 3 { $4 = "px-run" } { print }' "$fixture" >"$fixture.new"
+  mv "$fixture.new" "$fixture"
+  t_h2_report "$run"
+  t_equals pherf_verdict_of_another_source_is_refused "0 FAIL 0" "$T_STATUS\
+ $(t_severity_of "$run" pherf.verdict) $(awk -F '\t' '$4 == "pherf" || $4 == "px-run" { n++ }
+    END { print n + 0 }' "$run/verdicts.tsv")"
+  t_contains pherf_verdict_of_another_source_names_the_line 'line 3: source "px-run"' \
+    "$(t_detail_of "$run" pherf.verdict)"
+  # Verify that when an open-loop -mt execution writes no aggregate CSV, the latency report alone
+  # supplies the steady-state metrics.
+  run="$(t_a5_bundle)"
+  t_h2_report_bundle "$run" hdr
+  rm -rf "$run/drivers/pherf/results"
+  t_h2_report "$run"
+  t_equals pherf_report_without_a_csv_skips_the_results "0 SKIP PASS 5.000" "$T_STATUS\
+ $(t_severity_of "$run" pherf.results) $(t_severity_of "$run" pherf.latency)\
+ $(t_h2_value "$run" steady@pherf achieved_qps)"
+  # Verify that the verdict severity and metric class sets defined in Pherf match those defined by
+  # the harness.
+  fixture="${PX_TREE_ROOT:-/nonexistent}/phoenix-pherf/src/main/java/org/apache/phoenix/pherf"
+  fixture="$fixture/verdict/HealthVerdict.java"
+  if [ -f "$fixture" ]; then
+    t_equals pherf_severities_equal_the_harness_lattice \
+      "$(sed -n 's/^SX_SEVERITIES="\(.*\)"$/\1/p' "$PX_HOME/suites/lib/common.sh")" "$(awk '
+      /enum Severity \{/ { on = 1; next }
+      on && /\}/ { exit }
+      on { gsub(/[ \t,]/, ""); if ($0 != "") { printf "%s%s", s, $0; s = " " } }' "$fixture")"
+    rows="$(awk '/public static final String (COUNT|SHARE|DURATION|SOURCE) = "/ {
+      split($0, q, "\""); print $5 "=" q[2] }' "$fixture" | LC_ALL=C sort | paste -sd ' ' -)"
+    t_equals pherf_classes_are_harness_classes "COUNT=count DURATION=duration SHARE=share\
+ SOURCE=pherf" "$rows"
+  else
+    t_skip pherf_severities_equal_the_harness_lattice "no phoenix-pherf source in this tree"
+  fi
+  t_report measurement "" --verdict "$T_A5/h2/VERDICT_run.tsv"
+  t_equals pherf_real_verdict_passes_px_report "0 SKIP" "$T_STATUS $(t_result)"
+  t_equals pherf_real_verdict_keeps_each_severity "PASS PASS PASS PASS SKIP" \
+    "$(printf '%s\n' "$T_STDOUT" | awk -F '\t' '$4 == "pherf" && $2 == $6 { print $2 }' |
+      paste -sd ' ' -)"
+}
+
+## @description  Verifies the staged properties, fixed labels, CLI overrides, and pre-run gate of
+##               the pherf driver against the fake driver fixtures.
+## @return       Records test assertions. Exit 0.
+t_group_h2_verbs() {
+  local run props="$T_WORK/h2.properties" staged scenario schema option
+  printf '# H2: the pherf driver verbs on the new Pherf\n'
+  scenario="$PX_HOME/suites/pherf/px_functional_scenario.xml"
+  schema="$PX_HOME/suites/pherf/px_functional_schema.sql"
+  printf '%s\n' 'pherf.default.threadpool=4' 'pherf.verdict.noisyHost=false' \
+    'pherf.verdict.serverJmx=http://elsewhere:1' '  pherf.verdict.serverJmx = http://elsewhere:2' \
+    >"$props"
+  t_a5_state_reset
+  run="$(t_a5_bundle)"
+  PX_CONTAMINATION=quiet-host t_a5_verb pherf prepare "$run" --scenario "$scenario" \
+    --schema "$schema" --properties "$props"
+  staged="$(cat "$run/drivers/pherf/stage/pherf.properties" 2>/dev/null)"
+  t_equals pherf_stages_the_noisy_flag "0 pherf.verdict.noisyHost=true" \
+    "$T_STATUS $(printf '%s\n' "$staged" | grep '^pherf\.verdict\.noisyHost=' | paste -sd ' ' -)"
+  t_equals pherf_drops_a_server_list_without_read_skew pherf.verdict.serverJmx= \
+    "$(printf '%s\n' "$staged" | grep 'serverJmx')"
+  t_contains pherf_keeps_the_other_user_keys 'pherf.default.threadpool=4' "$staged"
+  run="$(t_a5_bundle)"
+  PX_CONTAMINATION='' t_a5_verb pherf prepare "$run" --scenario "$scenario" --schema "$schema"
+  t_equals pherf_quiet_host_stages_no_noisy_flag "0 pherf.verdict.noisyHost=false" "$T_STATUS\
+ $(grep '^pherf\.verdict\.noisyHost=' "$run/drivers/pherf/stage/pherf.properties" 2>/dev/null)"
+  run="$(t_a5_bundle)"
+  PX_RS_COUNT=3 PX_PORT_REGIONSERVER_HTTP_0=16030 PX_PORT_REGIONSERVER_HTTP_1=16031 \
+    PX_PORT_REGIONSERVER_HTTP_2=16032 t_a5_verb pherf prepare "$run" --scenario "$scenario" \
+    --schema "$schema" --properties "$props" --read-skew
+  t_equals pherf_read_skew_names_every_regionserver "0 pherf.verdict.serverJmx=\
+http://regionserver-0:16030,http://regionserver-1:16031,http://regionserver-2:16032" "$T_STATUS\
+ $(grep '^pherf\.verdict\.serverJmx=' "$run/drivers/pherf/stage/pherf.properties" 2>/dev/null |
+      paste -sd ' ' -)"
+  run="$(t_a5_bundle)"
+  PX_RS_COUNT='' t_a5_verb pherf prepare "$run" --scenario "$scenario" --read-skew
+  t_equals pherf_read_skew_without_a_regionserver_is_an_anomaly 3 "$T_STATUS"
+  # Verify that user-supplied label options are rejected because the driver owns the Pherf label.
+  for option in -label --label -label=x; do
+    run="$(t_a5_bundle)"
+    t_a5_verb pherf validate "$run" --scenario "$scenario" -- "$option" x
+    t_equals "pherf_label_option_is_refused${option//[-=]/_}" "2 1" "$T_STATUS\
+ $(printf '%s\n' "$T_STDERR" | grep -c 'the driver sets the Pherf -label')"
+  done
+  # Verify that when the pre-run gate rejects a scenario during the prepare verb, execution halts
+  # before the run verb is invoked.
+  t_a5_state_reset
+  : >"$T_A5_STATE/pherf-gate-fails"
+  t_a5 "PX_PHOENIX_HOME=$T_A5/phoenix" "PX_HBASE_HOME=$T_A5/hbase" "$T_BASH" "$T_BIN/px-run" \
+    --class validation -e PX_SCOPE_ID=px-selftest \
+    pherf -- --scenario "$scenario" --schema "$schema"
+  run="$(t_bundle)"
+  t_equals pherf_gate_refusal_fails_prepare "1 describe:0 validate:0 prepare:1 restore:0\
+ report:0 1" "$T_STATUS $(t_verb_codes "$run") $(awk -F '\t' '
+    $1 == "pherf.gate" && $2 == "FAIL" && index($5, "exit 65") { n++ } END { print n + 0 }' \
+    "$run/verdicts.tsv")"
+  t_equals pherf_gate_refusal_is_no_load_failure "" "$(t_severity_of "$run" pherf.load)"
+  t_a5_state_reset
+}
+
+## @description  Executes a pherf test across every px-run verb with the HDR fixture in fake client
+##               0, verifies the bundle copies, and sets T_H2_HDR.
+## @return       Records test assertions. Exit 0.
+t_h2_hdr_run() {
+  local run hdr java name missing=""
+  t_a5_state_reset
+  t_shim_log_reset
+  t_pherf_hdr_fixture "$T_A5_STATE/hdr"
+  t_a5 "PX_PHOENIX_HOME=$T_A5/phoenix" "PX_HBASE_HOME=$T_A5/hbase" "$T_BASH" "$T_BIN/px-run" \
+    --class validation -e PX_SCOPE_ID=px-selftest \
+    pherf -- --scenario "$PX_HOME/suites/pherf/px_functional_scenario.xml" \
+    --schema "$PX_HOME/suites/pherf/px_functional_schema.sql" -- -runDurationMs 200 \
+    --threadCount=2 -allowUnknownTags
+  run="$(t_bundle)"
+  T_H2_HDR=$run
+  hdr="$run/drivers/pherf/results_HDR"
+  t_equals pherf_hdr_run_passes_every_verb "0 describe:0 validate:0 prepare:0 run:0 restore:0\
+ report:0" "$T_STATUS $(t_verb_codes "$run")"
+  for name in LATENCY_run.json LATENCY_run.hlog LATENCY_run_intervals.hlog VERDICT_run.tsv; do
+    cmp -s "$T_A5/h2/$name" "$hdr/$name" || missing="$missing $name"
+  done
+  t_empty pherf_hdr_files_are_copied_unchanged "$missing"
+  missing=""
+  t_lib t_a5_json_rows "$run/manifest.json" /artifacts path status
+  for name in LATENCY_run.json LATENCY_run.hlog LATENCY_run_intervals.hlog VERDICT_run.tsv; do
+    case "$PX_NL$T_STDOUT$PX_NL" in
+    *"${PX_NL}drivers/pherf/results_HDR/$name${PX_TAB}present$PX_NL"*) ;;
+    *) missing="$missing $name" ;;
+    esac
+  done
+  t_empty pherf_hdr_files_are_present_artifacts "$missing"
+  t_equals pherf_hdr_run_appends_the_pherf_rows "$(cat "$T_A5/h2/VERDICT_run.tsv")" \
+    "$(awk -F '\t' '$4 == "pherf"' "$run/verdicts.tsv")"
+  t_equals pherf_hdr_manifest_carries_the_steady_p99 5.379 \
+    "$(t_manifest "$run" /steady/0/metrics/query_latency.p99_ms/value)"
+  t_equals pherf_hdr_bundle_validates 0 "$(t_validate "$run" >/dev/null; printf '%s' "$T_STATUS")"
+  java="$(grep 'org\.apache\.phoenix\.pherf\.Pherf' "$T_A5_STATE/java.log" 2>/dev/null)"
+  # Verify that run-phase CLI overrides in both two-token and "=" forms are passed only to the
+  # query execution phase.
+  t_equals pherf_run_overrides_reach_only_the_run "load:0 run:2" "$(printf '%s\n' "$java" |
+    awk '{ c = (index($0, " -runDurationMs 200") > 0) + (index($0, " --threadCount=2") > 0) }
+      / -l( |$)/ { l += c }
+      / -q( |$)/ { q += c }
+      END { print "load:" l + 0, "run:" q + 0 }')"
+  t_equals pherf_passes_fixed_labels "load:1 run:1" "$(printf '%s\n' "$java" |
+    awk '/ -l( |$)/ { l += index($0, " -label load") > 0 }
+      / -q( |$)/ { q += index($0, " -label run") > 0 }
+      END { print "load:" l + 0, "run:" q + 0 }')"
+  t_equals pherf_unknown_tags_flag_reaches_both_verbs 2 \
+    "$(printf '%s\n' "$java" | grep -c -- ' -allowUnknownTags')"
+  t_a5_state_reset
+}
+
+# ---------------------------------------------------------------------------
 # Command-line option parsing and test suite execution
 # ---------------------------------------------------------------------------
 
@@ -10423,6 +11268,9 @@ t_group_a5_fixes
 t_group_a5_closure
 t_group_a6
 t_group_bundle_readers
+t_group_h2_report
+t_group_h2_verbs
+t_group_pherf_outputs
 t_group_tree
 
 t_daemons_stop

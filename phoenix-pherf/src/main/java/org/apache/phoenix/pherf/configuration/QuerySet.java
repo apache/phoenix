@@ -19,7 +19,10 @@ package org.apache.phoenix.pherf.configuration;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import javax.xml.bind.annotation.XmlAttribute;
+import javax.xml.bind.annotation.XmlElement;
+import javax.xml.bind.annotation.XmlElementWrapper;
 import org.apache.phoenix.pherf.PherfConstants;
 
 public class QuerySet {
@@ -28,6 +31,11 @@ public class QuerySet {
   private long numberOfExecutions = PherfConstants.DEFAULT_NUMBER_OF_EXECUTIONS;
   private long executionDurationInMs = PherfConstants.DEFAULT_THREAD_DURATION_IN_MS;
   private ExecutionType executionType = ExecutionType.SERIAL;
+  private Map<String, String> phoenixProperties;
+  private Long warmupExecutions;
+  private OpenLoop openLoop;
+  private String profile;
+  private List<OperationMix> mix;
 
   /**
    * List of queries in each query set
@@ -116,6 +124,63 @@ public class QuerySet {
     this.executionDurationInMs = executionDurationInMs;
   }
 
+  /**
+   * Returns the number of warmup executions to run for each query per thread prior to the measured
+   * executions. Warmup samples are recorded only under the "warmup" latency phase. A null
+   * (absent) or 0 value disables warmup.
+   */
+  @XmlAttribute
+  public Long getWarmupExecutions() {
+    return warmupExecutions;
+  }
+
+  public void setWarmupExecutions(Long warmupExecutions) {
+    this.warmupExecutions = warmupExecutions;
+  }
+
+  /**
+   * Returns the open-loop schedule configured for this query set, or null (when absent) to execute
+   * in closed-loop mode. Only standard performance runs apply this schedule, whereas -diff and
+   * -export runs ignore it.
+   */
+  public OpenLoop getOpenLoop() {
+    return openLoop;
+  }
+
+  public void setOpenLoop(OpenLoop openLoop) {
+    this.openLoop = openLoop;
+  }
+
+  /**
+   * Returns the path to the workload profile file for this query set, specified either relative to
+   * the scenario file or as an absolute path, or null (when absent) if no profile is configured.
+   * During parsing, the open-loop schedule and operation mix defined in the profile are copied into
+   * this query set.
+   */
+  @XmlAttribute
+  public String getProfile() {
+    return profile;
+  }
+
+  public void setProfile(String profile) {
+    this.profile = profile;
+  }
+
+  /**
+   * Returns the operation mix configured for an open-loop query set, where each scheduled arrival
+   * executes a query of the kind selected by the mix, or null (when absent) to execute the queries
+   * in turn.
+   */
+  @XmlElementWrapper(name = "mix")
+  @XmlElement(name = "operation")
+  public List<OperationMix> getMix() {
+    return mix;
+  }
+
+  public void setMix(List<OperationMix> mix) {
+    this.mix = mix;
+  }
+
   @Override
   public String toString() {
     StringBuilder stringBuilder = new StringBuilder();
@@ -123,5 +188,19 @@ public class QuerySet {
       stringBuilder.append(q.getStatement() + ",");
     }
     return stringBuilder.toString();
+  }
+
+  /**
+   * Returns the connection properties configured for this query set, which apply only to its
+   * query connections. These properties override any scenario-level properties that share the same
+   * key. They are only applied during performance runs executed by MultiThreadedRunner using the
+   * thick driver, whereas -diff runs and the thin driver ignore them.
+   */
+  public Map<String, String> getPhoenixProperties() {
+    return phoenixProperties;
+  }
+
+  public void setPhoenixProperties(Map<String, String> phoenixProperties) {
+    this.phoenixProperties = phoenixProperties;
   }
 }

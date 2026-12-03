@@ -309,7 +309,8 @@ The verdict stream has one row per verdict: `check severity class source detail`
 * `class`: evidence class (`count`, `share`, `duration`, or `none`). `none` marks a functional or
   structural check. Only `duration` verdicts are ever demoted.
 * `source`: emitting component from `PX_RECORD_SOURCE` (`px-run`, `driver:<name>`, `check:cluster`,
-  `plugin:<id>`, or `collector:<name>`), or `action` if unset.
+  `plugin:<id>`, or `collector:<name>`), or `action` if unset. The source `pherf` identifies rows
+  copied unchanged from Pherf's verdict file by the pherf driver.
 * `detail`: operator-readable explanation. Every `SKIP` row states why the check did not run.
 
 `sx_verdict_row check severity class detail...` in `suites/lib/common.sh` is the single writer for
@@ -418,6 +419,31 @@ stderr.
   row with hook name `check` per check script run by `suites/check-cluster.sh`.
   `plugins/<id>/manifest.tsv` uses columns `path description` to list files written by the plug-in
   relative to `plugins/<id>/`.
+
+**The pherf driver files.** The pherf driver copies two Pherf output directories into the bundle
+unchanged: the legacy result reports and the HDR latency and verdict files. Because the driver
+declares each path in its describe document, the manifest inventory tracks them and reports any
+missing file as a standard `SKIP` row. That `SKIP` applies only to the manifest inventory: the
+`report` verb records `pherf.verdict` and `pherf.latency` as `FAIL` whenever `VERDICT_run.tsv` or
+`LATENCY_run.json` is absent. File schemas are documented in `phoenix-pherf/LATENCY.md` and
+`phoenix-pherf/VERDICT.md`.
+
+| Path | Content |
+|---|---|
+| `drivers/pherf/results/` | legacy result reports (`RESULT_*_aggregate.csv`, `RESULT_*_run.xml`) |
+| `drivers/pherf/groups.tsv` | query-group rows from the aggregate CSV with run count and timings |
+| `drivers/pherf/results_HDR/` | verbatim copy of `<pherf.default.results.dir>_HDR` |
+| `drivers/pherf/results_HDR/LATENCY_run.json` | JSON latency report emitted for the `run` verb |
+| `drivers/pherf/results_HDR/LATENCY_run.hlog` | run histogram log with one HDR histogram per key |
+| `drivers/pherf/results_HDR/LATENCY_run_intervals.hlog` | interval log, written when exported |
+| `drivers/pherf/results_HDR/VERDICT_run.tsv` | Pherf health verdicts emitted for the `run` verb |
+
+Because `prepare` invokes Pherf with the label `load`, `results_HDR/` also holds the matching
+`LATENCY_load.*` and `VERDICT_load.tsv` files, and `results/` holds the data-load summary
+`RESULT_Data_Load_Summary_load.csv`. During `report`, the driver parses `LATENCY_load.json` for
+the `op@load_*` metrics and reads the load summary for `setup@load`; the remaining load files are
+not read by downstream tools. `report` also parses `RESULT_*_run.xml` for per-query `pherf.rows`
+counts. The interval histogram log is written only when `pherf.default.hdr.intervalMs` is set.
 
 ## The collectors
 

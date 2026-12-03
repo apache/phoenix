@@ -217,7 +217,8 @@ infer the failure from the exit code alone.
 A driver that records HDR histograms writes each raw histogram log as a `.hlog` file under
 `drivers/<name>/` and declares each path in `artifacts` so the run manifest includes it in the
 artifact inventory. Because HDR histogram recording is built into the driver rather than managed as
-an external collector, `px-run` never disables it in either run class.
+an external collector, `px-run` never disables it in either run class. The pherf driver copies
+Pherf's histogram logs into `drivers/pherf/results_HDR/`.
 
 ### restore
 
@@ -321,11 +322,11 @@ statically scans `drivers/` and all plug-in drivers for forbidden `sb_*` calls a
 a runtime trap in `lib/common.sh` rejects unauthorized calls with exit code 2.
 
 All client workloads run inside `client` instance 0, which exists in every deployment topology.
-Inside the container image, Phoenix client JARs live in `$PX_PHOENIX_HOME/client`, rendered client
-configuration files live in `$PX_CONF_DIR`, and role-specific JVM flags are listed one per line in
-`$PX_CONF_DIR/jvm.opts`. The cluster JDBC URL is stored in `phoenix.jdbc.url` inside
-`$PX_CONF_DIR/phoenix-client.properties`; drivers must read that property instead of assembling
-hostnames or ports themselves.
+Inside the container image, Phoenix client JARs and the required bson JAR live in
+`$PX_PHOENIX_HOME/client`, rendered client configuration files live in `$PX_CONF_DIR`, and
+role-specific JVM flags are listed one per line in `$PX_CONF_DIR/jvm.opts`. The cluster JDBC URL
+is stored in `phoenix.jdbc.url` inside `$PX_CONF_DIR/phoenix-client.properties`; drivers must read
+that property instead of assembling hostnames or ports themselves.
 
 Drivers run Java main classes directly instead of wrapper scripts like `bin/psql.py` or
 `bin/pherf-standalone.py`, avoiding any Python dependency in the container image and keeping one
@@ -409,23 +410,129 @@ scan and RPC checks unsupported because request-level metrics are off.
 ### pherf
 
 ```text
---scenario FILE [--schema FILE]... [--properties FILE] [--scenario-name NAME] [-- PHERF_OPTION...]
+--scenario FILE [--schema FILE]... [--properties FILE] [--scenario-name NAME] [--read-skew]
+[-- PHERF_OPTION...]
 ```
 
 Runs a Pherf scenario via `org.apache.phoenix.pherf.Pherf` after staging scenario and schema files
 into the remote working directory. Because Pherf resolves these files by bare filename from the
-classpath until Pherf supports direct file paths, the driver prepends the remote staging directory
-to the classpath. It also points Pherf's output directory into the remote working directory instead
-of the relative default `RESULTS`. Afterward, it copies the results back and parses
-`RESULT_*_aggregate.csv` (matching `AGGREGATE_PERFORMANCE` in
-`phoenix-pherf/src/main/java/org/apache/phoenix/pherf/result/file/Header.java`) to emit one
-aggregate record per query group with run count, row count, and average, minimum, and maximum
-durations bounded by that group's execution interval. Its steady anchor is `steady@pherf`. Latency
-percentiles and `offered_rate` are declared unsupported because the legacy CSV reports only
-averages and current Pherf has no rate schedule. `query_errors` is declared unsupported because the
-aggregate CSV omits failed query counts, and `driver.storage_scans` and `driver.rpc_calls` are
-declared unsupported because request metrics are off. A follow-up update migrates this driver to
-the updated Pherf reporting format.
+classpath, the driver prepends the remote staging directory to the classpath and redirects Pherf's
+output directory into the remote working directory instead of Pherf's default relative path
+`RESULTS`. Its steady anchor is `steady@pherf`. The schemas for the Pherf output files it reads are
+documented in `phoenix-pherf/LATENCY.md` and `phoenix-pherf/VERDICT.md`.
+
+**The command line.** `prepare` runs Pherf with `-l` and `-label load`, while `run` runs it with
+`-q` and `-label run`. Separate labels keep the two verbs' files distinct: Pherf's pre-run gate
+executes before Pherf clears prior files for a label, so an early failure cannot leave load-phase
+files under the run label. Because the driver owns the label, passing `-label` in `PHERF_OPTION`
+exits with code 2. The workload overrides `-runDurationMs`, `-threadCount`, and `-targetRate`
+(whether the value is the next token or attached with `=`) are passed only to `run`, since Pherf
+rejects them without `-q`. Every other option, including `-allowUnknownTags`, is passed to both
+verbs because the pre-run gate runs in both.
+
+**The staged properties.** The driver builds the staged `pherf.properties` file as an overlay,
+starting from the working-tree default `phoenix-pherf/config/pherf.properties` followed by
+`--properties FILE`. Later definitions override earlier ones. When `FILE` refers to the
+working-tree default itself, it is staged once, and outside a working tree `FILE` is used alone, so
+a test's properties file only needs to set the keys it customizes. The driver manages four keys in
+the staged file (the result directory, the summary file, `pherf.verdict.noisyHost`, and
+`pherf.verdict.serverJmx`): it strips any existing lines defining them from both sources, including
+lines with leading whitespace or a `:` or space delimiter, and appends the driver-managed values at
+the end so they always take effect. `pherf.verdict.noisyHost` is `true` when `PX_CONTAMINATION` is
+non-empty and `false` otherwise. Only `--read-skew` populates `pherf.verdict.serverJmx`, listing
+`http://regionserver-<i>:<port>` for each RegionServer in the deployment topology and resolving
+ports from `PX_PORT_REGIONSERVER_HTTP_<i>` with the same rule as `px-trace-counters`. Without
+`--read-skew`, `serverJmx` is left empty, keeping Pherf's default of no JMX source. Only a test
+designed to measure read skew should enable `--read-skew` (paired with a measured window of at
+least 60 s), because the share check is never demoted and a single-region table across 3
+RegionServers will fail it. A deployment with no RegionServer exits with code 3. All verdict
+thresholds stay in the test's properties file.
+
+**The gate.** If Pherf's pre-run gate rejects the scenario files, Pherf exits with code 65. The
+active verb emits a `FAIL` verdict row under `pherf.gate` pointing to `logs/<verb>.log` and exits
+with code 1. Because `prepare` is the first verb with a cluster and a client JDK (neither is
+available during `validate`), it is the first phase that runs the pre-run gate. Any other Pherf
+execution failure emits a `FAIL` verdict row under `pherf.load` or `pherf.execution`.
+
+**The copies.** Before starting Pherf, `run` creates the `<results>_HDR` directory. Afterward it
+copies the legacy result directory to `drivers/pherf/results/` and `<results>_HDR` to
+`drivers/pherf/results_HDR/` unchanged. If Pherf writes no output there, the directory stays empty.
+See "The pherf driver files" in `docs/bundle-format.md` for the full layout.
+
+**The report.** `report` reads only the local bundle copies on the host using the JSON reader in
+`lib/bundle.sh`, emitting these metrics and verdict rows:
+
+* All rows in `VERDICT_run.tsv` are appended unchanged to `verdicts.tsv` with source `pherf`, even
+  when the workload failed. The file must have five rows, each with five tab-separated fields: a
+  `pherf.health.*` check key, a valid severity, a valid evidence class, and source `pherf`.
+  Otherwise no rows are copied and the driver emits `FAIL` under `pherf.verdict`. When absent,
+  `pherf.verdict` is recorded as `FAIL` with detail ending in `is absent`.
+* `LATENCY_run.json` must declare format `pherf-latency`, version 1, and the recorder settings
+  from `LATENCY.md`, and its referenced run histogram log must start with the matching header. If
+  any check fails, `pherf.latency` is recorded as `FAIL` and no latency metrics are emitted; if the
+  JSON report is absent, `pherf.latency` is also recorded as `FAIL` with detail ending in
+  `is absent`. Both checks require a closed `steady@pherf` window: without one, `report` records
+  `pherf.results` as `SKIP` and inspects no output files. The driver never decodes raw histograms
+  directly and reads all metric values from the JSON report.
+* For each `steady` histogram key, the driver emits under anchor `op@<operation>` (characters
+  outside `[A-Za-z0-9_.-]` replaced by `_`): `pherf.operations` (`count`) and
+  `pherf.latency.{min,max,mean,p50,p90,p99,p999}_us` (`duration`, in `us`). `warmup` keys emit no
+  metrics.
+* For each query in `RESULT_*_run.xml`, the driver emits deterministic row-count metrics (`count`,
+  in `rows`) across the steady window under `op@<kind>_<scenario>_<id>`. This anchor matches the
+  latency key `<kind>:<scenario>:<id>` after the same character normalization (`scan` for `SCAN`,
+  `delete` for `DELETE`, `query` otherwise). The emitted metrics are `pherf.rows` (sum of
+  `resultRowCount` across executions), `pherf.rows_min`, and `pherf.rows_max`. Workloads that write
+  no XML result file (such as `-mt`) emit neither row metrics nor a verdict.
+* For each `steady` key in `LATENCY_load.json` written by `prepare`, the driver emits
+  `pherf.operations` and `pherf.latency.*_us` under `op@load_<scenario>_<table>` just like run
+  keys, with the report interval clamped to `setup@load`. From `RESULT_Data_Load_Summary_load.csv`
+  (formatted with the `AGGREGATE_DATA_LOAD` header in `Header.java`), it also emits two metrics
+  under `setup@load`: `pherf.load.rows` (`count`, in `rows`, sum of `ROW_COUNT`) and
+  `pherf.load.rows_per_s` (`duration`, in `rows/s`, row sum * 1000 / sum of `LOAD_DURATION_IN_MS`,
+  omitted when total duration is 0). No verdict checks the data-load phase; if a load file is
+  absent, empty, or fails to parse, the driver logs a warning and omits its metrics.
+* For each open-loop query-set schedule, the driver emits under `schedule@<scenario>.<querySet>`:
+  `pherf.schedule.{scheduled,completed,late,dropped,aborted,max_queue_depth,max_in_flight}`
+  (`count`) and `pherf.schedule.max_drift_us` (`duration`). Every schedule entry must carry all of
+  these fields, including `maxInFlight`; otherwise `pherf.latency` is recorded as `FAIL`.
+* Under `steady@pherf`, the driver emits: `pherf.operations` (sum across steady keys of kinds
+  `query`, `scan`, `delete`, and `operation`); summed schedule counts along with the maximum
+  `max_queue_depth`, `max_in_flight`, and `max_drift_us`; and `query_latency.p50_ms` and
+  `query_latency.p99_ms` (maximum in ms across steady keys of kinds `query`, `scan`, `delete`,
+  `response`, and `operation`, matching the key set graded by `pherf.health.tail_latency`).
+* When `LATENCY_run.json` is valid, the driver emits one `achieved_qps` record computed by dividing
+  `pherf.operations` across the steady window; otherwise `achieved_qps` is omitted.
+
+Every emitted metric window stays within the steady window: histogram keys use the recording
+interval from the JSON report, schedules use their own start and stop timestamps, and both are
+clamped to the steady window bounds.
+
+**The CSV.** When `RESULT_*_aggregate.csv` files are present (formatted with `AGGREGATE_PERFORMANCE`
+in `phoenix-pherf/src/main/java/org/apache/phoenix/pherf/result/file/Header.java`), the driver
+emits one aggregate interval record per query group under `group@<group>` with run count and
+average, minimum, and maximum durations bounded by that group's execution interval, plus the total
+run count under `steady@pherf`. This path runs whenever an aggregate CSV is present and is not a
+fallback for a missing JSON latency report. When no aggregate CSV is present, `pherf.results` is
+`SKIP` if a valid JSON latency report exists (such as during a `-mt` workload), and `FAIL`
+otherwise.
+
+**The verdict keys.** Because `pherf.health.*` verdicts come from Pherf while `steady.*` and
+`cluster.*` verdicts come from harness check scripts, verdict keys never collide. The harness check
+`steady.query_latency.p99_ms` grades the same worst-case steady key as `pherf.health.tail_latency`,
+and both default to 1000 ms, so they diverge only when one threshold is overridden independently.
+`px-report` demotes failed `duration` verdicts during validation or contaminated runs, and
+`pherf.verdict.noisyHost` tells Pherf to apply the same demotion on a contaminated host, keeping
+both sources aligned.
+
+**Unsupported.** The driver declares `offered_rate` unsupported because Pherf grades open-loop rate
+attainment directly under `pherf.health.attainment`; computed over the whole `steady@pherf` window
+(which includes JVM startup, the pre-run gate, and any closed-loop query sets), the harness
+`steady.attainment` formula would underreport attainment and disagree with Pherf. The driver also
+declares `query_errors` unsupported because the Pherf report does not count failed closed-loop
+operations (failed open-loop operations are counted under `aborted`). Finally,
+`driver.storage_scans` and `driver.rpc_calls` are declared unsupported because the driver does not
+enable request-level metrics.
 
 ### java-main
 

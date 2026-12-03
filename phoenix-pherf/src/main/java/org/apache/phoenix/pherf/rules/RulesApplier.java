@@ -17,6 +17,8 @@
  */
 package org.apache.phoenix.pherf.rules;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -31,10 +33,12 @@ import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Collectors;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.math3.random.RandomDataGenerator;
+import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.phoenix.pherf.PherfConstants;
 import org.apache.phoenix.pherf.configuration.Column;
 import org.apache.phoenix.pherf.configuration.DataModel;
@@ -155,44 +159,87 @@ public class RulesApplier {
     List<Scenario> scenarios = dataModel != null ? dataModel.getScenarios() : parser.getScenarios();
     DataValue value = null;
     if (scenarios.contains(scenario)) {
+      // Maintain an independent value generation sequence for each column of each table.
+      String generatorKey = scenario.getTableName() + "." + phxMetaColumn.getName();
       LOGGER.debug("We found a correct Scenario" + scenario.getName() + "column "
         + phxMetaColumn.getName() + " " + phxMetaColumn.getType());
 
-      Map<DataTypeMapping, List> overrideRuleMap = this.getCachedScenarioOverrides(scenario);
-
-      if (overrideRuleMap != null) {
-        List<Column> overrideRuleList =
-          this.getCachedScenarioOverrides(scenario).get(phxMetaColumn.getType());
-
-        if (overrideRuleList != null && overrideRuleList.contains(phxMetaColumn)) {
-          LOGGER.debug("We found a correct override column rule" + overrideRuleList);
-          Column columnRule = getColumnForRuleOverride(overrideRuleList, phxMetaColumn);
-          if (columnRule != null) {
-            return getDataValue(columnRule);
-          }
-        }
+      Column columnRule = getOverrideRule(scenario, phxMetaColumn);
+      if (columnRule != null) {
+        // Allocate a dedicated value generation sequence for scenario-level rule overrides.
+        return getDataValue(columnRule, generatorKey + "#" + scenario.getName());
       }
 
-      // Assume the first rule map
-      Map<DataTypeMapping, List> ruleMap = modelList.get(0);
-      List<Column> ruleList = ruleMap.get(phxMetaColumn.getType());
-
-      // Make sure Column from Phoenix Metadata matches a rule column
-      if (ruleList != null && ruleList.contains(phxMetaColumn)) {
-        // Generate some random data based on this rule
-        LOGGER.debug("We found a correct column rule" + ruleList);
-        Column columnRule = getColumnForRule(ruleList, phxMetaColumn);
-
-        value = getDataValue(columnRule);
-      } else {
-        LOGGER.warn(String.format(
-          "Attempted to apply rule to data, " + "but could not find a rule to match type %s on %s",
-          phxMetaColumn.getType(), phxMetaColumn.getName()));
-      }
-
+      // Generate a data value using the resolved column rule.
+      value = getDataValue(getMergedRule(phxMetaColumn), generatorKey);
     }
 
     return value;
+  }
+
+  /**
+   * Resolves the effective rule for a Phoenix metadata column using the same precedence as
+   * {@link #getDataForRule}: returns the scenario-specific override rule if one is defined, or
+   * otherwise falls back to the merged rules matching the column type and name.
+   * @throws IllegalStateException when no applicable rule is found for the column.
+   */
+  public Column getRuleForColumn(Scenario scenario, Column phxMetaColumn) {
+    Column columnRule = getOverrideRule(scenario, phxMetaColumn);
+    return columnRule != null ? columnRule : getMergedRule(phxMetaColumn);
+  }
+
+  /** Returns the scenario-level override rule for the specified column, or null if none exists. */
+  private Column getOverrideRule(Scenario scenario, Column phxMetaColumn) {
+    Map<DataTypeMapping, List> overrideRuleMap = this.getCachedScenarioOverrides(scenario);
+
+    if (overrideRuleMap != null) {
+      List<Column> overrideRuleList =
+        this.getCachedScenarioOverrides(scenario).get(phxMetaColumn.getType());
+
+      if (overrideRuleList != null && overrideRuleList.contains(phxMetaColumn)) {
+        LOGGER.debug("We found a correct override column rule" + overrideRuleList);
+        return getColumnForRuleOverride(overrideRuleList, phxMetaColumn);
+      }
+    }
+    return null;
+  }
+
+  /** Resolves the merged general and user-defined rule configuration for the specified column. */
+  private Column getMergedRule(Column phxMetaColumn) {
+    // Retrieve the primary rule mapping from the active data model.
+    Map<DataTypeMapping, List> ruleMap = modelList.get(0);
+    List<Column> ruleList = ruleMap.get(phxMetaColumn.getType());
+
+    // Verify that the Phoenix metadata column resolves to a valid rule definition.
+    Column columnRule = getColumnForRule(ruleList, phxMetaColumn);
+    if (columnRule == null) {
+      throw new IllegalStateException(String.format("No datamapping rule for column %s of type %s",
+        phxMetaColumn.getName(), phxMetaColumn.getType()));
+    }
+    LOGGER.debug("We found a correct column rule" + ruleList);
+    return columnRule;
+  }
+
+  /**
+   * Instantiates the data generator class configured on a column rule. The target class must
+   * implement {@link RuleBasedDataGenerator} and expose a public constructor accepting a single
+   * {@link Column} argument.
+   * @throws IllegalArgumentException identifying the column and generator class if instantiation
+   *                                  fails.
+   */
+  public static RuleBasedDataGenerator newGenerator(Column column) {
+    String name = column.getGeneratorClass();
+    try {
+      Class<?> type = Class.forName(name);
+      if (!RuleBasedDataGenerator.class.isAssignableFrom(type)) {
+        throw new IllegalArgumentException("generatorClass " + name + " of column "
+          + column.getName() + " does not implement " + RuleBasedDataGenerator.class.getName());
+      }
+      return (RuleBasedDataGenerator) type.getConstructor(Column.class).newInstance(column);
+    } catch (ReflectiveOperationException | LinkageError e) {
+      throw new IllegalArgumentException(
+        "Cannot make generatorClass " + name + " of column " + column.getName() + ": " + e, e);
+    }
   }
 
   /**
@@ -202,6 +249,14 @@ public class RulesApplier {
    *         {@code Container Type --> Value mapping }
    */
   public DataValue getDataValue(Column column) throws Exception {
+    return getDataValue(column, column.getName());
+  }
+
+  /**
+   * Generates a data value according to the constraints of the supplied column rule.
+   * @param generatorKey This key identifies the sequence that a SEQUENTIAL rule continues.
+   */
+  private DataValue getDataValue(Column column, String generatorKey) throws Exception {
     DataValue data = null;
     String prefix = "";
     int length = column.getLength();
@@ -211,6 +266,19 @@ public class RulesApplier {
     // Return an empty value if we fall within the configured probability of null
     if ((nullChance != Integer.MIN_VALUE) && (isValueNull(nullChance))) {
       return new DataValue(column.getType(), "");
+    }
+
+    // Delegate value production entirely to the configured generator class, maintaining an
+    // isolated generator instance per generator key.
+    if (column.getGeneratorClass() != null) {
+      RuleBasedDataGenerator generator = columnRuleBasedDataGeneratorMap.get(generatorKey);
+      if (generator == null) {
+        generator = newGenerator(column);
+        RuleBasedDataGenerator oldGenerator =
+          columnRuleBasedDataGeneratorMap.putIfAbsent(generatorKey, generator);
+        generator = oldGenerator != null ? oldGenerator : generator;
+      }
+      return generator.getDataValue();
     }
 
     if (column.getPrefix() != null) {
@@ -229,15 +297,41 @@ public class RulesApplier {
       case JSON:
       case BSON:
       case CHAR:
+      case VARBINARY_ENCODED:
         // Use the specified data values from configs if they exist
         if (DataSequence.SEQUENTIAL.equals(column.getDataSequence())) {
-          RuleBasedDataGenerator generator = getRuleBasedDataGeneratorForColumn(column);
+          RuleBasedDataGenerator generator =
+            getRuleBasedDataGeneratorForColumn(column, generatorKey);
           data = generator.getDataValue();
         } else if ((column.getDataValues() != null) && (column.getDataValues().size() > 0)) {
           data = pickDataValueFromList(dataValues);
         } else {
           Preconditions.checkArgument(length > 0, "length needs to be > 0");
-          data = getRandomDataValue(column);
+          DataTypeMapping type = column.getType();
+          if (type == DataTypeMapping.JSON || type == DataTypeMapping.BSON) {
+            data = randomDocument(column);
+          } else if (type == DataTypeMapping.VARBINARY_ENCODED) {
+            // Encode the generated random bytes as a hexadecimal string because DataValue
+            // represents all generated payloads as string values.
+            byte[] bytes = new byte[length];
+            rndVal.nextBytes(bytes);
+            data = new DataValue(type, Bytes.toHex(bytes));
+          } else {
+            data = getRandomDataValue(column);
+          }
+        }
+        break;
+      case FLOAT_ARRAY:
+      case DOUBLE_ARRAY:
+        if (DataSequence.SEQUENTIAL.equals(column.getDataSequence())) {
+          data = getRuleBasedDataGeneratorForColumn(column, generatorKey).getDataValue();
+        } else if ((dataValues != null) && !dataValues.isEmpty()) {
+          // Treat each configured entry in the data value list as an individual element of the
+          // resulting array.
+          data = new DataValue(column.getType(),
+            dataValues.stream().map(DataValue::getValue).collect(Collectors.joining(",")));
+        } else {
+          data = new DataValue(column.getType(), randomArray(column));
         }
         break;
       case VARCHAR_ARRAY:
@@ -280,7 +374,8 @@ public class RulesApplier {
         if ((column.getDataValues() != null) && (column.getDataValues().size() > 0)) {
           data = pickDataValueFromList(dataValues);
         } else if (DataSequence.SEQUENTIAL.equals(column.getDataSequence())) {
-          RuleBasedDataGenerator generator = getRuleBasedDataGeneratorForColumn(column);
+          RuleBasedDataGenerator generator =
+            getRuleBasedDataGeneratorForColumn(column, generatorKey);
           data = generator.getDataValue();
         } else {
           int minInt = (int) column.getMinValue();
@@ -318,7 +413,8 @@ public class RulesApplier {
           // Check if date has right format or not
           data.setValue(checkDatePattern(data.getValue()));
         } else if (DataSequence.SEQUENTIAL.equals(column.getDataSequence())) {
-          RuleBasedDataGenerator generator = getRuleBasedDataGeneratorForColumn(column);
+          RuleBasedDataGenerator generator =
+            getRuleBasedDataGeneratorForColumn(column, generatorKey);
           data = generator.getDataValue();
         } else if (column.getUseCurrentDate() != true) {
           int minYear = (int) column.getMinValue();
@@ -547,22 +643,35 @@ public class RulesApplier {
     return null;
   }
 
+  /**
+   * Resolves the effective rule for a column by merging all general type rules in list order,
+   * followed by any user-defined rules that match the target column name. User-defined rules
+   * configured for other columns do not apply and are ignored.
+   * @return This method returns the merged column rule, or null when no rule applies.
+   */
   private Column getColumnForRule(List<Column> ruleList, Column phxMetaColumn) {
-
-    // Column pointer to head of list
-    Column ruleAppliedColumn = new Column(ruleList.get(0));
-
-    // Then we apply each rule override as a mutation to the column
-    for (Column columnRule : ruleList) {
-
-      // Check if user defined column rules match the column data type we are generating
-      // We don't want to apply the rule if name doesn't match the column from Phoenix
-      if (columnRule.isUserDefined() && !columnRule.getName().equals(phxMetaColumn.getName())) {
-        continue;
-      }
-      ruleAppliedColumn.mutate(columnRule);
+    if (ruleList == null) {
+      return null;
     }
+    Column ruleAppliedColumn = null;
+    for (Column columnRule : ruleList) {
+      if (!columnRule.isUserDefined()) {
+        ruleAppliedColumn = merge(ruleAppliedColumn, columnRule);
+      }
+    }
+    for (Column columnRule : ruleList) {
+      if (columnRule.isUserDefined() && columnRule.getName().equals(phxMetaColumn.getName())) {
+        ruleAppliedColumn = merge(ruleAppliedColumn, columnRule);
+      }
+    }
+    return ruleAppliedColumn;
+  }
 
+  private static Column merge(Column ruleAppliedColumn, Column columnRule) {
+    if (ruleAppliedColumn == null) {
+      return new Column(columnRule);
+    }
+    ruleAppliedColumn.mutate(columnRule);
     return ruleAppliedColumn;
   }
 
@@ -575,14 +684,65 @@ public class RulesApplier {
     return new DataValue(column.getType(), varchar);
   }
 
-  private RuleBasedDataGenerator getRuleBasedDataGeneratorForColumn(Column column) {
-    RuleBasedDataGenerator generator = columnRuleBasedDataGeneratorMap.get(column.getName());
+  /**
+   * Generates a sequence of random numeric elements whose count equals the configured column
+   * length, with each element bounded within [minValue, maxValue], and returns them as a
+   * comma-separated string that parses back to the identical numeric values.
+   */
+  private String randomArray(Column column) {
+    long min = column.getMinValue();
+    long max = column.getMaxValue();
+    Preconditions.checkArgument(column.getLength() > 0,
+      "length (the element count) needs to be > 0 for " + column.getName());
+    Preconditions.checkArgument(min != Long.MIN_VALUE && max != Long.MIN_VALUE && max >= min,
+      "minValue and maxValue need to be set, with maxValue >= minValue, for " + column.getName());
+    List<String> elements = new ArrayList<>();
+    for (int i = 0; i < column.getLength(); i++) {
+      double v = min + rndVal.nextDouble() * ((double) max - min);
+      elements.add(column.getType() == DataTypeMapping.FLOAT_ARRAY
+        ? Float.toString((float) v)
+        : Double.toString(v));
+    }
+    return String.join(",", elements);
+  }
+
+  /**
+   * Constructs a random document conforming to a fixed schema so that benchmark queries can target
+   * deterministic field paths. The generated structure is {"s": prefix and text, "n": int, "d":
+   * double, "b": boolean, "a": [3 ints], "o": {"s", "n"}}, where string fields are sized to the
+   * configured column length. BSON columns consume this same JSON text representation.
+   */
+  private DataValue randomDocument(Column column) {
+    int length = column.getLength();
+    String prefix = column.getPrefix() != null ? column.getPrefix() : "";
+    JsonObject doc = new JsonObject();
+    doc.addProperty("s", StringUtils.left(prefix + seededAlphanumeric(length), length));
+    doc.addProperty("n", rndVal.nextInt(1000000));
+    doc.addProperty("d", rndVal.nextDouble() * 1000);
+    doc.addProperty("b", rndVal.nextBoolean());
+    JsonArray a = new JsonArray();
+    for (int i = 0; i < 3; i++) {
+      a.add(rndVal.nextInt(1000));
+    }
+    doc.add("a", a);
+    JsonObject o = new JsonObject();
+    o.addProperty("s", seededAlphanumeric(length));
+    o.addProperty("n", rndVal.nextInt(1000000));
+    doc.add("o", o);
+    return new DataValue(column.getType(), doc.toString());
+  }
+
+  private String seededAlphanumeric(int length) {
+    return RandomStringUtils.random(length, 0, 0, true, true, null, rndVal);
+  }
+
+  private RuleBasedDataGenerator getRuleBasedDataGeneratorForColumn(Column column,
+    String generatorKey) {
+    RuleBasedDataGenerator generator = columnRuleBasedDataGeneratorMap.get(generatorKey);
     if (generator == null) {
       // For now we only have couple of these, likely this should replace for all the methods
       switch (column.getType()) {
         case VARCHAR:
-        case JSON:
-        case BSON:
         case VARBINARY:
         case CHAR:
           if ((column.getDataValues() != null) && (column.getDataValues().size() > 0)) {
@@ -590,6 +750,15 @@ public class RulesApplier {
           } else {
             generator = new SequentialVarcharDataGenerator(column);
           }
+          break;
+        case JSON:
+        case BSON:
+          // Because a plain counter string is not a valid document, sequential generation for
+          // document columns requires an explicit list of configured values.
+          Preconditions.checkArgument(
+            (column.getDataValues() != null) && (column.getDataValues().size() > 0),
+            "SEQUENTIAL %s needs a value list on %s", column.getType(), column.getName());
+          generator = new SequentialListDataGenerator(column);
           break;
         case DATE:
         case TIMESTAMP:
@@ -607,7 +776,7 @@ public class RulesApplier {
               column.getType(), column.getName()));
       }
       RuleBasedDataGenerator oldGenerator =
-        columnRuleBasedDataGeneratorMap.putIfAbsent(column.getName(), generator);
+        columnRuleBasedDataGeneratorMap.putIfAbsent(generatorKey, generator);
       if (oldGenerator != null) {
         // Another thread succeeded in registering their generator first, so let's use that.
         generator = oldGenerator;
