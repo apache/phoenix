@@ -1770,6 +1770,7 @@ px_config_load() {
     versions-local || true
   px_config_load_ports "${PX_DEPLOYMENT_DIR:-}"
   px_versions_resolve
+  px_sizing_baseline
   # Because strict variable validation must be active before stage 1 runs, enabling PX_STRICT_CONFIG
   # inside a configuration file arrives too late and is rejected rather than silently ignored.
   if [ "$PX_CONFIG_STRICT" = 0 ] && px_is_true "${PX_STRICT_CONFIG:-0}"; then
@@ -1814,34 +1815,136 @@ $(printf '%s' "$PX_CONFIG_ORIGINS" | sort)
 EOF
 }
 
-# Lists the role keys of the sizing table in table order. Each sizing variable is named
-# PX_<KEY>_MEM_MIB, PX_<KEY>_HEAP_MIB, or PX_<KEY>_DIRECT_MIB.
+# Lists the role keys of the sizing variables in a fixed order. Each sizing variable is named
+# PX_<KEY>_MEM_MIB, PX_<KEY>_HEAP_MIB, PX_<KEY>_DIRECT_MIB, or PX_<KEY>_JDK for its role key.
 PX_SIZING_KEYS="ZK NN SNN DN RM NM JHS MASTER RS CLIENT TOOLING SETUP"
 
-## @description  Reports each sizing variable whose loaded value differs from the run-class file for
-##               PX_RUN_CLASS, identifying overrides of the sizing defined by the class.
-## @return       Writes the space-separated variable names in table order to stdout and exits 0.
-px_sizing_overrides() {
-  local file table key part name value out=""
-  file="${PX_CLASS_ENV:-${PX_ENV_DIR:-$PX_HOME/$PX_DEPLOY_SUBDIR/env}/class-${PX_RUN_CLASS:-}.env}"
-  if [ -z "${PX_RUN_CLASS:-}" ] || [ ! -f "$file" ]; then
-    printf '\n'
-    return 0
+# Lists the sizing variables of the whole cluster outside the sizes of each role: instance counts,
+# the SNN and YARN switches, HDFS replication, the Pherf agent count, HBase memory fractions, and
+# YARN container allocations.
+PX_SIZING_NAMES="PX_YARN PX_SNN PX_DN_COUNT PX_NM_COUNT PX_RS_COUNT PX_HDFS_REPLICATION
+PX_PHERF_AGENT_COUNT PX_HBASE_BLOCKCACHE_SIZE PX_HBASE_MEMSTORE_SIZE PX_NM_RESOURCE_MIB
+PX_NM_VCORES PX_YARN_MIN_ALLOC_MIB PX_YARN_MAX_ALLOC_MIB PX_MR_AM_MIB PX_MR_TASK_MIB"
+
+# The harness ships one host file for each host size, and the operator selects one of them. There
+# is no default host sizing. A host file sets the memory values below, and no other shipped stage
+# sets them. The run class files set the other sizing names.
+PX_SIZING_HOSTS="host-24g host-48g"
+PX_SIZING_HOST_NAMES="PX_ZK_MEM_MIB PX_ZK_HEAP_MIB PX_ZK_DIRECT_MIB PX_NN_MEM_MIB PX_NN_HEAP_MIB
+PX_NN_DIRECT_MIB PX_SNN_MEM_MIB PX_SNN_HEAP_MIB PX_SNN_DIRECT_MIB PX_DN_MEM_MIB PX_DN_HEAP_MIB
+PX_DN_DIRECT_MIB PX_RM_MEM_MIB PX_RM_HEAP_MIB PX_RM_DIRECT_MIB PX_NM_MEM_MIB PX_NM_HEAP_MIB
+PX_NM_DIRECT_MIB PX_JHS_MEM_MIB PX_JHS_HEAP_MIB PX_JHS_DIRECT_MIB PX_MASTER_MEM_MIB
+PX_MASTER_HEAP_MIB PX_MASTER_DIRECT_MIB PX_RS_MEM_MIB PX_RS_HEAP_MIB PX_RS_DIRECT_MIB
+PX_CLIENT_MEM_MIB PX_CLIENT_HEAP_MIB PX_CLIENT_DIRECT_MIB PX_TOOLING_MEM_MIB PX_TOOLING_HEAP_MIB
+PX_TOOLING_DIRECT_MIB PX_SETUP_MEM_MIB PX_SETUP_HEAP_MIB PX_SETUP_DIRECT_MIB
+PX_PHERF_CONTROLLER_MEM_MIB PX_PHERF_AGENT_MEM_MIB PX_NM_RESOURCE_MIB PX_YARN_MAX_ALLOC_MIB
+PX_MR_TASK_MIB"
+PX_SIZING_HOST_NAMES=${PX_SIZING_HOST_NAMES//"$PX_NL"/ }
+
+# A host value is a baseline value when a shipped host file sets it. A value from any other stage
+# is a departure, also when it equals the value of the host file. A child process and a later
+# command see the values with a different origin, so PX_SIZING_BASELINE carries the result. Its
+# value is the host file name, or none, followed by the baseline names. The loader accepts a
+# carried name only when that name has the same origin as PX_SIZING_BASELINE. Thus an operator
+# value on top of a carried baseline stays a departure. Only the harness writes this value, so the
+# loader accepts it only from a parent process, a cluster record, or the render.env of a render.
+## @description  Derives PX_SIZING_BASELINE from the origins of the host values after all stages.
+## @return       Sets or clears PX_SIZING_BASELINE and exits 0.
+px_sizing_baseline() {
+  local name origin host label="" names="" carried="" carrier="" kind=derived dir rows=""
+  dir="$PX_HOME/$PX_DEPLOY_SUBDIR/env"
+  if [ -n "${PX_SIZING_BASELINE:-}" ]; then
+    carried=" $PX_SIZING_BASELINE "
+    carrier="$(px_config_origin PX_SIZING_BASELINE || true)"
+    case "$carrier" in
+    environment | cluster) ;;
+    */render.env) [ -f "${carrier%/*}/sizing.tsv" ] || carried="" ;;
+    *) carried="" ;;
+    esac
+    [ -n "$carried" ] || px_warn "PX_SIZING_BASELINE from $carrier is ignored, because only a" \
+      "render or a cluster record sets it"
   fi
-  # Because the run-class file is plain text, a single pass extracts every sizing assignment in it.
-  table="$(awk '{ sub(/\r$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
-    /^PX_[A-Z]+_(MEM|HEAP|DIRECT)_MIB[ \t]*=/ {
-      k = $0; sub(/[ \t]*=.*/, "", k); v = $0; sub(/^[^=]*=[ \t]*/, "", v)
-      gsub(/^["\047]|["\047]$/, "", v); print k "\t" v }' "$file")"
-  for key in $PX_SIZING_KEYS; do
-    for part in MEM HEAP DIRECT; do
-      name="PX_${key}_${part}_MIB"
-      value="$(px_tsv_get "$name" "$table" || true)"
-      [ -n "$value" ] || continue
-      [ "${!name:-}" = "$value" ] || out="${out:+$out }$name"
-    done
+  for name in $PX_SIZING_HOST_NAMES; do
+    [ -n "${!name:-}" ] || continue
+    label=${label:-none}
+    origin="$(px_config_origin "$name" || true)"
+    if [ -f "$origin" ]; then
+      for host in $PX_SIZING_HOSTS; do
+        if [ "$origin" -ef "$dir/$host.env" ]; then
+          [ "$label" != none ] || label=$host
+          names="$names $name"
+          continue 2
+        fi
+      done
+    fi
+    case "$carried" in
+    *" $name "*)
+      if [ "$origin" = "$carrier" ]; then
+        [ "$label" != none ] || label=${PX_SIZING_BASELINE%% *}
+        names="$names $name"
+      fi
+      ;;
+    esac
+  done
+  # Replace the carried value and its origin row. A value from the environment keeps that origin,
+  # so that px_config_child passes it to a child together with the values it names.
+  [ "$carrier" != environment ] || kind=environment
+  while IFS= read -r origin; do
+    [ -z "$origin" ] || [ "${origin%%"$PX_TAB"*}" = PX_SIZING_BASELINE ] ||
+      rows="$rows$origin$PX_NL"
+  done <<EOF
+$PX_CONFIG_ORIGINS
+EOF
+  PX_CONFIG_ORIGINS=$rows
+  unset PX_SIZING_BASELINE
+  [ -z "$label" ] || px_config_set PX_SIZING_BASELINE "$label$names" "$kind"
+}
+
+# Checks the counts, the switches, the fractions, and the JDKs against the run class file. Checks
+# each host value against PX_SIZING_BASELINE, because the run class file sets no memory value.
+## @description  Lists every sizing name whose value departs from the run class file or from the
+##               selected host file.
+## @return       Writes the space-separated variable names to stdout and exits 0.
+px_sizing_overrides() {
+  local file table="" key name value names=$PX_SIZING_NAMES out="" baseline=""
+  file="${PX_CLASS_ENV:-${PX_ENV_DIR:-$PX_HOME/$PX_DEPLOY_SUBDIR/env}/class-${PX_RUN_CLASS:-}.env}"
+  # Because the run-class file uses plain-text key-value syntax, a single pass extracts all of its
+  # variable assignments.
+  if [ -n "${PX_RUN_CLASS:-}" ] && [ -f "$file" ]; then
+    table="$(awk '{ sub(/\r$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
+      /^PX_[A-Z0-9_]+[ \t]*=/ {
+        k = $0; sub(/[ \t]*=.*/, "", k); v = $0; sub(/^[^=]*=[ \t]*/, "", v)
+        gsub(/^["\047]|["\047]$/, "", v); print k "\t" v }' "$file")"
+  fi
+  [ -z "${PX_SIZING_BASELINE:-}" ] || baseline=" ${PX_SIZING_BASELINE#* } "
+  for key in $PX_SIZING_KEYS PHERF_CONTROLLER PHERF_AGENT; do
+    names="$names PX_${key}_MEM_MIB PX_${key}_HEAP_MIB PX_${key}_DIRECT_MIB PX_${key}_JDK"
+  done
+  for name in $names; do
+    case " $PX_SIZING_HOST_NAMES " in
+    *" $name "*)
+      [ -n "${!name:-}" ] || continue
+      case "$baseline" in
+      *" $name "*) ;;
+      *) out="${out:+$out }$name" ;;
+      esac
+      continue
+      ;;
+    esac
+    value="$(px_tsv_get "$name" "$table" || true)"
+    [ -n "$value" ] || continue
+    [ "${!name:-}" = "$value" ] || out="${out:+$out }$name"
   done
   printf '%s\n' "$out"
+}
+
+## @description  Computes the sizing digest for a sizing record file (file) as the leading 16
+##               hexadecimal digits of its SHA-512 hash.
+## @return       Writes the digest to stdout and exits 0, or returns 1 or 5 from px_sha512.
+px_sizing_digest() {
+  local sum
+  sum="$(px_sha512 "$1")" || return "$?"
+  printf '%s\n' "${sum:0:16}"
 }
 
 # ---------------------------------------------------------------------------
@@ -1916,6 +2019,14 @@ px_versions_resolve() {
   if [ -z "${PX_IMAGE_TAG:-}" ] && [ -n "${PX_DIST_HBASE_VERSION:-}" ] &&
     [ -n "${PX_DIST_HADOOP_VERSION:-}" ] && [ -n "${PX_PHOENIX_HBASE_PROFILE:-}" ]; then
     px_config_set PX_IMAGE_TAG "$tag" derived
+  fi
+  # Because the Distributed Pherf image packages the client JARs of the selected HBase release
+  # without bundling a Hadoop distribution or selectable JDKs, its derived image tag encodes only
+  # the HBase release and the Phoenix HBase profile.
+  tag="px-pherf:hbase-${PX_DIST_HBASE_VERSION:-}-profile-${PX_PHOENIX_HBASE_PROFILE:-}"
+  if [ -z "${PX_PHERF_IMAGE_TAG:-}" ] && [ -n "${PX_DIST_HBASE_VERSION:-}" ] &&
+    [ -n "${PX_PHOENIX_HBASE_PROFILE:-}" ]; then
+    px_config_set PX_PHERF_IMAGE_TAG "$tag" derived
   fi
 }
 

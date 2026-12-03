@@ -54,7 +54,8 @@ PL_ID_RE='^[a-z][a-z0-9-]{0,31}$'
 PL_HOOKS="conf-overlay jvm-opts image-check fetch-data pre-workload post-workload suites"
 PL_HOOKS="$PL_HOOKS thresholds collect"
 
-# The sizing table role keys and the four variable name suffixes a manifest may set for each role.
+# The role keys of the sizing variables, and the four name suffixes that a manifest may set for
+# each role.
 PL_ROLE_KEYS=$PX_SIZING_KEYS
 PL_ROLE_NAMES="HEAP_MIB MEM_MIB DIRECT_MIB JVM_OPTS"
 

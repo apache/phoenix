@@ -141,8 +141,10 @@ PX_COLLECT_TARGETS       # the roles the collectors target, comma separated, or 
 PX_FAKE_*                # the family of fixture controls used by test/run-tests.sh
 
 # --- Topology (docker/compose.gen.sh, the run class files) ------------------
-# The run class files set these. The generator validates them and renders the
-# deployment directory from them.
+# The run class files set these, except the YARN memory values
+# PX_NM_RESOURCE_MIB, PX_YARN_MAX_ALLOC_MIB and PX_MR_TASK_MIB, which the host
+# file sets. The generator validates them and renders the deployment
+# directory from them.
 PX_YARN                  # 1 renders the YARN tier, group yarn, started on demand
 PX_SNN                   # 1 renders the Secondary NameNode
 PX_DN_COUNT              # DataNode instances, 1 to 9
@@ -159,8 +161,9 @@ PX_MR_AM_MIB             # the container of a MapReduce application master
 PX_MR_TASK_MIB           # the container of a MapReduce map or reduce task
 
 # --- Sizing ------------------------------------------------------------------
-# Four names for each role key, as docker/env/class-measurement.env explains,
-# and a fifth, the JVM options of the role, which docs/PLUGINS.md defines.
+# Four names for each role key, as docker/env/host-24g.env explains, and a
+# fifth, the JVM options of the role, which docs/PLUGINS.md defines. The host
+# file sets the first three names, and the run class file sets the JDK.
 PX_ZK_MEM_MIB PX_ZK_HEAP_MIB PX_ZK_DIRECT_MIB PX_ZK_JDK PX_ZK_JVM_OPTS
 PX_NN_MEM_MIB PX_NN_HEAP_MIB PX_NN_DIRECT_MIB PX_NN_JDK PX_NN_JVM_OPTS
 PX_SNN_MEM_MIB PX_SNN_HEAP_MIB PX_SNN_DIRECT_MIB PX_SNN_JDK PX_SNN_JVM_OPTS
@@ -182,7 +185,8 @@ PX_HDFS_REPLICATION_REQUESTED # the replication the configuration asked for
 PX_GROUPS                # the role groups of the deployment
 PX_GROUP_*               # PX_GROUP_<GROUP> its roles, PX_GROUP_<GROUP>_MEM_MIB its limits
 PX_TOPOLOGY_*            # the service count and the memory sums of the deployment
-PX_SIZING_OVERRIDES      # the sizing names that differ from the class file; role sizes tag a run
+PX_SIZING_OVERRIDES      # the sizing names that depart from the class file or the host file
+PX_SIZING_BASELINE       # derived: the host file name or none, then the names it sets
 PX_SIZING_DIGEST         # the digest of sizing.tsv: timing compares only within one digest
 
 # --- The instance environment (docker/image) ---------------------------------
@@ -217,7 +221,8 @@ PX_DIST_*                # the pinned distributions that fetch-dist.sh retrieves
 PX_PHOENIX_HBASE_PROFILE # the HBase profile of the Phoenix build, -Dhbase.profile
 PX_PHOENIX_HBASE_PROFILE_DEFAULT # the profile when no stage selects one
 PX_IMAGE_TAG             # the one local image that every service runs
-PX_IMAGE_BASE_*          # the JDK base images and their digest pins
+PX_PHERF_IMAGE_TAG       # the local image of the Distributed Pherf controller and agents
+PX_IMAGE_BASE_*          # the JDK and JRE base images and their digest pins
 PX_STAGED_*              # build arguments: the context path of each staged file
 PX_UID                   # build argument: the host user id of the image user
 PX_GID                   # build argument: the host group id of the image user
@@ -229,4 +234,11 @@ PX_ZOOKEEPER_VERSION     # build argument and topology: the ZooKeeper that HBase
 PX_HBASE_HADOOP_VERSION  # build argument and topology: the Hadoop client that HBase ships
 PX_BUILD_JDK             # the JDK major version of the Maven build, 11, 17 or 21
 PX_BUILD_JAVA_HOME       # the JDK home of the Maven build, of that version
-PX_BUILD_DISTRIBUTED     # 1 also builds phoenix-pherf-distributed
+
+# --- Distributed Pherf ------------------------------------------------------
+PX_PHERF                 # 1 renders, builds and stages the Distributed Pherf tier
+PX_PHERF_TARGET          # harness: the tier joins the harness deployment; external: tier only
+PX_PHERF_ZOOKEEPER       # the ZooKeeper quorum of an external target, only from the operator
+PX_PHERF_AGENT_COUNT     # the agents of the tier, 1 to 9; 1 to 2 in the validation class
+PX_PHERF_CONTROLLER_MEM_MIB # the container limit of the controller
+PX_PHERF_AGENT_MEM_MIB   # the container limit of each agent

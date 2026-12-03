@@ -1243,8 +1243,8 @@ EOF
 }
 
 # The sizing manifest member captures the cluster sizing configuration under which the run's timing
-# evidence was collected: the run class of the rendered sizing table, the execution backend, the
-# aggregate memory limit sum, any overridden sizing variable names, and the digest of
+# evidence was collected: the run class of the render, the execution backend, the sum of the
+# memory limits, the sizing names that depart from the class or the host file, and the digest of
 # cluster/sizing.tsv. When the bundle does not contain a sizing record, this member is emitted as
 # null.
 ## @description  Writes the sizing manifest member for a run bundle directory (bundle).

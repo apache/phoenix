@@ -62,13 +62,13 @@ The manifest uses the standard harness configuration syntax: `KEY=VALUE` lines, 
 | `PX_<KEY>_DIRECT_MIB` | no | JVM direct memory limit for the specified role, in MiB. |
 | `PX_<KEY>_JVM_OPTS` | no | Role JVM options appended after the base options of the harness. |
 
-In the role-scoped keys above, `<KEY>` must match a role key from the sizing table: `ZK`, `NN`, `SNN`, `DN`, `RM`, `NM`, `JHS`, `MASTER`, `RS`, `CLIENT`, `TOOLING`, or `SETUP`. Unknown role keys are rejected. `SNN` and the YARN keys (`RM`, `NM`, `JHS`) configure optional roles not rendered in the default topology (`PX_SNN=1` enables the Secondary NameNode; `PX_YARN=1` enables YARN), so sizing entries for them have no effect when those roles are disabled.
+In the role-scoped keys above, `<KEY>` must match a role key of the host files: `ZK`, `NN`, `SNN`, `DN`, `RM`, `NM`, `JHS`, `MASTER`, `RS`, `CLIENT`, `TOOLING`, or `SETUP`. Unknown role keys are rejected. `SNN` and the YARN keys (`RM`, `NM`, `JHS`) configure optional roles not rendered in the default topology (`PX_SNN=1` enables the Secondary NameNode; `PX_YARN=1` enables YARN), so sizing entries for them have no effect when those roles are disabled.
 
 `PX_PLUGIN_HOOKS` may appear on multiple lines, with each line appending its hook names to the list so long declarations stay readable. Repeating any other key fails with exit code 2.
 
 A manifest missing `PX_PLUGIN_ID` or `PX_PLUGIN_CONTRACT` fails with `<dir>/plugin.env lacks <key>`. Any contract version other than 1 fails with `plug-in <id> implements contract <n>, this harness implements 1`. Listing a hook in `PX_PLUGIN_HOOKS` without an executable `hooks/<name>` is rejected; files under `hooks/` not listed in `PX_PLUGIN_HOOKS` are never run.
 
-**Heap allocation and JVM options.** Memory sizing and JVM option keys from enabled plug-ins form a precedence stage in the configuration loader between `local.env` and run-class defaults. A plug-in can override the default class sizing for a role while explicit operator settings still win: process environment or `-e`, `--config` files (such as `docker/env/host-48g.env`, `docker/env/override-groups-24g.env`, or `docker/env/override-micro.env`), the cluster record, and `local.env`. When a cluster is deployed with a sizing overlay, the overlay's role sizes win over plug-in defaults. Values from this stage record origin `plugin:<id>` in `px-cluster config`. Because they use the standard sizing variable names, host preflight sums them alongside every other role limit so a plug-in cannot push total memory past engine capacity. Role limits apply to every instance of the role, so raising `PX_RS_MEM_MIB` on the default three-DataNode, three-RegionServer topology counts three times; on the small tier, default limits of 17152 MiB leave 2753 MiB of headroom in the 19905 MiB budget, so raising each RegionServer by 1024 MiB fails preflight with exit code 3. Any plug-in sizing value that differs from the active run class is recorded in `PX_SIZING_OVERRIDES`, and the sizing record and its digest capture the resulting cluster shape. `PX_<KEY>_JVM_OPTS` applies to every instance of that role after base image options and before the `jvm-opts` hook. Putting a heap, direct memory, or container sizing flag in `PX_<KEY>_JVM_OPTS` aborts rendering with exit code 2 because memory sizes must be set through the sizing variables. Disallowed patterns across all renderers are `-Xms*`, `-Xmx*`, `-Xmn*`, `-XX:MaxDirectMemorySize*`, `-XX:MaxRAM*` (including `-XX:MaxRAMPercentage`), `-XX:MaxHeapSize*`, `-XX:InitialHeapSize*`, `-XX:MinHeapSize*`, `-XX:InitialRAM*`, and `-XX:MinRAM*`. The same restriction applies to lines emitted by the `jvm-opts` hook.
+**Heap allocation and JVM options.** Memory sizing and JVM option keys from enabled plug-ins form a precedence stage in the configuration loader between `local.env` and run-class defaults. Explicit operator settings win over this stage: the process environment or `-e`, `--config` files, the cluster record, and `local.env`. The host file (`docker/env/host-24g.env` or `docker/env/host-48g.env`) loads at the `--config` stage or from `local.env` and sets every memory value of every role. A host file value therefore wins over a plug-in memory value. A plug-in memory value applies only to a name that the host sizing of the operator leaves unset, and it is then a sizing departure. JVM option keys have no such limit. Values from this stage record origin `plugin:<id>` in `px-cluster config`. Because they use the standard sizing variable names, host preflight sums them alongside every other role limit so a plug-in cannot push total memory past engine capacity. Role limits apply to every instance of the role, so a larger `PX_RS_MEM_MIB` on the default topology of three DataNodes and three RegionServers counts three times. With `host-24g.env`, the default limits of 15616 MiB leave 4289 MiB of headroom in the 19905 MiB budget, so raising each RegionServer by 1536 MiB fails preflight with exit code 3. Any plug-in sizing value that departs from the run class or the host file is recorded in `PX_SIZING_OVERRIDES`, and the sizing record and its digest capture the resulting cluster shape. `PX_<KEY>_JVM_OPTS` applies to every instance of that role after base image options and before the `jvm-opts` hook. Putting a heap, direct memory, or container sizing flag in `PX_<KEY>_JVM_OPTS` aborts rendering with exit code 2 because memory sizes must be set through the sizing variables. Disallowed patterns across all renderers are `-Xms*`, `-Xmx*`, `-Xmn*`, `-XX:MaxDirectMemorySize*`, `-XX:MaxRAM*` (including `-XX:MaxRAMPercentage`), `-XX:MaxHeapSize*`, `-XX:InitialHeapSize*`, `-XX:MinHeapSize*`, `-XX:InitialRAM*`, and `-XX:MinRAM*`. The same restriction applies to lines emitted by the `jvm-opts` hook.
 
 ## Hooks
 
@@ -328,6 +328,7 @@ No output means all scripts passed. Next, check suite resolution, driver metadat
 
 ```sh
 PLUG=(-e PX_PLUGIN_DIRS="$P" -e PX_PLUGINS=probe)
+HOST=(--config dev/harness/docker/env/host-24g.env)
 px-suite probe "${PLUG[@]}" --dry-run
 px-run probe "${PLUG[@]}" --dry-run | grep -E 'driver_name|describe|threshold'
 ```
@@ -345,13 +346,13 @@ plan  threshold    probe.lost.max=0 from plugin:probe
 Storing the flags in `PLUG` keeps options consistent across commands; `PX_PLUGINS` is required because discovery alone does not enable a plug-in. `px-suite` rejects unrecognized directives with file path and line number (exit 2) so typos are caught early. `px-run --dry-run` invokes only `describe` and the `thresholds` hook, merges the new key with the 13 baseline keys in `suites/thresholds.properties` (14 keys total), prints the origin of every overridden or added key, and creates no bundle. Next, verify cluster sizing fits the engine memory budget:
 
 ```sh
-px-cluster up --class validation "${PLUG[@]}" --dry-run |
+px-cluster up --class validation "${PLUG[@]}" "${HOST[@]}" --dry-run |
   grep -E '^(memory:(datanode|regionserver)|result)'
 ```
 
 ```text
 memory:datanode      ok  3 x 1024 MiB = 3072 MiB
-memory:regionserver  ok  3 x 2560 MiB = 7680 MiB
+memory:regionserver  ok  3 x 2048 MiB = 6144 MiB
 result  ok  0  default
 ```
 
@@ -362,7 +363,7 @@ This dry-run check is read-only: `result ok 0` confirms the deployment (includin
 Start the default validation cluster with the plug-in enabled. Because the cluster record saves the run class and `-e` overrides, later commands do not need to repeat them:
 
 ```sh
-px-cluster up --class validation "${PLUG[@]}"
+px-cluster up --class validation "${PLUG[@]}" "${HOST[@]}"
 RUN="$(px-run probe)"
 px-bundle verdicts "$RUN" driver.run 'plugin.probe.*'
 px-bundle metrics "$RUN" '*' query_errors 'plugin.probe.*'
@@ -392,7 +393,7 @@ Any plug-in that registers a render-time hook (`conf-overlay`, `jvm-opts`, or `i
 ```sh
 EX=(-e PX_PLUGINS=example -e PX_IMAGE_TAG=px-harness:with-example)
 px-cluster build --class validation "${EX[@]}"
-px-cluster up --class validation "${EX[@]}"
+px-cluster up --class validation "${EX[@]}" --config dev/harness/docker/env/host-24g.env
 px-suite example
 px-cluster down
 ```

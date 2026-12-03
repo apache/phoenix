@@ -112,6 +112,8 @@ limitations under the License.
       <Class name="org.apache.phoenix.pherf.latency.LatencyReport$RecorderConfig" />
       <Class name="org.apache.phoenix.pherf.latency.LatencyReport$Report" />
       <Class name="org.apache.phoenix.pherf.validation.ValidationReport$Json" />
+      <Class name="org.apache.phoenix.pherf.distributed.controller.RunBundle$Recorder" />
+      <Class name="org.apache.phoenix.pherf.distributed.controller.RunBundle$Report" />
     </Or>
     <Or>
       <BugPattern name="URF_UNREAD_FIELD" />
@@ -135,9 +137,13 @@ limitations under the License.
     </Or>
   </Match>
   <Match>
-    <!-- These classes share their collaborators by design: the data rules, the scenario, the row
-         cursor and the thread pool. -->
+    <!-- These classes share their collaborators by design: the controller, the data rules, the
+         scenario, the row cursor and the thread pool. -->
     <Or>
+      <And>
+        <Class name="org.apache.phoenix.pherf.distributed.controller.TestTable" />
+        <Field name="controller" />
+      </And>
       <And>
         <Class name="org.apache.phoenix.pherf.workload.cogen.IndexDecoder" />
         <Field name="~(rules|scenario)" />
@@ -213,5 +219,11 @@ limitations under the License.
     <Class name="org.apache.phoenix.pherf.workload.cogen.IndexDecoder" />
     <Method name="literal" />
     <BugPattern name="DM_DEFAULT_ENCODING" />
+  </Match>
+  <Match>
+    <!-- Every state transition runs under the instance monitor through one helper -->
+    <Class name="org.apache.phoenix.pherf.distributed.agent.AgentRuntime" />
+    <Field name="exitStatus" />
+    <BugPattern name="IS2_INCONSISTENT_SYNC" />
   </Match>
 </FindBugsFilter>

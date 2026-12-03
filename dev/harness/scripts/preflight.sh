@@ -40,11 +40,12 @@
 # root on the host. The disk check covers bundles and logs under PX_OUT rather than the engine's
 # internal disk, and the run class sets both minimums.
 #
-# The memory sum includes every service in the deployment, including on-demand groups, because a
-# group started later still adds its container limits to the same engine. A deployment that cannot
-# accommodate its on-demand group is therefore refused upfront before its first container starts.
-# Because engine conditions can change between initial startup and a later group activation,
-# px-cluster runs the memory phase again before each group start through px_memory_recheck.
+# The memory sum includes every service in the deployment, including on-demand groups such as the
+# YARN tier and the Distributed Pherf tier, because a group started later still adds its container
+# limits to the same engine. A deployment that cannot accommodate its on-demand groups is therefore
+# refused upfront before its first container starts. Because engine conditions can change between
+# initial startup and a later group activation, px-cluster runs the memory phase again before each
+# group start through px_memory_recheck.
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=SCRIPTDIR/../lib/common.sh
@@ -264,6 +265,25 @@ pf_scan() {
     done
     pf_apply "$at" "$path" "$key" "$value"
   done <"$file"
+}
+
+# The advice names the host file that suits the engine. The host row of the sizing record names
+# the host file of the render, so the advice never names the file that is already in use.
+## @description  Writes the advice of a refused memory fit for the deployment directory to stderr.
+## @return       Exits with 0.
+pf_host_advice() {
+  local host="" row
+  if [ -f "$1/sizing.tsv" ]; then
+    row="$(grep "^host$PX_TAB" "$1/sizing.tsv")" && host=${row#host"$PX_TAB"}
+  fi
+  if [ "$host" = host-48g ]; then
+    px_error "on a smaller engine, pass --config dev/harness/docker/env/host-24g.env instead"
+  else
+    px_error "on a larger engine, pass --config dev/harness/docker/env/host-48g.env"
+  fi
+  px_error "or lower the role counts or sizes with -e, for example -e PX_RS_COUNT=N," \
+    "-e PX_PHERF_AGENT_COUNT=N, or one node with -e PX_DN_COUNT=1 -e PX_RS_COUNT=1" \
+    "-e PX_HDFS_REPLICATION=1, or give the engine more memory"
 }
 
 # Resolves the rendered deployment directory by checking --deployment, PX_DEPLOYMENT_DIR, the
@@ -487,8 +507,7 @@ pf_phase_memory() {
           px_error "  ${roles[j]}: ${role_count[j]} instance(s)," \
             "$(pf_mib "${role_total[j]}")${role_note[j]}"
         done
-        px_error "use a smaller overlay such as env/override-groups-24g.env or" \
-          "env/override-micro.env, or give the engine more memory"
+        pf_host_advice "$dir"
       else
         pf_check memory_fit ok "the limits $(pf_size "$total") fit the budget with" \
           "$(pf_size $((budget - total))) to spare; $line"

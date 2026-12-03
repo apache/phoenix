@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Fast post-build smoke suite in the validation class for the reduced sizing profile, executed
+# Fast smoke suite for use after a build, in the validation class, executed
 # through two drivers. The psql test creates a table and a covered index and loads it in prepare,
 # then runs fixed point, range, and write statements in run so that its row counts are
 # deterministic. The java-main test runs a Phoenix client class on client 0, verifying the class
