@@ -61,6 +61,7 @@ import org.apache.phoenix.schema.types.PDate;
 import org.apache.phoenix.schema.types.PDateArray;
 import org.apache.phoenix.schema.types.PJson;
 import org.apache.phoenix.schema.types.PNumericType;
+import org.apache.phoenix.schema.types.PProtobuf;
 import org.apache.phoenix.schema.types.PTime;
 import org.apache.phoenix.schema.types.PTimeArray;
 import org.apache.phoenix.schema.types.PTimestamp;
@@ -123,6 +124,8 @@ public class CreateIndexCompiler {
       return "ARRAY" + type.getSampleValue().toString();
     } else if (type instanceof PJson || type instanceof PBson) {
       return "'{\"a\":\"b\"}'";
+    } else if (type instanceof PProtobuf) {
+      return "X'0000007B'";
     } else {
       return "0123";
     }
