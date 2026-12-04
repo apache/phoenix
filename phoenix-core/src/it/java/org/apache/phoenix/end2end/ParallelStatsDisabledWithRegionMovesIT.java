@@ -118,12 +118,15 @@ public abstract class ParallelStatsDisabledWithRegionMovesIT extends BaseTest {
       TestScanningResultPostDummyResultCaller.class.getName());
     props.put(PHOENIX_INDEX_CDC_CONSUMER_ENABLED, Boolean.toString(false));
     setUpTestDriver(new ReadOnlyProps(props.entrySet().iterator()));
+    // Turn the balancer off before any parameter setup creates tables.
+    getUtility().getAdmin().balancerSwitch(false, true);
   }
 
   /**
    * The tests move regions on their own schedule. Balancer moves can drop admin compaction requests
-   * and can move SYSTEM.CATALOG during DDL. Thus the balancer stays off. This method is not static
-   * and has a distinct name, so subclasses that hide doSetup also use it.
+   * and can move SYSTEM.CATALOG during DDL. Thus the balancer stays off. The class setup turns it
+   * off first. This method is not static and has a distinct name, so subclasses that hide doSetup
+   * also use it.
    */
   @Before
   public void disableBalancer() throws Exception {
