@@ -75,6 +75,8 @@ import org.apache.phoenix.thirdparty.com.google.common.annotations.VisibleForTes
 abstract public class BaseScannerRegionObserver implements RegionObserver {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(BaseScannerRegionObserver.class);
+  private static final boolean IS_HBASE_3_OR_ABOVE =
+          VersionInfo.compareVersion(VersionInfo.getVersion(), "3.0.0") >= 0;
 
   /**
    * Used by logger to identify coprocessor
@@ -156,6 +158,18 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
     return skipCheckBytes != null && Bytes.toBoolean(skipCheckBytes);
   }
 
+  private static boolean shouldSendInitialMvccDummy(Scan scan) {
+    return IS_HBASE_3_OR_ABOVE
+            && CompatUtil.getMvccReadPoint(scan) < 0
+            && scan.getAttribute(
+            BaseScannerRegionObserverConstants.SCAN_SERVER_RETURN_VALID_ROW_KEY) != null
+            && scan.getAttribute(
+            BaseScannerRegionObserverConstants.SERVER_PAGE_SIZE_MS) != null
+            // Index rebuild/verify MR scans are bound to a single region split and record
+            // per-scan status rows; reopening them causes duplicate status entries.
+            && !ScanUtil.isIndexRebuild(scan);
+  }
+
   @Override
   public void preScannerOpen(org.apache.hadoop.hbase.coprocessor.ObserverContext c, Scan scan)
     throws IOException {
@@ -171,12 +185,7 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
         ScanUtil.adjustScanFilterForCDC(scan);
       }
     }
-    if (VersionInfo.compareVersion(VersionInfo.getVersion(), "3.0.0") >= 0
-            && CompatUtil.getMvccReadPoint(scan) < 0
-            && scan.getAttribute(
-                    BaseScannerRegionObserverConstants.SCAN_SERVER_RETURN_VALID_ROW_KEY) != null
-            && scan.getAttribute(
-                    BaseScannerRegionObserverConstants.SERVER_PAGE_SIZE_MS) != null) {
+    if (shouldSendInitialMvccDummy(scan)) {
       // Avoid reading or caching store file blocks during openScanner for the initial
       // MVCC probe scan, as the client will immediately close and reopen the scanner
       // with the resolved mvccReadPoint.
@@ -273,8 +282,21 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
 
     @Override
     public boolean next(List result) throws IOException {
-      overrideDelegate();
-      return super.next(result);
+      return nextInternal(result, null, false);
+    }
+
+    private boolean maybeSendInitialMvccDummy(List result, ScannerContext scannerContext)
+            throws IOException {
+      if (!sentInitialMvccDummy && shouldSendInitialMvccDummy(scan)) {
+        sentInitialMvccDummy = true;
+        ScanUtil.getDummyResult(scan.getStartRow(), delegate.getMvccReadPoint(), result);
+        if (scannerContext != null) {
+          phoenixScannerContext.updateHBaseScannerContext(scannerContext, result);
+          PhoenixScannerContext.setReturnImmediately(scannerContext);
+        }
+        return true;
+      }
+      return false;
     }
 
     @Override
@@ -284,39 +306,26 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
 
     private boolean nextInternal(List result, ScannerContext scannerContext, boolean isRaw)
       throws IOException {
-      overrideDelegate();
-      if (scannerContext instanceof PhoenixScannerContext) {
-        // This is an optimization to avoid creating multiple phoenix scanner context objects for
-        // the same scan rpc request when multiple RegionScannerHolder objects are stacked which
-        // happens if multiple coprocs (not scanners) are processing the scan like
-        // UngroupedAggregateRegionObserver and GlobalIndexChecker
-        phoenixScannerContext = (PhoenixScannerContext) scannerContext;
-      } else if (PhoenixScannerContext.isNewScanRpcRequest(scannerContext)) {
-        // An open scanner can process multiple scan rpcs during its lifetime.
-        // We need to create a new phoenix scanner context for every new scan rpc request.
-        phoenixScannerContext = new PhoenixScannerContext(scannerContext);
+      if (scannerContext != null) {
+        if (scannerContext instanceof PhoenixScannerContext) {
+          // Avoid creating multiple phoenix scanner context objects for the same scan rpc
+          // request when multiple RegionScannerHolder objects are stacked.
+          phoenixScannerContext = (PhoenixScannerContext) scannerContext;
+        } else if (PhoenixScannerContext.isNewScanRpcRequest(scannerContext)) {
+          // An open scanner can process multiple scan rpcs during its lifetime.
+          // We need to create a new phoenix scanner context for every new scan rpc request.
+          phoenixScannerContext = new PhoenixScannerContext(scannerContext);
+        }
       }
       // HBase 3.0 AsyncScanSingleRegionRpcRetryingCaller does not propagate mvccReadPoint
       // across region moves. Send an initial dummy result with the region's mvccReadPoint
       // so the client records it on the Scan object before any region move occurs.
-      if (!sentInitialMvccDummy
-              && VersionInfo.compareVersion(VersionInfo.getVersion(), "3.0.0") >= 0
-              && CompatUtil.getMvccReadPoint(scan) < 0
-              && scan.getAttribute(
-                      BaseScannerRegionObserverConstants
-                              .SCAN_SERVER_RETURN_VALID_ROW_KEY) != null
-              && scan.getAttribute(
-                      BaseScannerRegionObserverConstants
-                              .SERVER_PAGE_SIZE_MS) != null
-      ) {
-        sentInitialMvccDummy = true;
-        byte[] dummyRowKey = scan.getStartRow();
-        ScanUtil.getDummyResult(dummyRowKey, delegate.getMvccReadPoint(), result);
-        if (!(scannerContext instanceof PhoenixScannerContext)) {
-          phoenixScannerContext.updateHBaseScannerContext(scannerContext, result);
-        }
-        PhoenixScannerContext.setReturnImmediately(scannerContext);
+      if (maybeSendInitialMvccDummy(result, scannerContext)) {
         return true;
+      }
+      overrideDelegate();
+      if (scannerContext == null) {
+        return isRaw ? super.nextRaw(result) : super.next(result);
       }
       boolean res = isRaw
         ? super.nextRaw(result, phoenixScannerContext)
@@ -330,8 +339,7 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
 
     @Override
     public boolean nextRaw(List result) throws IOException {
-      overrideDelegate();
-      return super.nextRaw(result);
+      return nextInternal(result, null, true);
     }
 
     @Override
