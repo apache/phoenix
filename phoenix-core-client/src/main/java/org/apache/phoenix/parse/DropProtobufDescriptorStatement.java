@@ -19,18 +19,6 @@ package org.apache.phoenix.parse;
 
 import org.apache.phoenix.jdbc.PhoenixStatement.Operation;
 
-/**
- * Parsed form of:
- *
- * <pre>
- * DROP PROTOBUF DESCRIPTOR [ IF EXISTS ] qualified_proto_name
- * </pre>
- * <p>
- * The in-use check at execution time queries {@code SYSTEM.PROTO_DESC_LINK} via a single-region
- * prefix scan keyed by the descriptor name; {@code SYSTEM.CATALOG} is never scanned (the
- * multi-minute cost of full {@code SYSTEM.CATALOG} scans at production scale is what motivated the
- * auxiliary link table).
- */
 public class DropProtobufDescriptorStatement extends MutableStatement {
 
   private final String protoMessageName;
@@ -46,14 +34,6 @@ public class DropProtobufDescriptorStatement extends MutableStatement {
     return 0;
   }
 
-  /**
-   * Overrides {@link MutableStatement}'s default {@code Operation.UPSERT} to match the convention
-   * every other Phoenix {@code DROP *} statement uses ({@code DropTableStatement},
-   * {@code DropSchemaStatement}, {@code DropIndexStatement}, {@code DropSequenceStatement} all
-   * return {@code Operation.DELETE}). The DROP-as-delete classification matters for Phoenix's
-   * mutation routing and metrics; without this override the statement would be mis-bucketed as an
-   * UPSERT-class mutation.
-   */
   @Override
   public Operation getOperation() {
     return Operation.DELETE;

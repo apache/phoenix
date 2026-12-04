@@ -57,10 +57,6 @@ public class ColumnDef {
   private final String expressionStr;
   private final Integer encodedQualifier;
   private final boolean isRowTimestamp;
-  /**
-   * For PROTOBUF columns: the fully-qualified protobuf message name as written between the angle
-   * brackets of {@code PROTOBUF<my.org.OrderV1>}. {@code null} for every other type.
-   */
   private final String protoMessageName;
 
   public ColumnDef(ColumnDef def, String expressionStr) {
@@ -100,12 +96,6 @@ public class ColumnDef {
       // fixed size or like postgres allow infinite. May be the data types max limit can
       // be used for the array size (May be too big)
       if (isArray) {
-        // Catch PROTOBUF arrays *before* PDataType.sqlArrayType(...) calls fromTypeId on the
-        // synthetic PROTOBUF-array slot (which would surface as a generic "Unsupported sql
-        // type: 12500" IllegalDataException). PROTOBUF wire format has no canonical
-        // inter-element separator, so array encoding is not safe. Compare against the
-        // canonical type-name on PProtobuf.INSTANCE rather than a hardcoded "PROTOBUF" literal
-        // so this stays in sync if the singleton's getSqlTypeName() ever moves.
         if (
           sqlTypeName != null && PProtobuf.INSTANCE.getSqlTypeName()
             .equals(SchemaUtil.normalizeIdentifier(sqlTypeName))
@@ -187,11 +177,6 @@ public class ColumnDef {
           .setMessage("," + dataType.toString() + " is not supported as primary key,").build()
           .buildException();
       }
-      // PROTOBUF<msg> — syntax-only check here: the angle-bracketed name must be present
-      // (PROTOBUF on its own — or PROTOBUF<> which the lexer collapses to NOEQ2 — leaves
-      // protoMessageName null/empty). Descriptor-existence validation happens later in
-      // MetaDataClient (which has the connection needed to look up the per-connection
-      // ProtoDescriptorRegistry against SYSTEM.PROTO_DESCRIPTORS).
       if (dataType == PProtobuf.INSTANCE) {
         if (protoMessageName == null || protoMessageName.isEmpty()) {
           throw new SQLExceptionInfo.Builder(SQLExceptionCode.PROTOBUF_MESSAGE_NAME_REQUIRED)
@@ -279,10 +264,6 @@ public class ColumnDef {
     return isRowTimestamp;
   }
 
-  /**
-   * For PROTOBUF columns, the fully-qualified protobuf message name as written between the angle
-   * brackets of {@code PROTOBUF<my.org.OrderV1>}. Returns {@code null} for every other type.
-   */
   public String getProtoMessageName() {
     return protoMessageName;
   }

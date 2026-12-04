@@ -1416,11 +1416,6 @@ public class QueryParserTest {
       "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, p PROTOBUF<PROTOBUF>)", "PROTOBUF");
   }
 
-  /**
-   * oneStatement pushes a ParseContext in @init and must pop it in its own finally. Parsing many
-   * mixed statements (PROTOBUF DDL and others) on one long-lived parser must leave the stack empty
-   * after every statement: no leaked frames, no pops of frames that were never pushed.
-   */
   @Test
   public void testContextStackBalancedAcrossMixedStatements() throws Exception {
     String[] stmts = { "SELECT a FROM t",

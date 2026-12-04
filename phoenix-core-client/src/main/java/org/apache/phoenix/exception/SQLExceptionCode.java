@@ -524,11 +524,9 @@ public enum SQLExceptionCode {
   PROTOBUF_PACKED_ENCODING_CHANGE(10983, "44A4P",
     "PROTOBUF evolution rejected: a repeated field's [packed] annotation was added or "
       + "removed."),
-  // 10984 unused so later PROTOBUF evolution codes keep their assigned numbers.
   PROTOBUF_PACKAGE_CHANGED(10985, "44A4R",
     "PROTOBUF evolution rejected: the descriptor's containing-file 'package' declaration "
       + "changed."),
-  // 10986 unused so later PROTOBUF evolution codes keep their assigned numbers.
   PROTOBUF_ENUM_VALUE_RENAMED(10987, "44A4T",
     "PROTOBUF evolution rejected: an enum value's tag is unchanged but its name changed."),
   PROTOBUF_ENUM_VALUE_RENUMBERED(10988, "44A4U",
@@ -536,7 +534,6 @@ public enum SQLExceptionCode {
   PROTOBUF_ENUM_TAG_REUSE(10989, "44A4V",
     "PROTOBUF evolution rejected: a new enum value uses a tag number already in use by a "
       + "different value name in the same enum."),
-  // 10990 unused so later PROTOBUF evolution codes keep their assigned numbers.
   PROTOBUF_TAG_RESERVED(10991, "44A4X",
     "PROTOBUF evolution rejected: a new field's tag number falls in a 'reserved' range."),
   PROTOBUF_NAME_RESERVED(10992, "44A4Y",

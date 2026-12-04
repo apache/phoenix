@@ -17,33 +17,10 @@
  */
 package org.apache.phoenix.parse;
 
-/**
- * Parsed form of:
- *
- * <pre>
- * ALTER PROTOBUF DESCRIPTOR [ IF EXISTS ] qualified_proto_name
- *   FROM url_string_literal       -- URL of a serialized FileDescriptorSet
- * </pre>
- * <p>
- * {@code IF EXISTS} matches the convention of {@code ALTER INDEX (IF EXISTS)?} — when present, the
- * statement silently no-ops if the descriptor does not exist (useful for idempotent migration
- * scripts that may run on databases where prior versions weren't installed). When absent, a missing
- * descriptor raises {@code PROTOBUF_DESCRIPTOR_NOT_FOUND}.
- * <p>
- * {@code IF NOT EXISTS} is deliberately NOT supported on ALTER (it would mean "alter something that
- * doesn't exist"). Use {@code CREATE PROTOBUF DESCRIPTOR IF NOT EXISTS} for the create-if-missing
- * pattern.
- * <p>
- * Unlike {@code CREATE}, the new descriptor must pass the evolution-envelope check against the
- * previously-registered version before it replaces it. Validation is descriptor-local: no
- * {@code SYSTEM.CATALOG} scan. Evolution rule enforcement happens downstream in
- * {@code ProtoEvolutionValidator}.
- */
 public class AlterProtobufDescriptorStatement extends MutableStatement {
 
   private final String protoMessageName;
   private final boolean ifExists;
-  /** URL of a serialized {@code FileDescriptorSet}. Always non-null in a parsed statement. */
   private final String sourceUrl;
 
   public AlterProtobufDescriptorStatement(String protoMessageName, boolean ifExists,
@@ -66,7 +43,6 @@ public class AlterProtobufDescriptorStatement extends MutableStatement {
     return ifExists;
   }
 
-  /** Returns the source URL of the serialized {@code FileDescriptorSet}. */
   public String getSourceUrl() {
     return sourceUrl;
   }
