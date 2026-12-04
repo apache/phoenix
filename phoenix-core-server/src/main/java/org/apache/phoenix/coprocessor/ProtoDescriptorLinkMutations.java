@@ -40,17 +40,11 @@ import org.apache.phoenix.schema.types.PProtobuf;
 import org.apache.phoenix.util.MetaDataUtil;
 import org.apache.phoenix.util.SchemaUtil;
 
-/** Builds the {@code SYSTEM.PROTO_DESC_LINK} mutations that track PROTOBUF column usage. */
 final class ProtoDescriptorLinkMutations {
 
   private ProtoDescriptorLinkMutations() {
   }
 
-  /**
-   * Returns one link Put per PROTOBUF column row in {@code catalogMutations}. If there are any, the
-   * catalog Put cells still at LATEST_TIMESTAMP are set to {@code now}, so links and catalog rows
-   * share one timestamp.
-   */
   static List<Mutation> buildPuts(List<Mutation> catalogMutations, long now) throws IOException {
     List<Mutation> links = new ArrayList<>();
     for (Mutation m : catalogMutations) {

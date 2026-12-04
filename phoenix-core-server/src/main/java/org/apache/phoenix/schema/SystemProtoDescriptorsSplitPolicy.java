@@ -19,18 +19,6 @@ package org.apache.phoenix.schema;
 
 import org.apache.hadoop.hbase.regionserver.DisabledRegionSplitPolicy;
 
-/**
- * Split policy for {@code SYSTEM.PROTO_DESCRIPTORS}. Mirrors {@link SystemTaskSplitPolicy} — a thin
- * no-split extension of {@link DisabledRegionSplitPolicy} so the table descriptor names a
- * Phoenix-owned class (consistent with the other {@code System*SplitPolicy} entries).
- * <p>
- * The descriptor table holds one row per registered protobuf message name; in practice this is a
- * small bounded registry (hundreds of rows, capped at 10 MiB per cell). Single-region is required
- * for {@code CREATE PROTOBUF BUNDLE} atomicity: the server-side handler atomically batch-writes N
- * descriptor rows via {@code Region.mutateRowsWithLocks}, which HBase only honors when all N keys
- * live in the same region. Per-row CREATE / ALTER / DROP work for any number of regions via
- * single-key dispatch, but the bundle case forces the structural pin.
- */
 public class SystemProtoDescriptorsSplitPolicy extends DisabledRegionSplitPolicy {
   // empty
 }
