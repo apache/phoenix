@@ -3003,9 +3003,10 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
         // The catalog rows are already committed here, so a failed read must not report a
         // failure. If the read fails, for example because the region moves, build the table from
         // the committed mutations. These mutations carry the server-side values that the client
-        // needs, such as the last DDL timestamp and the external schema id. If that build also
-        // fails, return success without the table. The client then builds the table from its own
-        // metadata.
+        // needs, such as the last DDL timestamp and the external schema id. For a base table this
+        // build needs no read. For a view or an index it still reads parent and link rows, so it
+        // can fail too. If that build also fails, return success without the table. The client
+        // then builds the table from its own metadata.
         PTable newTable = null;
         boolean failBuildForTesting = false;
         try {
@@ -3014,7 +3015,7 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
             throw new IOException("Read failure injected for testing");
           }
           newTable = buildTable(tableKey, cacheKey, region, clientTimeStamp, clientVersion);
-        } catch (IOException | SQLException e) {
+        } catch (IOException | SQLException | RuntimeException e) {
           LOGGER.warn("Could not read {} {} after create, key {}; building it from mutations",
             tableType, fullTableName, Bytes.toStringBinary(tableKey), e);
           try {
@@ -3058,7 +3059,8 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
   }
 
   /**
-   * Builds a PTable from the catalog mutations of a DDL operation, without a read from the region.
+   * Builds a PTable from the catalog mutations of a DDL operation. For a base table this needs no
+   * read from the region. For a view or an index the build still reads parent and link rows.
    */
   private PTable getTableFromMutations(List<Mutation> tableMetadata, long clientTimeStamp,
     int clientVersion, PTable oldTable) throws IOException, SQLException {
