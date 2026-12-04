@@ -632,6 +632,15 @@ public class SchemaUtil {
         SchemaUtil.getPhysicalTableName(SYSTEM_CHILD_LINK_NAME_BYTES, true).getName()) == 0;
   }
 
+  public static boolean isProtoDescriptorsTable(byte[] tableName) {
+    return Bytes.compareTo(tableName, PhoenixDatabaseMetaData.SYSTEM_PROTO_DESCRIPTORS_NAME_BYTES)
+        == 0
+      || Bytes.compareTo(tableName,
+        SchemaUtil
+          .getPhysicalTableName(PhoenixDatabaseMetaData.SYSTEM_PROTO_DESCRIPTORS_NAME_BYTES, true)
+          .getName()) == 0;
+  }
+
   public static boolean isSequenceTable(PTable table) {
     return PhoenixDatabaseMetaData.SYSTEM_SEQUENCE_NAME.equals(table.getName().getString());
   }

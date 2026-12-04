@@ -159,6 +159,11 @@
       <artifactId>json-path</artifactId>
       <scope>test</scope>
     </dependency>
+    <dependency>
+      <groupId>org.apache.phoenix.thirdparty</groupId>
+      <artifactId>phoenix-shaded-protobuf</artifactId>
+      <scope>test</scope>
+    </dependency>
 
     <!-- https://mvnrepository.com/artifact/org.mongodb/bson -->
     <dependency>
@@ -527,6 +532,8 @@
             <exclude>src/main/java/org/apache/phoenix/coprocessor/generated/*.java</exclude>
             <exclude>src/main/resources/META-INF/services/java.sql.Driver</exclude>
             <exclude>src/it/resources/*.json</exclude>
+            <exclude>src/test/resources/protobuf/**/*.proto</exclude>
+            <exclude>src/test/resources/protobuf/**/*.desc</exclude>
           </excludes>
         </configuration>
       </plugin>
