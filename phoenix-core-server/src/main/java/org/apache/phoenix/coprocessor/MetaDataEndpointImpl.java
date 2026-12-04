@@ -2981,15 +2981,26 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
           // used by buildTable does not include 't' due to how SCN is implemented.
           clientTimeStamp += 1;
         }
-        // The catalog rows are already committed here. If the table read fails, for example
-        // because the region moves, do not report a failure. The client then builds the table
-        // from its own metadata.
+        // The catalog rows are already committed here, so a failed read must not report a
+        // failure. If the read fails, for example because the region moves, build the table from
+        // the committed mutations. These mutations carry the server-side values that the client
+        // needs, such as the last DDL timestamp and the external schema id. If that build also
+        // fails, return success without the table. The client then builds the table from its own
+        // metadata.
         PTable newTable = null;
         try {
           newTable = buildTable(tableKey, cacheKey, region, clientTimeStamp, clientVersion);
         } catch (IOException | SQLException e) {
-          LOGGER.warn("Could not read {} {} after create, key {}; returning success without it",
+          LOGGER.warn("Could not read {} {} after create, key {}; building it from mutations",
             tableType, fullTableName, Bytes.toStringBinary(tableKey), e);
+          try {
+            newTable = getTableFromMutations(getTableRowMutations(tableMetadata, tableKey),
+              clientTimeStamp, clientVersion, null);
+          } catch (Exception buildException) {
+            LOGGER.warn(
+              "Could not build {} {} from mutations, key {}; returning success without it",
+              tableType, fullTableName, Bytes.toStringBinary(tableKey), buildException);
+          }
         }
         if (newTable != null) {
           builder.setTable(PTableImpl.toProto(newTable, clientVersion));
@@ -3019,8 +3030,11 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
     }
   }
 
-  private void exportSchema(List<Mutation> tableMetadata, byte[] tableKey, long clientTimestamp,
-    int clientVersion, PTable oldTable) throws SQLException, IOException {
+  /**
+   * Builds a PTable from the catalog mutations of a DDL operation, without a read from the region.
+   */
+  private PTable getTableFromMutations(List<Mutation> tableMetadata, long clientTimeStamp,
+    int clientVersion, PTable oldTable) throws IOException, SQLException {
     List<Cell> tableCellList = MetaDataUtil.getTableCellsFromMutations(tableMetadata);
 
     List<List<Cell>> allColumnsCellList =
@@ -3030,9 +3044,34 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
     for (List<Cell> columnCellList : allColumnsCellList) {
       Collections.sort(columnCellList, KeyValue.COMPARATOR);
     }
+    return getTableFromCells(tableCellList, allColumnsCellList, clientTimeStamp, clientVersion,
+      oldTable);
+  }
 
-    PTable newTable = getTableFromCells(tableCellList, allColumnsCellList, clientTimestamp,
-      clientVersion, oldTable);
+  /**
+   * Returns the mutations for the header, column and link rows of one table. A scan of the table
+   * key reads the same rows.
+   */
+  private static List<Mutation> getTableRowMutations(List<Mutation> tableMetadata,
+    byte[] tableKey) {
+    List<Mutation> tableRows = new ArrayList<>(tableMetadata.size());
+    for (Mutation m : tableMetadata) {
+      byte[] row = m.getRow();
+      if (
+        Bytes.equals(row, tableKey)
+          || (row.length > tableKey.length && Bytes.startsWith(row, tableKey)
+            && row[tableKey.length] == QueryConstants.SEPARATOR_BYTE)
+      ) {
+        tableRows.add(m);
+      }
+    }
+    return tableRows;
+  }
+
+  private void exportSchema(List<Mutation> tableMetadata, byte[] tableKey, long clientTimestamp,
+    int clientVersion, PTable oldTable) throws SQLException, IOException {
+    PTable newTable =
+      getTableFromMutations(tableMetadata, clientTimestamp, clientVersion, oldTable);
     PTable parentTable = null;
     // if this is a view, we need to get the columns from its parent table / view
     if (newTable != null && newTable.getType().equals(PTableType.VIEW)) {
