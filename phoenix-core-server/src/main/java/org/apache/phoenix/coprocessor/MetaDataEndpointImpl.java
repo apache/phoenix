@@ -658,6 +658,15 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
     failReadAfterCreateTableForTesting = fullTableName;
   }
 
+  /** Returns true one time for the table that a test names. */
+  private static boolean consumeFailReadAfterCreateTableForTesting(String fullTableName) {
+    if (!fullTableName.equals(failReadAfterCreateTableForTesting)) {
+      return false;
+    }
+    failReadAfterCreateTableForTesting = null;
+    return true;
+  }
+
   /**
    * Stores a reference to the coprocessor environment provided by the
    * {@link org.apache.hadoop.hbase.regionserver.RegionCoprocessorHost} from the region where this
@@ -3000,8 +3009,7 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
         PTable newTable = null;
         boolean failBuildForTesting = false;
         try {
-          if (fullTableName.equals(failReadAfterCreateTableForTesting)) {
-            failReadAfterCreateTableForTesting = null;
+          if (consumeFailReadAfterCreateTableForTesting(fullTableName)) {
             failBuildForTesting = failBuildAfterCreateTableForTesting;
             throw new IOException("Read failure injected for testing");
           }
@@ -3076,11 +3084,9 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
     List<Mutation> tableRows = new ArrayList<>(tableMetadata.size());
     for (Mutation m : tableMetadata) {
       byte[] row = m.getRow();
-      if (
-        Bytes.equals(row, tableKey)
-          || (row.length > tableKey.length && Bytes.startsWith(row, tableKey)
-            && row[tableKey.length] == QueryConstants.SEPARATOR_BYTE)
-      ) {
+      boolean childRow = row.length > tableKey.length && Bytes.startsWith(row, tableKey)
+        && row[tableKey.length] == QueryConstants.SEPARATOR_BYTE;
+      if (childRow || Bytes.equals(row, tableKey)) {
         tableRows.add(m);
       }
     }
