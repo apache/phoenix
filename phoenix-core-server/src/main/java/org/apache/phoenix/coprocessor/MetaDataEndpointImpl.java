@@ -622,6 +622,10 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
   }
 
   private static boolean failConcurrentMutateAddColumnOneTimeForTesting = false;
+  // A test names a table here to make the read after its create fail one time. The test can also
+  // make the build from mutations fail, so that the create returns without the table.
+  private static volatile String failReadAfterCreateTableForTesting;
+  private static volatile boolean failBuildAfterCreateTableForTesting;
   private static final String FORCE_INDEX_MUTATE_METADATA_AS_ATTRIB =
     String.valueOf(Integer.MAX_VALUE);
   private RegionCoprocessorEnvironment env;
@@ -646,6 +650,12 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
 
   public static void setFailConcurrentMutateAddColumnOneTimeForTesting(boolean fail) {
     failConcurrentMutateAddColumnOneTimeForTesting = fail;
+  }
+
+  public static void setFailReadAfterCreateTableForTesting(String fullTableName,
+    boolean failBuild) {
+    failBuildAfterCreateTableForTesting = failBuild;
+    failReadAfterCreateTableForTesting = fullTableName;
   }
 
   /**
@@ -2988,15 +2998,24 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
         // fails, return success without the table. The client then builds the table from its own
         // metadata.
         PTable newTable = null;
+        boolean failBuildForTesting = false;
         try {
+          if (fullTableName.equals(failReadAfterCreateTableForTesting)) {
+            failReadAfterCreateTableForTesting = null;
+            failBuildForTesting = failBuildAfterCreateTableForTesting;
+            throw new IOException("Read failure injected for testing");
+          }
           newTable = buildTable(tableKey, cacheKey, region, clientTimeStamp, clientVersion);
         } catch (IOException | SQLException e) {
           LOGGER.warn("Could not read {} {} after create, key {}; building it from mutations",
             tableType, fullTableName, Bytes.toStringBinary(tableKey), e);
           try {
+            if (failBuildForTesting) {
+              throw new IOException("Build failure injected for testing");
+            }
             newTable = getTableFromMutations(getTableRowMutations(tableMetadata, tableKey),
               clientTimeStamp, clientVersion, null);
-          } catch (Exception buildException) {
+          } catch (IOException | SQLException | RuntimeException buildException) {
             LOGGER.warn(
               "Could not build {} {} from mutations, key {}; returning success without it",
               tableType, fullTableName, Bytes.toStringBinary(tableKey), buildException);
