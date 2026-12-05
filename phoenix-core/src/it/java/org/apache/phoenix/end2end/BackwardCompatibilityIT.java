@@ -108,7 +108,7 @@ public class BackwardCompatibilityIT {
 
   @Parameters(name = "BackwardCompatibilityIT_compatibleClientVersion={0}")
   public static synchronized Collection<MavenCoordinates> data() throws Exception {
-    return computeClientVersions();
+    return computeClientVersions(0, 2);
   }
 
   @Before
