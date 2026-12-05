@@ -37,6 +37,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.hadoop.hbase.util.VersionInfo;
 import org.apache.phoenix.end2end.NeedsOwnMiniClusterTest;
@@ -582,8 +583,14 @@ public class HAConnectionWithMasterAndRPCRegistryIT {
    * Returns a Parallel Phoenix Connection
    * @return Parallel Phoenix Connection
    */
-  private Connection getParallelConnection() throws SQLException {
-    return DriverManager.getConnection(CLUSTERS.getJdbcHAUrl(), parallelClientProperties);
+  private Connection getParallelConnection() throws Exception {
+    ParallelPhoenixConnection conn = (ParallelPhoenixConnection) DriverManager
+      .getConnection(CLUSTERS.getJdbcHAUrl(), parallelClientProperties);
+    // The parallel connection returns when one cluster connects. Wait for both clusters, so that
+    // the cluster change acts on two open connections.
+    conn.futureConnection1.get(60, TimeUnit.SECONDS);
+    conn.futureConnection2.get(60, TimeUnit.SECONDS);
+    return conn;
   }
 
 }
