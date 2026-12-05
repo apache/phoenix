@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Licensed to the Apache Software Foundation (ASF) under one or more
+contributor license agreements.  See the NOTICE file distributed with
+this work for additional information regarding copyright ownership.
+The ASF licenses this file to You under the Apache License, Version 2.0
+(the "License"); you may not use this file except in compliance with
+the License.  You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<!--
+  MapReduce configuration for YARN daemons and job-submitting client roles.
+  Task sizing is read from the submitter's copy, so every role renders the same
+  values.
+
+  Container sizes are bounded at or below PX_YARN_MAX_ALLOC_MIB and
+  PX_NM_RESOURCE_MIB so each container fits on a single NodeManager; an AM and
+  a task share a NodeManager when their sum fits PX_NM_RESOURCE_MIB. Task heaps
+  are sized to four-fifths of their container limit and pass the JDK 11 module
+  options accepted by JDK 11, 17, and 21 so Phoenix and HBase classes load
+  regardless of submitter or NodeManager JDK version. Heaps, JVM options, and
+  classpath are derived in img_derive_for.
+-->
+<configuration>
+  <property>
+    <name>mapreduce.framework.name</name>
+    <value>yarn</value>
+  </property>
+  <property>
+    <name>mapreduce.jobhistory.address</name>
+    <value>jobhistory-0:${PX_PORT_JOBHISTORY_RPC}</value>
+  </property>
+  <property>
+    <name>mapreduce.jobhistory.webapp.address</name>
+    <value>jobhistory-0:${PX_PORT_JOBHISTORY_HTTP}</value>
+  </property>
+  <property>
+    <name>mapreduce.jobhistory.admin.address</name>
+    <value>jobhistory-0:${PX_PORT_JOBHISTORY_ADMIN}</value>
+  </property>
+  <property>
+    <!-- Bind all JobHistoryServer endpoints on all container interfaces. -->
+    <name>mapreduce.jobhistory.bind-host</name>
+    <value>${PX_BIND_HOST}</value>
+  </property>
+  <property>
+    <name>mapreduce.shuffle.port</name>
+    <value>${PX_RENDER_NODEMANAGER_SHUFFLE_PORT}</value>
+  </property>
+  <property>
+    <name>yarn.app.mapreduce.am.staging-dir</name>
+    <value>/tmp/hadoop-yarn/staging</value>
+  </property>
+  <property>
+    <name>yarn.app.mapreduce.am.env</name>
+    <value>HADOOP_MAPRED_HOME=${PX_HADOOP_HOME}</value>
+  </property>
+  <property>
+    <name>mapreduce.map.env</name>
+    <value>HADOOP_MAPRED_HOME=${PX_HADOOP_HOME}</value>
+  </property>
+  <property>
+    <name>mapreduce.reduce.env</name>
+    <value>HADOOP_MAPRED_HOME=${PX_HADOOP_HOME}</value>
+  </property>
+  <property>
+    <name>mapreduce.application.classpath</name>
+    <value>${PX_RENDER_MR_CLASSPATH}</value>
+  </property>
+  <property>
+    <name>yarn.app.mapreduce.am.resource.mb</name>
+    <value>${PX_MR_AM_MIB}</value>
+  </property>
+  <property>
+    <name>yarn.app.mapreduce.am.command-opts</name>
+    <value>-Xmx${PX_RENDER_MR_AM_HEAP_MIB}m ${PX_RENDER_MR_JAVA_OPTS}</value>
+  </property>
+  <property>
+    <name>mapreduce.map.memory.mb</name>
+    <value>${PX_MR_TASK_MIB}</value>
+  </property>
+  <property>
+    <name>mapreduce.reduce.memory.mb</name>
+    <value>${PX_MR_TASK_MIB}</value>
+  </property>
+  <property>
+    <name>mapreduce.map.java.opts</name>
+    <value>-Xmx${PX_RENDER_MR_TASK_HEAP_MIB}m ${PX_RENDER_MR_JAVA_OPTS}</value>
+  </property>
+  <property>
+    <name>mapreduce.reduce.java.opts</name>
+    <value>-Xmx${PX_RENDER_MR_TASK_HEAP_MIB}m ${PX_RENDER_MR_JAVA_OPTS}</value>
+  </property>
+</configuration>
