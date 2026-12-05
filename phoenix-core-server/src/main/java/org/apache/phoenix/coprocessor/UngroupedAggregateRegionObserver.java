@@ -56,8 +56,6 @@ import org.apache.hadoop.hbase.coprocessor.RegionCoprocessor;
 import org.apache.hadoop.hbase.coprocessor.RegionCoprocessorEnvironment;
 import org.apache.hadoop.hbase.coprocessor.RegionObserver;
 import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
-import org.apache.hadoop.hbase.ipc.RpcControllerFactory;
-import org.apache.hadoop.hbase.ipc.controller.InterRegionServerIndexRpcControllerFactory;
 import org.apache.hadoop.hbase.regionserver.InternalScanner;
 import org.apache.hadoop.hbase.regionserver.Region;
 import org.apache.hadoop.hbase.regionserver.RegionScanner;
@@ -165,10 +163,7 @@ public class UngroupedAggregateRegionObserver extends BaseScannerRegionObserver
   private boolean isRegionClosingOrSplitting = false;
   private static final Logger LOGGER =
     LoggerFactory.getLogger(UngroupedAggregateRegionObserver.class);
-  private Configuration upsertSelectConfig;
-  private Configuration compactionConfig;
-  private Configuration indexWriteConfig;
-  private ReadOnlyProps indexWriteProps;
+  private Configuration envConfig;
   private boolean isPhoenixTableTTLEnabled;
 
   @Override
@@ -179,31 +174,20 @@ public class UngroupedAggregateRegionObserver extends BaseScannerRegionObserver
   @Override
   public void start(CoprocessorEnvironment e) throws IOException {
     /*
-     * We need to create a copy of region's configuration since we don't want any side effect of
-     * setting the RpcControllerFactory.
+     * Each open region has an instance of this coprocessor. A full configuration copy is large.
+     * Thus we keep only a reference to the environment configuration. Compaction and index write
+     * failure handling make their copy when they start, and they do not keep it.
      */
-    upsertSelectConfig = PropertiesUtil.cloneConfig(e.getConfiguration());
-    /*
-     * Till PHOENIX-3995 is fixed, we need to use the InterRegionServerIndexRpcControllerFactory.
-     * Although this would cause remote RPCs to use index handlers on the destination region
-     * servers, it is better than using the regular priority handlers which could result in a
-     * deadlock.
-     */
-    upsertSelectConfig.setClass(RpcControllerFactory.CUSTOM_CONTROLLER_CONF_KEY,
-      InterRegionServerIndexRpcControllerFactory.class, RpcControllerFactory.class);
-
-    compactionConfig = ServerUtil.getCompactionConfig(e.getConfiguration());
-
-    // For retries of index write failures, use the same # of retries as the rebuilder
-    indexWriteConfig = PropertiesUtil.cloneConfig(e.getConfiguration());
-    indexWriteConfig.setInt(HConstants.HBASE_CLIENT_RETRIES_NUMBER,
-      e.getConfiguration().getInt(QueryServices.INDEX_REBUILD_RPC_RETRIES_COUNTER,
-        QueryServicesOptions.DEFAULT_INDEX_REBUILD_RPC_RETRIES_COUNTER));
-    indexWriteProps = new ReadOnlyProps(indexWriteConfig.iterator());
+    envConfig = e.getConfiguration();
   }
 
-  Configuration getUpsertSelectConfig() {
-    return upsertSelectConfig;
+  private Configuration getIndexWriteConfig() {
+    // For retries of index write failures, use the same # of retries as the rebuilder
+    Configuration indexWriteConfig = PropertiesUtil.cloneConfig(envConfig);
+    indexWriteConfig.setInt(HConstants.HBASE_CLIENT_RETRIES_NUMBER,
+      envConfig.getInt(QueryServices.INDEX_REBUILD_RPC_RETRIES_COUNTER,
+        QueryServicesOptions.DEFAULT_INDEX_REBUILD_RPC_RETRIES_COUNTER));
+    return indexWriteConfig;
   }
 
   void incrementScansReferenceCount() throws IOException {
@@ -557,10 +541,11 @@ public class UngroupedAggregateRegionObserver extends BaseScannerRegionObserver
         PhoenixKeyValueUtil.setTimestamp(mutation, serverTimestamp);
       }
       IndexWriteException iwe = PhoenixIndexFailurePolicyHelper.getIndexWriteException(inferredE);
+      Configuration indexWriteConfig = getIndexWriteConfig();
       try (PhoenixConnection conn =
         QueryUtil.getConnectionOnServer(indexWriteConfig).unwrap(PhoenixConnection.class)) {
         PhoenixIndexFailurePolicyHelper.doBatchWithRetries(mutateCommand, iwe, conn,
-          indexWriteProps);
+          new ReadOnlyProps(indexWriteConfig.iterator()));
       } catch (Exception e) {
         throw new DoNotRetryIOException(e);
       }
@@ -619,6 +604,7 @@ public class UngroupedAggregateRegionObserver extends BaseScannerRegionObserver
             MetaDataUtil.VIEW_INDEX_TABLE_PREFIX)
           : tableName.getNameAsString();
         PTable table = null;
+        Configuration compactionConfig = ServerUtil.getCompactionConfig(envConfig);
         try (PhoenixConnection conn =
           QueryUtil.getConnectionOnServer(compactionConfig).unwrap(PhoenixConnection.class)) {
           table = conn.getTableNoCache(fullTableName);
