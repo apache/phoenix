@@ -584,6 +584,10 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
   }
 
   private static boolean failConcurrentMutateAddColumnOneTimeForTesting = false;
+  // A test names a table here to make the read after its create fail one time. The test can also
+  // make the build from mutations fail, so that the create returns without the table.
+  private static volatile String failReadAfterCreateTableForTesting;
+  private static volatile boolean failBuildAfterCreateTableForTesting;
   private RegionCoprocessorEnvironment env;
 
   private PhoenixMetaDataCoprocessorHost phoenixAccessCoprocessorHost;
@@ -605,6 +609,21 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
 
   public static void setFailConcurrentMutateAddColumnOneTimeForTesting(boolean fail) {
     failConcurrentMutateAddColumnOneTimeForTesting = fail;
+  }
+
+  public static void setFailReadAfterCreateTableForTesting(String fullTableName,
+    boolean failBuild) {
+    failBuildAfterCreateTableForTesting = failBuild;
+    failReadAfterCreateTableForTesting = fullTableName;
+  }
+
+  /** Returns true one time for the table that a test names. */
+  private static boolean consumeFailReadAfterCreateTableForTesting(String fullTableName) {
+    if (!fullTableName.equals(failReadAfterCreateTableForTesting)) {
+      return false;
+    }
+    failReadAfterCreateTableForTesting = null;
+    return true;
   }
 
   /**
@@ -2680,7 +2699,36 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
         builder.setMutationTime(currentTimeStamp);
         // send the newly built table back because we generated the DDL timestamp server
         // side and the client doesn't have it.
-        PTable newTable = buildTable(tableKey, cacheKey, region, clientTimeStamp, clientVersion);
+        // The catalog rows are already committed here, so a failed read must not report a
+        // failure. If the read fails, for example because the region moves, build the table from
+        // the committed mutations. These mutations carry the server-side values that the client
+        // needs, such as the last DDL timestamp and the external schema id. For a base table this
+        // build needs no read. For a view or an index it still reads parent and link rows, so it
+        // can fail too. If that build also fails, return success without the table. The client
+        // then builds the table from its own metadata.
+        PTable newTable = null;
+        boolean failBuildForTesting = false;
+        try {
+          if (consumeFailReadAfterCreateTableForTesting(fullTableName)) {
+            failBuildForTesting = failBuildAfterCreateTableForTesting;
+            throw new IOException("Read failure injected for testing");
+          }
+          newTable = buildTable(tableKey, cacheKey, region, clientTimeStamp, clientVersion);
+        } catch (IOException | SQLException | RuntimeException e) {
+          LOGGER.warn("Could not read {} {} after create, key {}; building it from mutations",
+            tableType, fullTableName, Bytes.toStringBinary(tableKey), e);
+          try {
+            if (failBuildForTesting) {
+              throw new IOException("Build failure injected for testing");
+            }
+            newTable = getTableFromMutations(getTableRowMutations(tableMetadata, tableKey),
+              clientTimeStamp, clientVersion, null);
+          } catch (IOException | SQLException | RuntimeException buildException) {
+            LOGGER.warn(
+              "Could not build {} {} from mutations, key {}; returning success without it",
+              tableType, fullTableName, Bytes.toStringBinary(tableKey), buildException);
+          }
+        }
         if (newTable != null) {
           builder.setTable(PTableImpl.toProto(newTable));
         }
@@ -2709,8 +2757,12 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
     }
   }
 
-  private void exportSchema(List<Mutation> tableMetadata, byte[] tableKey, long clientTimestamp,
-    int clientVersion, PTable oldTable) throws SQLException, IOException {
+  /**
+   * Builds a PTable from the catalog mutations of a DDL operation. For a base table this needs no
+   * read from the region. For a view or an index the build still reads parent and link rows.
+   */
+  private PTable getTableFromMutations(List<Mutation> tableMetadata, long clientTimeStamp,
+    int clientVersion, PTable oldTable) throws IOException, SQLException {
     List<Cell> tableCellList = MetaDataUtil.getTableCellsFromMutations(tableMetadata);
 
     List<List<Cell>> allColumnsCellList =
@@ -2720,9 +2772,32 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
     for (List<Cell> columnCellList : allColumnsCellList) {
       Collections.sort(columnCellList, KeyValue.COMPARATOR);
     }
+    return getTableFromCells(tableCellList, allColumnsCellList, clientTimeStamp, clientVersion,
+      oldTable);
+  }
 
-    PTable newTable = getTableFromCells(tableCellList, allColumnsCellList, clientTimestamp,
-      clientVersion, oldTable);
+  /**
+   * Returns the mutations for the header, column and link rows of one table. A scan of the table
+   * key reads the same rows.
+   */
+  private static List<Mutation> getTableRowMutations(List<Mutation> tableMetadata,
+    byte[] tableKey) {
+    List<Mutation> tableRows = new ArrayList<>(tableMetadata.size());
+    for (Mutation m : tableMetadata) {
+      byte[] row = m.getRow();
+      boolean childRow = row.length > tableKey.length && Bytes.startsWith(row, tableKey)
+        && row[tableKey.length] == QueryConstants.SEPARATOR_BYTE;
+      if (childRow || Bytes.equals(row, tableKey)) {
+        tableRows.add(m);
+      }
+    }
+    return tableRows;
+  }
+
+  private void exportSchema(List<Mutation> tableMetadata, byte[] tableKey, long clientTimestamp,
+    int clientVersion, PTable oldTable) throws SQLException, IOException {
+    PTable newTable =
+      getTableFromMutations(tableMetadata, clientTimestamp, clientVersion, oldTable);
     PTable parentTable = null;
     // if this is a view, we need to get the columns from its parent table / view
     if (newTable != null && newTable.getType().equals(PTableType.VIEW)) {
