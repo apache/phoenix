@@ -608,9 +608,10 @@ public class PhoenixConnection
 
   /**
    * Returns the PTable as of the timestamp provided. This method can be used to fetch tenant
-   * specific PTable through a global connection. A null timestamp would result in the client side
-   * metadata cache being used (ie. in case table metadata is already present it'll be returned). To
-   * get the latest metadata use {@link #getTable(String, String)}
+   * specific PTable through a global connection. A null timestamp uses the client side metadata
+   * cache when the connection can see the cached PTable. A global connection cannot see tenant
+   * PTables in the cache, so it always fetches a tenant PTable from the server. To get the latest
+   * metadata use {@link #getTable(String, String)}
    * @throws NullPointerException     if conn or fullTableName is null
    * @throws IllegalArgumentException if timestamp is negative
    */
