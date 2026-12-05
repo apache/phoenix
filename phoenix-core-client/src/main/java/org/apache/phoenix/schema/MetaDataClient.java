@@ -1783,8 +1783,9 @@ public class MetaDataClient {
         // functional index column name. Otherwise the leading space would be baked into the
         // PColumn name and would later show up inside the double quotes of the case-sensitive
         // display name (e.g. PROJECT " JSON_VALUE(DOC,'$.type')").
-        // need to escape backslash as this expression will be re-parsed later
-        String expressionStr = StringUtil.escapeBackslash(buf.toString().trim());
+        // ParseNode.toSQL already escapes backslashes and quotes in string literals. Do not escape
+        // the text again.
+        String expressionStr = buf.toString().trim();
 
         ColumnName colName = null;
         ColumnRef colRef = expressionIndexCompiler.getColumnRef();

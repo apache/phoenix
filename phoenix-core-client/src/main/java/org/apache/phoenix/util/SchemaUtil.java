@@ -228,14 +228,19 @@ public class SchemaUtil {
   }
 
   /**
-   * Normalize a Literal. If literal is surrounded by single quotes, the quotes are trimmed, else
-   * full string is returned
+   * Normalize a Literal. A string literal gives its parsed value. Any other literal gives its SQL
+   * text, without the enclosing single quotes.
    * @param literal the parsed LiteralParseNode
    * @return the normalized literal string
    */
   public static String normalizeLiteral(LiteralParseNode literal) {
     if (literal == null) {
       return null;
+    }
+    // The SQL text of a string literal holds escape sequences. The parsed value does not. To get
+    // a value with a quote or a backslash, the SQL statement escapes that character.
+    if (literal.getValue() instanceof String) {
+      return (String) literal.getValue();
     }
     String literalString = literal.toString();
     if (isEnclosedInSingleQuotes(literalString)) {
