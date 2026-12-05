@@ -1006,6 +1006,11 @@ public class QueryParserTest {
     parseQuery("show tables in foo");
     parseQuery("show tables in foo like 'bar%'");
     parseQuery("show tables like 'bar%'");
+    for (String sql : new String[] { "show schemas like 'it''s\\_x'",
+      "show tables like 'it''s\\_x'", "show tables like 'a\\\\b'" }) {
+      BindableStatement stmt = new SQLParser(sql).parseStatement();
+      assertEquals(stmt, new SQLParser(stmt.toString()).parseStatement());
+    }
 
     // Expected failures.
     parseQueryThatShouldFail("show schemas like foo");
