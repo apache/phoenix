@@ -411,6 +411,10 @@ public class HighAvailabilityTestingUtility {
            */
           ((PhoenixConnection) conn).getQueryServices().clearCache();
         }
+        // Do not keep this connection's query services in the driver cache. A cached HBase
+        // connection can keep a stale master stub after a cluster restart. When the other cluster
+        // reuses that master port, later DDL goes to the wrong cluster.
+        PhoenixDriver.INSTANCE.invalidateCache(jdbcUrl, new Properties());
       }
       LOG.info("Created table {} on cluster pair {}", tableName, this);
     }
