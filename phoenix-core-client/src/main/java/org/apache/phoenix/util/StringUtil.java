@@ -358,15 +358,18 @@ public class StringUtil {
     }
   }
 
+  /**
+   * Escapes a string for use as the body of a Phoenix SQL string literal. The SQL lexer reads a
+   * backslash as the start of an escape sequence. It reads a doubled quote as one quote. This
+   * method doubles each backslash and each single quote. The parser then reads the quoted result
+   * back as the original string.
+   */
   public static String escapeStringConstant(String pattern) {
-    // commons-lang3 dropped StringEscapeUtils.escapeSql because it was
-    // extremely naive in its implementation. Copying that implementation
-    // here as a stop-gap.
-    // https://stackoverflow.com/questions/32096614/migrating-stringescapeutils-escapesql-from-commons-lang
     if (pattern == null) {
       return null;
     }
-    return org.apache.commons.lang3.StringUtils.replace(pattern, "'", "''");
+    String escaped = org.apache.commons.lang3.StringUtils.replace(pattern, "\\", "\\\\");
+    return org.apache.commons.lang3.StringUtils.replace(escaped, "'", "''");
   }
 
   public static String escapeBackslash(String input) {

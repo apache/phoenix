@@ -20,7 +20,9 @@ package org.apache.phoenix.util;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 
+import org.apache.phoenix.parse.SQLParser;
 import org.apache.phoenix.schema.SortOrder;
+import org.apache.phoenix.schema.types.PVarchar;
 import org.junit.Test;
 
 public class StringUtilTest {
@@ -79,6 +81,16 @@ public class StringUtilTest {
       ret = StringUtil.calculateUTF8Offset(bytes, offset, length, SortOrder.ASC, i);
       assertEquals("i=" + i, tmp.getBytes().length, ret);
       tmp = tmp + data.charAt(i + data.length());
+    }
+  }
+
+  @Test
+  public void testEscapeStringConstantRoundTrip() throws Exception {
+    String[] values = { "a\\b", "\\", "a\\", "\\\\", "it's", "\\'", "''", "a\\nb", "a\\_b\\%",
+      "x\\\"y", "line\nbreak", "a\\Nb", "end'" };
+    for (String value : values) {
+      String literal = PVarchar.INSTANCE.toStringLiteral(value, null);
+      assertEquals(literal, value, new SQLParser(literal).parseLiteral().getValue());
     }
   }
 }
