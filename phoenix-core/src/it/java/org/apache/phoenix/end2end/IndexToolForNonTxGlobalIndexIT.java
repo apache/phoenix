@@ -1342,9 +1342,13 @@ public class IndexToolForNonTxGlobalIndexIT extends BaseTest {
       conn.createStatement().execute("UPSERT INTO " + fullDataTableName + " VALUES('a','aa')");
       conn.createStatement().execute("UPSERT INTO " + fullDataTableName + " VALUES('b','bb')");
       conn.commit();
+      // The table has no index yet, so the server does not keep batch timestamps apart.
+      // Each commit must use a new millisecond. Otherwise a delete masks the earlier put.
+      Thread.sleep(1);
       conn.createStatement().execute("DELETE FROM " + fullDataTableName + " WHERE k = 'a'");
       conn.createStatement().execute("DELETE FROM " + fullDataTableName + " WHERE k = 'b'");
       conn.commit();
+      Thread.sleep(1);
       conn.createStatement().execute("UPSERT INTO " + fullDataTableName + " VALUES('a','aaa')");
       conn.createStatement().execute("UPSERT INTO " + fullDataTableName + " VALUES('b','bbb')");
       conn.createStatement().execute("DELETE FROM " + fullDataTableName + " WHERE k = 'c'");
