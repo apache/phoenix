@@ -588,6 +588,13 @@ public abstract class BaseTest {
     conf.setInt(HConstants.HBASE_CLIENT_RETRIES_NUMBER, 2);
     conf.setInt(NUM_CONCURRENT_INDEX_WRITER_THREADS_CONF_KEY, 1);
     conf.setInt(GLOBAL_INDEX_ROW_AGE_THRESHOLD_TO_DELETE_MS_ATTRIB, 0);
+    // The scheduled self-healing task is off by default, so it does not race the tests. A test
+    // class turns it on with a finite initial delay. The fixed task interval above replaces any
+    // interval that a class sets.
+    if (conf.get(QueryServices.TASK_HANDLING_INITIAL_DELAY_MS_ATTRIB) == null) {
+      conf.setLong(QueryServices.TASK_HANDLING_INITIAL_DELAY_MS_ATTRIB, Long.MAX_VALUE);
+    }
+
     // This results in processing one row at a time in each next operation of the aggregate region
     // scanner, i.e., one row pages. In other words, 0ms page allows only one row to be processed
     // within one page; 0ms page is equivalent to one-row page
