@@ -1628,6 +1628,9 @@
                 <reuseForks>true</reuseForks>
                 <skip>${skipParallelStatsDisabledTests}</skip>
                 <groups>org.apache.phoenix.end2end.ParallelStatsDisabledTest</groups>
+                <!-- Some NeedsOwnMiniClusterTest classes extend a class in this group.
+                     They must run only in their own group. -->
+                <excludedGroups>org.apache.phoenix.end2end.NeedsOwnMiniClusterTest</excludedGroups>
               </configuration>
             </execution>
             <execution>
