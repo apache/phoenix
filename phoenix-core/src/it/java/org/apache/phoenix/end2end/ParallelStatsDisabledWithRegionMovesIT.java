@@ -58,6 +58,7 @@ import org.apache.phoenix.util.QueryBuilder;
 import org.apache.phoenix.util.QueryUtil;
 import org.apache.phoenix.util.ReadOnlyProps;
 import org.junit.AfterClass;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -118,6 +119,19 @@ public abstract class ParallelStatsDisabledWithRegionMovesIT extends BaseTest {
     props.put(QueryServices.PHOENIX_POST_DUMMY_PROCESS,
       TestScanningResultPostDummyResultCaller.class.getName());
     setUpTestDriver(new ReadOnlyProps(props.entrySet().iterator()));
+    // Turn the balancer off before any parameter setup creates tables.
+    getUtility().getAdmin().balancerSwitch(false, true);
+  }
+
+  /**
+   * The tests move regions on their own schedule. Balancer moves can drop admin compaction requests
+   * and can move SYSTEM.CATALOG during DDL. Thus the balancer stays off. The class setup turns it
+   * off first. This method is not static and has a distinct name, so subclasses that hide doSetup
+   * also use it.
+   */
+  @Before
+  public void disableBalancer() throws Exception {
+    getUtility().getAdmin().balancerSwitch(false, true);
   }
 
   @AfterClass
