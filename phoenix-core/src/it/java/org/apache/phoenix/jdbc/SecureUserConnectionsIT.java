@@ -69,6 +69,7 @@ public class SecureUserConnectionsIT {
   private static final int NUM_USERS = 3;
   private static final Properties EMPTY_PROPERTIES = new Properties();
   private static final String BASE_URL = PhoenixRuntime.JDBC_PROTOCOL + ":localhost:2181";
+  private static final String PERMISSIVE_AUTH_TO_LOCAL = "RULE:[1:$1] RULE:[2:$1] DEFAULT";
 
   private static MiniKdc KDC;
 
@@ -103,17 +104,13 @@ public class SecureUserConnectionsIT {
     conf.setBoolean(User.HBASE_SECURITY_AUTHORIZATION_CONF_KEY, true);
     conf.set(HConstants.CLIENT_CONNECTION_REGISTRY_IMPL_CONF_KEY,
       ZKConnectionInfo.ZK_REGISTRY_NAME);
-    // Install permissive auth_to_local rules so that this test can run on a developer
-    // workstation that has an active Kerberos TGT for an unrelated realm. Without this,
-    // ConnectionInfo.create -> User.getCurrent -> UGI.getLoginUser will commit the OS-level
-    // Kerberos principal through HadoopLoginModule, and KerberosName.getShortName will throw
-    // NoMatchingRule because the test's default realm ("EXAMPLE.COM", set by
-    // updateDefaultRealm) does not match the developer's real-world principal.
-    conf.set("hadoop.security.auth_to_local", "RULE:[1:$1] RULE:[2:$1] DEFAULT");
+    // A developer host can hold a Kerberos ticket for another realm. Permissive rules map
+    // any principal to its first component, so the test runs on that host.
+    conf.set(CommonConfigurationKeys.HADOOP_SECURITY_AUTH_TO_LOCAL, PERMISSIVE_AUTH_TO_LOCAL);
     UserGroupInformation.setConfiguration(conf);
-    // Belt-and-suspenders: KerberosName caches its rules statically across tests, so make
-    // sure our permissive rules are the ones in effect.
-    KerberosName.setRules("RULE:[1:$1] RULE:[2:$1] DEFAULT");
+    // Set the rules directly. This makes them independent of how each supported Hadoop
+    // version initializes UGI.
+    KerberosName.setRules(PERMISSIVE_AUTH_TO_LOCAL);
 
     // Clear the cached singletons so we can inject our own.
     InstanceResolver.clearSingletons();
