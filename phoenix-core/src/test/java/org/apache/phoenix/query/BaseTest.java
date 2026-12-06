@@ -623,6 +623,9 @@ public abstract class BaseTest {
     conf.set(IndexManagementUtil.WAL_EDIT_CODEC_CLASS_KEY,
       "org.apache.hadoop.hbase.regionserver.wal.IndexedWALEditCodec");
 
+    // The scheduled self-healing task is off by default, so it does not race the tests. A test
+    // class turns it on with a finite initial delay. The fixed task interval above replaces any
+    // interval that a class sets.
     if (conf.get(QueryServices.TASK_HANDLING_INITIAL_DELAY_MS_ATTRIB) == null) {
       conf.setLong(QueryServices.TASK_HANDLING_INITIAL_DELAY_MS_ATTRIB, Long.MAX_VALUE);
     }
