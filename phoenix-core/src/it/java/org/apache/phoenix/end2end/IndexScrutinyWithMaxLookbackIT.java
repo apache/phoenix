@@ -99,10 +99,9 @@ public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
   }
 
   /**
-   * An in-place update of a covered (non-key) index column does not change the index row key, so
-   * the index row is never removed. The update merely adds a newer version of the covered column to
-   * the same index row. When such a row is scrutinized at an SCN that predates the update, the
-   * matching pre-update index version is still present, and the row must be counted as VALID.
+   * An update of a covered column does not change the index row key. The update adds a newer
+   * version to the same index row. Scrutiny at an SCN that excludes the update must count the row
+   * as VALID.
    */
   @Test
   public void testScrutinyOnUpdatedRowsWithinMaxLookbackAreValid() throws Exception {
@@ -115,7 +114,7 @@ public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
   }
 
   /**
-   * View-index counterpart of {@link #testScrutinyOnUpdatedRowsWithinMaxLookbackAreValid}.
+   * This test applies the same check to an index on a view.
    */
   @Test
   public void testScrutinyOnUpdatedViewIndexRowsWithinMaxLookbackAreValid() throws Exception {
@@ -198,10 +197,11 @@ public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
   }
 
   /**
-   * Inserts two rows, performs an in-place update of the covered column of one row, then
-   * scrutinizes at an SCN captured just before the update, after advancing the clock so the
-   * original inserts are older than the max lookback age. Both rows must be reported VALID with no
-   * beyond-max-lookback or invalid rows.
+   * Inserts two rows, updates a covered column of one row, and runs scrutiny. The update gets the
+   * scrutiny timestamp. The scan at that SCN excludes the update, because the upper bound is
+   * exclusive. The initial inserts become older than the max lookback window. Max-lookback-aware
+   * compaction keeps the index version that is visible at the lower edge of the window. Thus
+   * scrutiny must report both rows as VALID.
    */
   private void upsertDataAndScrutinize(String tableName, String tableFullName,
     ManualEnvironmentEdge testClock) throws Exception {
@@ -216,13 +216,10 @@ public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
       // for the initial inserts
       testClock.incrementValue(MAX_LOOKBACK / 2 * 1000);
       scrutinyTs = EnvironmentEdgeManager.currentTimeMillis();
-      // Update the covered column of row 1. Because scrutinyTs is captured before this update, the
-      // data table reports the pre-update value at scrutinyTs, and the matching pre-update index
-      // version is retained by max-lookback-aware compaction (see method javadoc).
+      // The update gets the scrutiny timestamp, so the scan at that SCN does not see it.
       updateIndexRows(conn);
-      // Advance the clock so the initial inserts are older than max lookback, while keeping
-      // scrutinyTs itself within the max lookback window so IndexScrutinyTool will run (it
-      // rejects scanning at an SCN older than max lookback).
+      // Make the initial inserts older than max lookback. The scrutiny SCN stays inside the
+      // window, because the tool rejects an SCN outside it.
       testClock.incrementValue(MAX_LOOKBACK / 2 * 1000);
       List<Job> completedJobs = runScrutiny(schema, tableName, indexTableName, scrutinyTs);
       Job job = completedJobs.get(0);
