@@ -627,9 +627,10 @@ public class PhoenixTableLevelMetricsIT extends BaseTest {
       rs = stmt.executeQuery(String.format(POINT_LOOKUP_SELECT_QUERY, tableName));
       assertSelectQueryTableMetrics(tableName, true, 0, 0, 1, 0, 0, false, 0, 0, rs);
 
-      // Delay the RS scanner by a value greater than the query timeout
+      // Delay the RS scanner well past the query timeout. The client then always times out
+      // first, also when the waiting thread wakes up late.
       DelayedOrFailingRegionServer.setDelayEnabled(true);
-      DelayedOrFailingRegionServer.setDelayScan(queryTimeout * 1000 + 1); // ms
+      DelayedOrFailingRegionServer.setDelayScan(queryTimeout * 1000 + 5000); // ms
       try {
         rs.next();
         fail();
