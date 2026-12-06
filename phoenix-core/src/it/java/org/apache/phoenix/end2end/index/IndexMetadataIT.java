@@ -767,6 +767,10 @@ public class IndexMetadataIT extends ParallelStatsDisabledIT {
       assertEquals(testTable, rs.getString(TABLE_NAME));
       assertFalse(rs.next());
 
+      // The scheduled self-healing task is off by default in tests. The test runs the task once
+      // to start the rebuild job.
+      TestUtil.runSelfHealingTaskOnce();
+
       TestUtil.waitForIndexState(conn, indexName, PIndexState.ACTIVE);
 
       // Check task status
