@@ -358,7 +358,8 @@ public class PDecimal extends PRealNumber<BigDecimal> {
     if (ptr.getLength() == 0) {
       return;
     }
-    if (scale == null) {
+    // Only a DECIMAL source can skip the rescale, so only a DECIMAL source needs its scale.
+    if (scale == null && this == actualType) {
       if (object != null) {
         BigDecimal v = (BigDecimal) object;
         scale = v.scale();
@@ -373,11 +374,12 @@ public class PDecimal extends PRealNumber<BigDecimal> {
       return;
     } else {
       BigDecimal decimal;
-      // Rescale is necessary. Decode in the actual sort order and encode in the expected one.
+      // Rescale is necessary. Decode with the actual type and sort order, and encode in the
+      // expected sort order.
       if (object != null) { // value object is passed in.
         decimal = (BigDecimal) toObject(object, actualType);
       } else { // only value bytes is passed in, need to convert to object first.
-        decimal = (BigDecimal) toObject(ptr, actualModifier);
+        decimal = (BigDecimal) toObject(ptr, actualType, actualModifier);
       }
       decimal = decimal.setScale(desiredScale, BigDecimal.ROUND_DOWN);
       ptr.set(toBytes(decimal, expectedModifier));

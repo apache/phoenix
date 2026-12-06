@@ -28,6 +28,9 @@ import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.phoenix.expression.function.ArrayAppendFunction;
 import org.apache.phoenix.schema.SortOrder;
 import org.apache.phoenix.schema.types.*;
+import org.apache.phoenix.schema.types.PDecimal;
+import org.apache.phoenix.schema.types.PInteger;
+import org.apache.phoenix.schema.types.PLong;
 import org.junit.Test;
 
 import org.apache.phoenix.thirdparty.com.google.common.collect.Lists;
@@ -441,5 +444,18 @@ public class ArrayAppendFunctionTest {
     byte[] expected = new byte[] { -98, -1, 0, -2, -100, -1, -101, -1, -1, -1, -128, 1, -128, 3,
       -128, 3, -128, 5, -128, 7, 0, 0, 0, 10, 0, 0, 0, 5, 1 };
     assertArrayEquals(expected, ptr.get());
+  }
+
+  @Test
+  public void testArrayAppendFunctionIntegerToScaledDecimalArray() throws Exception {
+    PDataType baseType = PDecimal.INSTANCE;
+    PDataType arrayType = PDataType.fromTypeId(baseType.getSqlType() + PDataType.ARRAY_TYPE_BASE);
+    PhoenixArray arr = new PhoenixArray(baseType, new Object[] { BigDecimal.valueOf(1.25) });
+    PhoenixArray expected =
+      new PhoenixArray(baseType, new Object[] { BigDecimal.valueOf(1.25), BigDecimal.valueOf(5) });
+    test(arr, 5, arrayType, 10, 2, PInteger.INSTANCE, null, null, expected, SortOrder.ASC,
+      SortOrder.ASC);
+    test(arr, 5L, arrayType, 10, 2, PLong.INSTANCE, null, null, expected, SortOrder.ASC,
+      SortOrder.DESC);
   }
 }

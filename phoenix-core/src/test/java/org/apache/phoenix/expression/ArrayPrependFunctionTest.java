@@ -28,6 +28,8 @@ import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.phoenix.expression.function.ArrayPrependFunction;
 import org.apache.phoenix.schema.SortOrder;
 import org.apache.phoenix.schema.types.*;
+import org.apache.phoenix.schema.types.PDecimal;
+import org.apache.phoenix.schema.types.PLong;
 import org.junit.Test;
 
 import org.apache.phoenix.thirdparty.com.google.common.collect.Lists;
@@ -666,5 +668,16 @@ public class ArrayPrependFunctionTest {
     byte[] expected = new byte[] { -101, -1, -98, -1, 0, -2, -100, -1, -1, -1, -128, 1, -128, 3,
       -128, 5, -128, 5, -128, 7, 0, 0, 0, 10, 0, 0, 0, 5, 1 };
     assertArrayEquals(expected, ptr.get());
+  }
+
+  @Test
+  public void testArrayPrependFunctionLongToScaledDecimalArray() throws Exception {
+    PDataType baseType = PDecimal.INSTANCE;
+    PDataType arrayType = PDataType.fromTypeId(baseType.getSqlType() + PDataType.ARRAY_TYPE_BASE);
+    PhoenixArray arr = new PhoenixArray(baseType, new Object[] { BigDecimal.valueOf(1.25) });
+    PhoenixArray expected =
+      new PhoenixArray(baseType, new Object[] { BigDecimal.valueOf(-3), BigDecimal.valueOf(1.25) });
+    test(arr, -3L, arrayType, 10, 2, PLong.INSTANCE, null, null, expected, SortOrder.ASC,
+      SortOrder.ASC);
   }
 }

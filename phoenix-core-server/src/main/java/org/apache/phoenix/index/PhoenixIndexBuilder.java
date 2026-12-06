@@ -59,6 +59,8 @@ import org.apache.phoenix.schema.PRow;
 import org.apache.phoenix.schema.PTable;
 import org.apache.phoenix.schema.PTableImpl;
 import org.apache.phoenix.schema.tuple.MultiKeyValueTuple;
+import org.apache.phoenix.schema.types.PDataType;
+import org.apache.phoenix.schema.types.PDecimal;
 import org.apache.phoenix.util.ByteUtil;
 
 import org.apache.phoenix.thirdparty.com.google.common.collect.Lists;
@@ -228,10 +230,14 @@ public class PhoenixIndexBuilder extends NonTxIndexBuilder {
           expression.evaluate(tuple, ptr);
           PColumn column = table.getColumns().get(i + adjust);
           Object value = expression.getDataType().toObject(ptr, column.getSortOrder());
-          // We are guaranteed that the two column will have the
-          // same type.
+          // A DECIMAL column can get a value of another numeric type, for example INTEGER. The
+          // size check must then read the value with the type of the value. Other column types
+          // keep the column type for the check.
+          PDataType sizeCheckType = column.getDataType() == PDecimal.INSTANCE
+            ? expression.getDataType()
+            : column.getDataType();
           if (
-            !column.getDataType().isSizeCompatible(ptr, value, column.getDataType(),
+            !column.getDataType().isSizeCompatible(ptr, value, sizeCheckType,
               expression.getSortOrder(), expression.getMaxLength(), expression.getScale(),
               column.getMaxLength(), column.getScale())
           ) {

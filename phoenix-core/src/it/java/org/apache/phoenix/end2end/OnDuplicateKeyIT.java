@@ -24,6 +24,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.Date;
 import java.sql.DriverManager;
@@ -984,6 +985,33 @@ public class OnDuplicateKeyIT extends ParallelStatsDisabledIT {
       Result result = resultScanner.next();
       return result.getColumnLatestCell(QueryConstants.DEFAULT_COLUMN_FAMILY_BYTES, cq)
         .getTimestamp();
+    }
+  }
+
+  @Test
+  public void testUpdateScaledDecimalColumnFromOtherNumericTypes() throws Exception {
+    Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
+    String tableName = generateUniqueName();
+    try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
+      conn.createStatement().execute("create table " + tableName
+        + "(pk varchar primary key, counter1 decimal(10,2), counter2 integer)");
+      createIndex(conn, tableName);
+      conn.createStatement().execute("UPSERT INTO " + tableName + " VALUES('a', 1.25, 3)");
+      conn.commit();
+      String[][] updates = { { "counter2", "3" }, { "counter2 - 10", "-7" },
+        { "CAST(counter2 AS DOUBLE) / 4", "0.75" } };
+      for (String[] update : updates) {
+        conn.createStatement().execute("UPSERT INTO " + tableName
+          + " VALUES('a', 0, 0) ON DUPLICATE KEY UPDATE counter1 = " + update[0]);
+        conn.commit();
+        ResultSet rs = conn.createStatement().executeQuery(
+          "SELECT pk, counter1, counter2 FROM " + tableName + " WHERE counter1 > -100");
+        assertTrue(rs.next());
+        assertEquals("a", rs.getString(1));
+        assertEquals(update[0], 0, new BigDecimal(update[1]).compareTo(rs.getBigDecimal(2)));
+        assertEquals(3, rs.getInt(3));
+        assertFalse(rs.next());
+      }
     }
   }
 }

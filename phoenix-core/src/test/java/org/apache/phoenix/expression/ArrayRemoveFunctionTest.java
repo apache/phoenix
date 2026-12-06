@@ -283,4 +283,14 @@ public class ArrayRemoveFunctionTest {
       null, null, baseType, 1, null, expected, SortOrder.ASC, SortOrder.DESC);
   }
 
+  @Test
+  public void testArrayRemoveFunctionIntegerFromScaledDecimalArray() throws Exception {
+    PDataType baseType = PDecimal.INSTANCE;
+    PDataType arrayType = PDataType.fromTypeId(baseType.getSqlType() + PDataType.ARRAY_TYPE_BASE);
+    PhoenixArray arr =
+      new PhoenixArray(baseType, new Object[] { BigDecimal.valueOf(1.25), BigDecimal.valueOf(5) });
+    PhoenixArray expected = new PhoenixArray(baseType, new Object[] { BigDecimal.valueOf(1.25) });
+    test(arr, 5, arrayType, 10, 2, PInteger.INSTANCE, null, null, expected, SortOrder.ASC,
+      SortOrder.ASC);
+  }
 }

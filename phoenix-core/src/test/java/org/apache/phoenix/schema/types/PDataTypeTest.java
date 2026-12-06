@@ -2030,4 +2030,32 @@ public class PDataTypeTest {
     assertArrayEquals(PVarbinaryEncoded.INSTANCE.toBytes(value), ptr.copyBytes());
   }
 
+  @Test
+  public void testDecimalRescaleFromOtherNumericTypes() {
+    // A DECIMAL(10,2) target gets the bytes or the object of another numeric type.
+    Object[][] cases = { { PInteger.INSTANCE, 5, new BigDecimal("5") },
+      { PLong.INSTANCE, -3L, new BigDecimal("-3") },
+      { PSmallint.INSTANCE, (short) 300, new BigDecimal("300") },
+      { PTinyint.INSTANCE, (byte) 7, new BigDecimal("7") },
+      { PDouble.INSTANCE, 1.5d, new BigDecimal("1.5") },
+      { PFloat.INSTANCE, 200.25f, new BigDecimal("200.25") } };
+    for (Object[] c : cases) {
+      PDataType type = (PDataType) c[0];
+      for (SortOrder actual : SortOrder.values()) {
+        for (SortOrder expected : SortOrder.values()) {
+          for (Integer scale : new Integer[] { null, 0 }) {
+            for (boolean passObject : new boolean[] { false, true }) {
+              ImmutableBytesWritable ptr = new ImmutableBytesWritable(type.toBytes(c[1], actual));
+              PDecimal.INSTANCE.coerceBytes(ptr, passObject ? c[1] : null, type, null, scale,
+                actual, 10, 2, expected);
+              BigDecimal result =
+                (BigDecimal) PDecimal.INSTANCE.toObject(ptr, PDecimal.INSTANCE, expected);
+              assertEquals(type + " " + actual + " to " + expected + " scale " + scale + " object "
+                + passObject, 0, ((BigDecimal) c[2]).compareTo(result));
+            }
+          }
+        }
+      }
+    }
+  }
 }

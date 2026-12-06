@@ -930,4 +930,24 @@ public class DefaultColumnValueIT extends ParallelStatsDisabledIT {
     assertTrue(rs.next());
     assertEquals("ABCD", rs.getString(1));
   }
+
+  @Test
+  public void testDefaultIntegerForScaledDecimalPrimaryKey() throws Exception {
+    String table = generateUniqueName();
+    String ddl = "CREATE TABLE " + table + " (pk1 VARCHAR NOT NULL, "
+      + "pk2 DECIMAL(10,2) NOT NULL DEFAULT 5, pk3 DECIMAL(10,2) NOT NULL DEFAULT -3, "
+      + "v VARCHAR CONSTRAINT NAME_PK PRIMARY KEY (pk1, pk2, pk3 DESC))";
+    try (Connection conn = DriverManager.getConnection(getUrl())) {
+      conn.createStatement().execute(ddl);
+      conn.createStatement().execute("UPSERT INTO " + table + " (pk1, v) VALUES ('a', 'x')");
+      conn.commit();
+      ResultSet rs = conn.createStatement().executeQuery(
+        "SELECT pk2, pk3, v FROM " + table + " WHERE pk1 = 'a' AND pk2 = 5 AND pk3 = -3");
+      assertTrue(rs.next());
+      assertEquals(0, new BigDecimal("5").compareTo(rs.getBigDecimal(1)));
+      assertEquals(0, new BigDecimal("-3").compareTo(rs.getBigDecimal(2)));
+      assertEquals("x", rs.getString(3));
+      assertFalse(rs.next());
+    }
+  }
 }
