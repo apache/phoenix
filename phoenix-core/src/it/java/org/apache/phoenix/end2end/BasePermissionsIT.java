@@ -1197,12 +1197,14 @@ public abstract class BasePermissionsIT extends BaseTest {
   public void testReadPermsOnTableIndexAndView() throws Exception {
     grantSystemTableAccess(superUser1, regularUser1, regularUser2, unprivilegedUser);
 
-    // Create new schema and grant CREATE permissions to a user
+    // Create new schema and grant READ, WRITE and CREATE permissions to a user.
+    // The owner grant on a new table reaches the region servers asynchronously.
+    // The schema grant lets the creator use the new table before the owner grant arrives.
     if (isNamespaceMapped) {
       verifyAllowed(createSchema(schemaName), superUser1);
-      verifyAllowed(grantPermissions("C", regularUser1, schemaName, true), superUser1);
+      verifyAllowed(grantPermissions("RWC", regularUser1, schemaName, true), superUser1);
     } else {
-      verifyAllowed(grantPermissions("C", regularUser1,
+      verifyAllowed(grantPermissions("RWC", regularUser1,
         surroundWithDoubleQuotes(SchemaUtil.SCHEMA_FOR_DEFAULT_NAMESPACE), true), superUser1);
     }
 
@@ -1268,12 +1270,14 @@ public abstract class BasePermissionsIT extends BaseTest {
     schemaName = "\"" + schemaName.toLowerCase() + "\"";
     fullTableName = schemaName + "." + tableName;
 
-    // Create new schema and grant CREATE permissions to a user
+    // Create new schema and grant READ, WRITE and CREATE permissions to a user.
+    // The owner grant on a new table reaches the region servers asynchronously.
+    // The schema grant lets the creator use the new table before the owner grant arrives.
     if (isNamespaceMapped) {
       verifyAllowed(createSchema(schemaName), superUser1);
-      verifyAllowed(grantPermissions("C", regularUser1, schemaName, true), superUser1);
+      verifyAllowed(grantPermissions("RWC", regularUser1, schemaName, true), superUser1);
     } else {
-      verifyAllowed(grantPermissions("C", regularUser1,
+      verifyAllowed(grantPermissions("RWC", regularUser1,
         surroundWithDoubleQuotes(SchemaUtil.SCHEMA_FOR_DEFAULT_NAMESPACE), true), superUser1);
     }
 
