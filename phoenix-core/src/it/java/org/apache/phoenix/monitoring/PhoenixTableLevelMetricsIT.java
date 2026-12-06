@@ -23,8 +23,6 @@ import static org.apache.phoenix.exception.SQLExceptionCode.OPERATION_TIMED_OUT;
 import static org.apache.phoenix.hbase.index.IndexRegionObserver.PHOENIX_INDEX_CDC_CONSUMER_ENABLED;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.SYSTEM_CATALOG_NAME;
 import static org.apache.phoenix.monitoring.GlobalClientMetrics.GLOBAL_MUTATION_BYTES;
-import static org.apache.phoenix.monitoring.GlobalClientMetrics.GLOBAL_QUERY_TIME;
-import static org.apache.phoenix.monitoring.GlobalClientMetrics.GLOBAL_SCAN_BYTES;
 import static org.apache.phoenix.monitoring.MetricType.ATOMIC_UPSERT_COMMIT_TIME;
 import static org.apache.phoenix.monitoring.MetricType.ATOMIC_UPSERT_SQL_COUNTER;
 import static org.apache.phoenix.monitoring.MetricType.DELETE_AGGREGATE_FAILURE_SQL_COUNTER;
@@ -1540,7 +1538,7 @@ public class PhoenixTableLevelMetricsIT extends BaseTest {
       resultSet.close();
     } // conn close will close the rs at which point we will increment the scan_bytes counter
 
-    // Verify that value from histogram is equal to metric from global metrics.
+    // Verify that value from histogram is equal to metric from table level metrics.
     LatencyHistogram ltHisto = TableMetricsManager.getQueryLatencyHistogramForTable(tableName);
     SizeHistogram szHisto = TableMetricsManager.getQuerySizeHistogramForTable(tableName);
 
@@ -1579,7 +1577,7 @@ public class PhoenixTableLevelMetricsIT extends BaseTest {
     SizeHistogram sizeHistogram = TableMetricsManager.getRangeScanSizeHistogramForTable(tableName);
     Assert.assertEquals(1, sizeHistogram.getHistogram().getTotalCount());
 
-    // Verify that value from histogram is equal to metric from global metrics.
+    // Verify that value from histogram is equal to metric from table level metrics.
     assertHistogramMetricsForQueries(tableName, ltHistogram, sizeHistogram, 1, 1);
   }
 
@@ -1589,15 +1587,16 @@ public class PhoenixTableLevelMetricsIT extends BaseTest {
     Assert.assertEquals(ltCount, ltHistogram.getHistogram().getTotalCount());
     Assert.assertEquals(szCount, sizeHistogram.getHistogram().getTotalCount());
 
-    // Get latency metrics from table level metrics
-    Long queryTime = GLOBAL_QUERY_TIME.getMetric().getValue();
+    // Get latency and scan bytes from table level metrics. Do not use the global metrics. They also
+    // count queries from other connections in this JVM, such as server-side task queries.
+    long queryTime = getMetricFromTableMetrics(tableName, MetricType.SELECT_SQL_QUERY_TIME);
     long rsNextTime = getMetricFromTableMetrics(tableName, MetricType.RESULT_SET_TIME_MS);
     // Latency for queries is sum of time spent in executeQuery phase and rs.next phase.
     long totalLatency = queryTime + rsNextTime;
     long maxLtValue = ltHistogram.getHistogram().getMaxValue();
     Assert.assertTrue(ltHistogram.getHistogram().valuesAreEquivalent(totalLatency, maxLtValue));
 
-    Long scanBytes = GLOBAL_SCAN_BYTES.getMetric().getValue();
+    long scanBytes = getMetricFromTableMetrics(tableName, MetricType.SCAN_BYTES);
     long maxSzValue = sizeHistogram.getHistogram().getMaxValue();
     Assert.assertTrue(sizeHistogram.getHistogram().valuesAreEquivalent(scanBytes, maxSzValue));
   }
