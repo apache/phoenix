@@ -278,7 +278,7 @@ public class HighAvailabilityGroup {
     }
     HAURLInfo haurlInfo = new HAURLInfo(name, principal, additionalJDBCParams);
     HAGroupInfo info = getHAGroupInfo(url, properties);
-    // Multiple threads can concurrently call this code path with the same HAGroupInfo.
+    // Many threads can add to the same set for one HA group. The set must be thread-safe.
     URLS.computeIfAbsent(info, haGroupInfo -> ConcurrentHashMap.newKeySet()).add(haurlInfo);
     return haurlInfo;
   }
