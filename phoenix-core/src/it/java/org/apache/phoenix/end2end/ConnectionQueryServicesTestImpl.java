@@ -55,9 +55,18 @@ public class ConnectionQueryServicesTestImpl extends ConnectionQueryServicesImpl
   private Set<PhoenixConnection> connections =
     Collections.newSetFromMap(new ConcurrentHashMap<PhoenixConnection, Boolean>());
   // Use Provider.values() instead of Provider.available() here because array accesses will be
-  // indexed by ordinal.
+  // indexed by ordinal. Each slot holds the shared service that this instance uses, if any.
   private final PhoenixTransactionService[] txServices =
     new PhoenixTransactionService[TransactionFactory.Provider.values().length];
+  // All connection services in the JVM share one test transaction service for each provider.
+  // The provider is a singleton. A second service replaces the commit table client of the
+  // provider, while open regions keep the old client. Readers can then miss commits. Each shared
+  // service counts the connection services that use it. The last one to release the service
+  // closes it.
+  private static final PhoenixTransactionService[] SHARED_TX_SERVICES =
+    new PhoenixTransactionService[TransactionFactory.Provider.values().length];
+  private static final int[] SHARED_TX_SERVICE_USERS =
+    new int[TransactionFactory.Provider.values().length];
 
   public ConnectionQueryServicesTestImpl(QueryServices services, ConnectionInfo info,
     Properties props) throws SQLException {
@@ -90,13 +99,22 @@ public class ConnectionQueryServicesTestImpl extends ConnectionQueryServicesImpl
         connections = new ArrayList<>(this.connections);
         this.connections = Sets.newHashSet();
 
-        // shut down the tx client service if we created one to support transactions
-        for (PhoenixTransactionService service : txServices) {
+        // Release the shared transaction services that this instance uses. The last user shuts
+        // a service down and clears its slot, so that the next connection service starts a new
+        // service.
+        for (int i = 0; i < txServices.length; i++) {
+          PhoenixTransactionService service = txServices[i];
           if (service != null) {
-            try {
-              service.close();
-            } catch (IOException e) {
-              LOGGER.warn(e.getMessage(), e);
+            txServices[i] = null;
+            synchronized (SHARED_TX_SERVICES) {
+              if (SHARED_TX_SERVICES[i] == service && --SHARED_TX_SERVICE_USERS[i] == 0) {
+                SHARED_TX_SERVICES[i] = null;
+                try {
+                  service.close();
+                } catch (IOException e) {
+                  LOGGER.warn(e.getMessage(), e);
+                }
+              }
             }
           }
         }
@@ -113,11 +131,18 @@ public class ConnectionQueryServicesTestImpl extends ConnectionQueryServicesImpl
   @Override
   public synchronized PhoenixTransactionClient initTransactionClient(Provider provider)
     throws SQLException {
-    PhoenixTransactionService txService = txServices[provider.ordinal()];
-    if (txService == null) {
-      int port = TestUtil.getRandomPort();
-      txService = txServices[provider.ordinal()] =
-        TransactionServiceManager.startTransactionService(provider, config, connectionInfo, port);
+    int i = provider.ordinal();
+    if (txServices[i] == null) {
+      // Start a service only when no other connection service uses a live one.
+      synchronized (SHARED_TX_SERVICES) {
+        if (SHARED_TX_SERVICES[i] == null) {
+          int port = TestUtil.getRandomPort();
+          SHARED_TX_SERVICES[i] = TransactionServiceManager.startTransactionService(provider,
+            config, connectionInfo, port);
+        }
+        txServices[i] = SHARED_TX_SERVICES[i];
+        SHARED_TX_SERVICE_USERS[i]++;
+      }
     }
     return super.initTransactionClient(provider);
   }
