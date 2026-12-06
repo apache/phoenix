@@ -229,8 +229,8 @@ public class PhoenixIndexBuilder extends NonTxIndexBuilder {
           PColumn column = table.getColumns().get(i + adjust);
           // The bytes of the value use the sort order of the expression, not of the column.
           Object value = expression.getDataType().toObject(ptr, expression.getSortOrder());
-          // We are guaranteed that the two column will have the
-          // same type.
+          // The expression type can differ from the column type. The code below checks the size
+          // and converts the value to the column type and sort order.
           if (
             !column.getDataType().isSizeCompatible(ptr, value, column.getDataType(),
               expression.getSortOrder(), expression.getMaxLength(), expression.getScale(),
