@@ -2031,19 +2031,26 @@ public class PDataTypeTest {
   }
 
   @Test
-  public void testDecimalRescaleFromOtherNumericTypes() {
-    // A DECIMAL(10,2) target gets the bytes or the object of another numeric type.
-    Object[][] cases = { { PInteger.INSTANCE, 5, new BigDecimal("5") },
-      { PLong.INSTANCE, -3L, new BigDecimal("-3") },
+  public void testDecimalRescaleFromNumericTypes() {
+    // A DECIMAL(10,2) target gets the bytes or the object of a numeric type. A DECIMAL source
+    // can need a rescale, can round to zero, or can keep its scale.
+    Object[][] cases = { { PDecimal.INSTANCE, new BigDecimal("1.2345"), new BigDecimal("1.23") },
+      { PDecimal.INSTANCE, new BigDecimal("0.001"), BigDecimal.ZERO },
+      { PDecimal.INSTANCE, new BigDecimal("-1.5"), new BigDecimal("-1.5") },
+      { PInteger.INSTANCE, 5, new BigDecimal("5") }, { PLong.INSTANCE, -3L, new BigDecimal("-3") },
       { PSmallint.INSTANCE, (short) 300, new BigDecimal("300") },
       { PTinyint.INSTANCE, (byte) 7, new BigDecimal("7") },
       { PDouble.INSTANCE, 1.5d, new BigDecimal("1.5") },
       { PFloat.INSTANCE, 200.25f, new BigDecimal("200.25") } };
     for (Object[] c : cases) {
       PDataType type = (PDataType) c[0];
+      // A DECIMAL source gives its own scale or no scale. Other sources give no scale or zero.
+      Integer[] scales = type == PDecimal.INSTANCE
+        ? new Integer[] { null, ((BigDecimal) c[1]).scale() }
+        : new Integer[] { null, 0 };
       for (SortOrder actual : SortOrder.values()) {
         for (SortOrder expected : SortOrder.values()) {
-          for (Integer scale : new Integer[] { null, 0 }) {
+          for (Integer scale : scales) {
             for (boolean passObject : new boolean[] { false, true }) {
               ImmutableBytesWritable ptr = new ImmutableBytesWritable(type.toBytes(c[1], actual));
               PDecimal.INSTANCE.coerceBytes(ptr, passObject ? c[1] : null, type, null, scale,

@@ -989,26 +989,33 @@ public class OnDuplicateKeyIT extends ParallelStatsDisabledIT {
   }
 
   @Test
-  public void testUpdateScaledDecimalColumnFromOtherNumericTypes() throws Exception {
+  public void testUpdateDecimalColumnFromOtherTypes() throws Exception {
     Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
     String tableName = generateUniqueName();
     try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
-      conn.createStatement().execute("create table " + tableName
-        + "(pk varchar primary key, counter1 decimal(10,2), counter2 integer)");
+      conn.createStatement()
+        .execute("create table " + tableName
+          + "(pk varchar primary key, counter1 decimal(10,2), counter2 integer, counter3 decimal,"
+          + " flag boolean, dt date)");
       createIndex(conn, tableName);
-      conn.createStatement().execute("UPSERT INTO " + tableName + " VALUES('a', 1.25, 3)");
+      conn.createStatement().execute("UPSERT INTO " + tableName
+        + " VALUES('a', 1.25, 3, 0, true, TO_DATE('1970-01-01 00:00:01'))");
       conn.commit();
-      String[][] updates = { { "counter2", "3" }, { "counter2 - 10", "-7" },
-        { "CAST(counter2 AS DOUBLE) / 4", "0.75" } };
+      // Each update sets a DECIMAL(10,2) column or a DECIMAL column without a scale from a
+      // value of another type. BOOLEAN and DATE values are cast only, not coerced.
+      String[][] updates = { { "counter1", "counter2", "3" }, { "counter1", "counter2 - 10", "-7" },
+        { "counter1", "CAST(counter2 AS DOUBLE) / 4", "0.75" }, { "counter1", "flag", "1" },
+        { "counter3", "flag", "1" }, { "counter3", "dt", "1000" } };
       for (String[] update : updates) {
-        conn.createStatement().execute("UPSERT INTO " + tableName
-          + " VALUES('a', 0, 0) ON DUPLICATE KEY UPDATE counter1 = " + update[0]);
+        String assignment = update[0] + " = " + update[1];
+        conn.createStatement().execute(
+          "UPSERT INTO " + tableName + " VALUES('a', 0, 0) ON DUPLICATE KEY UPDATE " + assignment);
         conn.commit();
         ResultSet rs = conn.createStatement().executeQuery(
-          "SELECT pk, counter1, counter2 FROM " + tableName + " WHERE counter1 > -100");
+          "SELECT pk, " + update[0] + ", counter2 FROM " + tableName + " WHERE counter1 > -100");
         assertTrue(rs.next());
         assertEquals("a", rs.getString(1));
-        assertEquals(update[0], 0, new BigDecimal(update[1]).compareTo(rs.getBigDecimal(2)));
+        assertEquals(assignment, 0, new BigDecimal(update[2]).compareTo(rs.getBigDecimal(2)));
         assertEquals(3, rs.getInt(3));
         assertFalse(rs.next());
       }

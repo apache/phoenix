@@ -132,7 +132,6 @@ import org.apache.phoenix.schema.TTLExpressionFactory;
 import org.apache.phoenix.schema.transform.TransformMaintainer;
 import org.apache.phoenix.schema.tuple.MultiKeyValueTuple;
 import org.apache.phoenix.schema.types.PBoolean;
-import org.apache.phoenix.schema.types.PDataType;
 import org.apache.phoenix.schema.types.PDecimal;
 import org.apache.phoenix.schema.types.PInteger;
 import org.apache.phoenix.schema.types.PVarbinary;
@@ -2616,14 +2615,15 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
           Object value = expression.isNullable()
             ? null
             : expression.getDataType().toObject(ptr, column.getSortOrder());
-          // A DECIMAL column can get a value of another numeric type, for example INTEGER. The
-          // size check must then read the value with the type of the value. Other column types
-          // keep the column type for the check.
-          PDataType sizeCheckType = column.getDataType() == PDecimal.INSTANCE
-            ? expression.getDataType()
-            : column.getDataType();
+          // A DECIMAL column can get a value of another type, for example INTEGER or DATE. The
+          // DECIMAL size check measures only DECIMAL values. It accepts other numeric types
+          // without a measurement, and it rejects types that the statement can only cast. Thus
+          // the check does not apply to a value of another type. The coerce reads such a value
+          // with its own type.
+          boolean checkSize = column.getDataType() != PDecimal.INSTANCE
+            || expression.getDataType() == PDecimal.INSTANCE;
           if (
-            !column.getDataType().isSizeCompatible(ptr, value, sizeCheckType,
+            checkSize && !column.getDataType().isSizeCompatible(ptr, value, column.getDataType(),
               expression.getSortOrder(), expression.getMaxLength(), expression.getScale(),
               column.getMaxLength(), column.getScale())
           ) {

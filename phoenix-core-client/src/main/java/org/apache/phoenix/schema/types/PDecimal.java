@@ -370,7 +370,13 @@ public class PDecimal extends PRealNumber<BigDecimal> {
       }
     }
     if (this == actualType && scale <= desiredScale) {
-      // No coerce and rescale necessary
+      // The scale fits, so only the sort order can change. The bytes of a DECIMAL sort in value
+      // order, so an inversion of the bytes changes the sort order.
+      if (actualModifier != expectedModifier) {
+        byte[] b = ptr.copyBytes();
+        SortOrder.invert(b, 0, b, 0, b.length);
+        ptr.set(b);
+      }
       return;
     } else {
       BigDecimal decimal;
