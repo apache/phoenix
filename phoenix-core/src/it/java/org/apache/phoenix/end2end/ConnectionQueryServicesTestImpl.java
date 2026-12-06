@@ -59,10 +59,10 @@ public class ConnectionQueryServicesTestImpl extends ConnectionQueryServicesImpl
   private final PhoenixTransactionService[] txServices =
     new PhoenixTransactionService[TransactionFactory.Provider.values().length];
   // All connection services in the JVM share one test transaction service for each provider.
-  // The provider is a singleton, and each region keeps the commit table client that is current
-  // when the region opens. A second service replaces that client, and readers can then miss
-  // commits. Each shared service counts the connection services that use it. The last one to
-  // release the service closes it.
+  // The provider is a singleton. A second service replaces the commit table client of the
+  // provider, while open regions keep the old client. Readers can then miss commits. Each shared
+  // service counts the connection services that use it. The last one to release the service
+  // closes it.
   private static final PhoenixTransactionService[] SHARED_TX_SERVICES =
     new PhoenixTransactionService[TransactionFactory.Provider.values().length];
   private static final int[] SHARED_TX_SERVICE_USERS =

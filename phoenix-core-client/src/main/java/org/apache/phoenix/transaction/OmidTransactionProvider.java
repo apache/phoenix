@@ -36,8 +36,9 @@ import org.apache.phoenix.transaction.TransactionFactory.Provider;
 public class OmidTransactionProvider implements PhoenixTransactionProvider {
   private static final OmidTransactionProvider INSTANCE = new OmidTransactionProvider();
 
-  // Tests can replace the manager while other threads read it. The volatile field makes the
-  // new manager visible to those threads without a lock.
+  // Clients read the manager on every call, and the provider creates it lazily on first use.
+  // Tests can also replace it. The volatile field makes each new value visible to all threads
+  // without a lock.
   private volatile HBaseTransactionManager transactionManager = null;
   private volatile CommitTable.Client commitTableClient = null;
 

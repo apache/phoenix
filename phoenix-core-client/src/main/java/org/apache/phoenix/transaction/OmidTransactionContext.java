@@ -66,10 +66,9 @@ public class OmidTransactionContext implements PhoenixTransactionContext {
     this();
     if (txnBytes != null && txnBytes.length > 0) {
       TSOProto.Transaction transaction = TSOProto.Transaction.parseFrom(txnBytes);
-      HBaseTransactionManager m = tm();
+      // A decoded context has no manager, so it uses the default low latency setting.
       tx = new HBaseTransaction(transaction.getTimestamp(), transaction.getEpoch(),
-        new HashSet<HBaseCellId>(), new HashSet<HBaseCellId>(), null,
-        m != null && m.isLowLatency());
+        new HashSet<HBaseCellId>(), new HashSet<HBaseCellId>(), null, false);
     } else {
       tx = null;
     }
