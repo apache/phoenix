@@ -38,8 +38,9 @@ import org.apache.phoenix.util.EnvironmentEdgeManager;
 import org.apache.phoenix.util.PropertiesUtil;
 import org.apache.phoenix.util.SchemaUtil;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 
-//FIXME this test is never run by maven, as it has no @Category
+@Category(NeedsOwnMiniClusterTest.class)
 public class NonParameterizedIndexScrutinyToolIT extends IndexScrutinyToolBaseIT {
 
   @Test
