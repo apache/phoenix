@@ -39,13 +39,14 @@ import org.apache.phoenix.util.SchemaUtil;
 import org.apache.phoenix.util.UpgradeUtil;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 
 import org.apache.phoenix.thirdparty.com.google.common.collect.ImmutableList;
 import org.apache.phoenix.thirdparty.com.google.common.collect.ImmutableMap;
 import org.apache.phoenix.thirdparty.com.google.common.collect.ImmutableSet;
 import org.apache.phoenix.thirdparty.com.google.common.collect.Maps;
 
-//FIXME this class no @Category, and will not be run by maven
+@Category(NeedsOwnMiniClusterTest.class)
 public class SyncUpdateCacheFreqIT extends BaseTest {
 
   private static final String SCHEMA_NAME = "SCHEMA2";
