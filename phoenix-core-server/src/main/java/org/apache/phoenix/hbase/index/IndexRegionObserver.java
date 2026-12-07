@@ -1753,8 +1753,10 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
           ptr.set(EMPTY_BYTE_ARRAY);
           expression.evaluate(tuple, ptr);
           PColumn column = table.getColumns().get(i + adjust);
-          Object value = expression.getDataType().toObject(ptr, column.getSortOrder());
-          // We are guaranteed that the two column will have the same type
+          // The bytes of the value use the sort order of the expression, not of the column.
+          Object value = expression.getDataType().toObject(ptr, expression.getSortOrder());
+          // The expression type can differ from the column type. The code below checks the size
+          // and converts the value to the column type and sort order.
           if (
             !column.getDataType().isSizeCompatible(ptr, value, column.getDataType(),
               expression.getSortOrder(), expression.getMaxLength(), expression.getScale(),
