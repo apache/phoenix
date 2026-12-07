@@ -982,4 +982,28 @@ public class OnDuplicateKeyIT extends ParallelStatsDisabledIT {
         .getTimestamp();
     }
   }
+
+  @Test
+  public void testUpdateFromDescendingPrimaryKeyColumn() throws Exception {
+    Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
+    String tableName = generateUniqueName();
+    try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
+      conn.createStatement().execute("create table " + tableName + "(k integer not null,"
+        + " counter1 bigint, counter2 integer constraint pk primary key (k desc))");
+      createIndex(conn, tableName);
+      conn.createStatement().execute("UPSERT INTO " + tableName + " VALUES(5, 0, 3)");
+      conn.commit();
+      // The update reads a descending key column of another type than the target column.
+      conn.createStatement().execute(
+        "UPSERT INTO " + tableName + " VALUES(5, 0, 0) ON DUPLICATE KEY UPDATE counter1 = k");
+      conn.commit();
+      ResultSet rs = conn.createStatement()
+        .executeQuery("SELECT k, counter1, counter2 FROM " + tableName + " WHERE counter1 > -100");
+      assertTrue(rs.next());
+      assertEquals(5, rs.getInt(1));
+      assertEquals(5L, rs.getLong(2));
+      assertEquals(3, rs.getInt(3));
+      assertFalse(rs.next());
+    }
+  }
 }
