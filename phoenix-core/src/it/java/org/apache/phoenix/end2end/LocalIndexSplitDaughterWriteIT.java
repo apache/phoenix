@@ -64,11 +64,12 @@ import org.junit.experimental.categories.Category;
 import org.apache.phoenix.thirdparty.com.google.common.collect.Maps;
 
 /**
- * Writes and reads on the daughter regions of a split, while the local index family of the
- * daughters is still served from reference files. The daughters read those reference files with
- * LocalIndexStoreFileScanner. Seeking that scanner with a data row key used to loop forever in
- * KeyValueHeap.generalizedSeek, which kept the RPC handlers busy until the RegionServer was
- * restarted.
+ * Writes and reads on the daughter regions of a split, while the daughters still read their store
+ * files through reference files to the parent region. The daughters read the local index family
+ * with LocalIndexStoreFileScanner. Seeking that scanner with a data row key used to loop forever
+ * in KeyValueHeap.generalizedSeek, which kept the RPC handlers busy until the RegionServer was
+ * restarted. The tables with only a global index have no local index family, and are here to show
+ * that they are not affected.
  */
 @Category(NeedsOwnMiniClusterTest.class)
 public class LocalIndexSplitDaughterWriteIT extends BaseTest {
@@ -84,6 +85,25 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
   private static final String BOTTOM_ROW = "c";
   // In the top daughter. It does not start with the split row.
   private static final String TOP_ROW = "p";
+  private static final String NO_BLOOM_FILTER = "BLOOMFILTER='NONE'";
+  private static final String ROW_BLOOM_FILTER = "BLOOMFILTER='ROW'";
+
+  /**
+   * The indexes of the test table. The local index is on V1, the global index is on V2.
+   */
+  private enum Indexes {
+    LOCAL(true, false),
+    GLOBAL(false, true),
+    LOCAL_AND_GLOBAL(true, true);
+
+    private final boolean local;
+    private final boolean global;
+
+    Indexes(boolean local, boolean global) {
+      this.local = local;
+      this.global = global;
+    }
+  }
 
   private ExecutorService executor;
 
@@ -115,35 +135,60 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
   }
 
   /**
-   * The table has a global index too, so IndexRegionObserver reads the current state of the rows
-   * with a skip scan before the write. The rows are read with a skip scan when the table has no
-   * row bloom filter.
+   * The global index makes IndexRegionObserver read the current state of the rows before the
+   * write. Without a row bloom filter, it reads them with a skip scan.
    */
   @Test
-  public void testUpsertIntoSplitDaughtersWithLocalAndGlobalIndex() throws Exception {
-    testUpsertIntoSplitDaughters("BLOOMFILTER='NONE'");
+  public void testUpsertWithLocalAndGlobalIndex() throws Exception {
+    testUpsert(Indexes.LOCAL_AND_GLOBAL, NO_BLOOM_FILTER);
   }
 
   /**
    * Same as above, but with a row bloom filter, so the current row states are read with gets.
    */
   @Test
-  public void testUpsertIntoSplitDaughtersWithLocalAndGlobalIndexAndRowBloomFilter()
-    throws Exception {
-    testUpsertIntoSplitDaughters("BLOOMFILTER='ROW'");
+  public void testUpsertWithLocalAndGlobalIndexAndRowBloomFilter() throws Exception {
+    testUpsert(Indexes.LOCAL_AND_GLOBAL, ROW_BLOOM_FILTER);
   }
 
-  private void testUpsertIntoSplitDaughters(String tableOptions) throws Exception {
+  @Test
+  public void testUpsertWithGlobalIndex() throws Exception {
+    testUpsert(Indexes.GLOBAL, NO_BLOOM_FILTER);
+  }
+
+  /**
+   * ON DUPLICATE KEY UPDATE makes IndexRegionObserver read the current state of the rows before
+   * the write, even when the table has only a local index.
+   */
+  @Test
+  public void testOnDuplicateKeyUpdateWithLocalIndex() throws Exception {
+    testOnDuplicateKeyUpdate(Indexes.LOCAL);
+  }
+
+  @Test
+  public void testOnDuplicateKeyUpdateWithLocalAndGlobalIndex() throws Exception {
+    testOnDuplicateKeyUpdate(Indexes.LOCAL_AND_GLOBAL);
+  }
+
+  @Test
+  public void testOnDuplicateKeyUpdateWithGlobalIndex() throws Exception {
+    testOnDuplicateKeyUpdate(Indexes.GLOBAL);
+  }
+
+  @Test
+  public void testOnDuplicateKeyIgnoreWithLocalIndex() throws Exception {
+    testOnDuplicateKeyIgnore(Indexes.LOCAL);
+  }
+
+  @Test
+  public void testOnDuplicateKeyIgnoreWithGlobalIndex() throws Exception {
+    testOnDuplicateKeyIgnore(Indexes.GLOBAL);
+  }
+
+  private void testUpsert(Indexes indexes, String tableOptions) throws Exception {
     String tableName = generateUniqueName();
-    String localIndexName = "L_" + tableName;
-    String globalIndexName = "G_" + tableName;
     try (Connection conn = DriverManager.getConnection(getUrl())) {
-      createTable(conn, tableName, tableOptions);
-      conn.createStatement()
-        .execute("CREATE LOCAL INDEX " + localIndexName + " ON " + tableName + " (V1)");
-      conn.createStatement()
-        .execute("CREATE INDEX " + globalIndexName + " ON " + tableName + " (V2)");
-      splitWithoutCompactingDaughters(conn, tableName);
+      createSplitTable(conn, tableName, tableOptions, indexes);
 
       runWithTimeout("Upsert into the split daughters", () -> {
         conn.createStatement()
@@ -155,37 +200,19 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
       });
 
       assertRowCount(conn, tableName, ROWS.length);
-      assertLocalIndexLookup(conn, tableName, localIndexName, "new_c", BOTTOM_ROW);
-      assertLocalIndexLookup(conn, tableName, localIndexName, "new_p", TOP_ROW);
-      // The old local index rows are deleted
-      assertLocalIndexLookup(conn, tableName, localIndexName, "v1_" + BOTTOM_ROW, null);
-      assertLocalIndexLookup(conn, tableName, localIndexName, "v1_" + TOP_ROW, null);
-
-      String query = "SELECT ID FROM " + tableName + " WHERE V2 = 200";
-      assertPlanUsesIndex(conn, query, globalIndexName);
-      assertSingleRow(conn, query, TOP_ROW);
-      // The old global index row is deleted
-      query = "SELECT ID FROM " + tableName + " WHERE V2 = " + Arrays.asList(ROWS).indexOf(TOP_ROW);
-      assertPlanUsesIndex(conn, query, globalIndexName);
-      assertSingleRow(conn, query, null);
+      assertRow(conn, tableName, indexes, BOTTOM_ROW, "new_c", 100);
+      assertRow(conn, tableName, indexes, TOP_ROW, "new_p", 200);
+      assertOldIndexRowsDeleted(conn, tableName, indexes, BOTTOM_ROW);
+      assertOldIndexRowsDeleted(conn, tableName, indexes, TOP_ROW);
     }
   }
 
-  /**
-   * The table has only a local index. ON DUPLICATE KEY UPDATE makes IndexRegionObserver read the
-   * current state of the rows before the write.
-   */
-  @Test
-  public void testOnDuplicateKeyUpsertIntoSplitDaughtersWithLocalIndex() throws Exception {
+  private void testOnDuplicateKeyUpdate(Indexes indexes) throws Exception {
     String tableName = generateUniqueName();
-    String localIndexName = "L_" + tableName;
     try (Connection conn = DriverManager.getConnection(getUrl())) {
-      createTable(conn, tableName, "BLOOMFILTER='NONE'");
-      conn.createStatement()
-        .execute("CREATE LOCAL INDEX " + localIndexName + " ON " + tableName + " (V1)");
-      splitWithoutCompactingDaughters(conn, tableName);
+      createSplitTable(conn, tableName, NO_BLOOM_FILTER, indexes);
 
-      runWithTimeout("ON DUPLICATE KEY upsert into the split daughters", () -> {
+      runWithTimeout("ON DUPLICATE KEY UPDATE upsert into the split daughters", () -> {
         for (String row : new String[] { BOTTOM_ROW, TOP_ROW }) {
           conn.createStatement().execute("UPSERT INTO " + tableName + " (ID, V2) VALUES ('" + row
             + "', 0) ON DUPLICATE KEY UPDATE V1 = 'dup_" + row + "', V2 = V2 + 1000");
@@ -196,14 +223,40 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
 
       assertRowCount(conn, tableName, ROWS.length);
       for (String row : new String[] { BOTTOM_ROW, TOP_ROW }) {
-        ResultSet rs = conn.createStatement()
-          .executeQuery("SELECT V2 FROM " + tableName + " WHERE ID = '" + row + "'");
-        assertTrue(rs.next());
-        assertEquals(Arrays.asList(ROWS).indexOf(row) + 1000, rs.getInt(1));
-        assertFalse(rs.next());
-        assertLocalIndexLookup(conn, tableName, localIndexName, "dup_" + row, row);
-        assertLocalIndexLookup(conn, tableName, localIndexName, "v1_" + row, null);
+        assertRow(conn, tableName, indexes, row, "dup_" + row, indexOf(row) + 1000);
+        assertOldIndexRowsDeleted(conn, tableName, indexes, row);
       }
+    }
+  }
+
+  /**
+   * Upserts existing rows, which are ignored, and new rows, in both daughters.
+   */
+  private void testOnDuplicateKeyIgnore(Indexes indexes) throws Exception {
+    String tableName = generateUniqueName();
+    String[] newRows = { BOTTOM_ROW + BOTTOM_ROW, TOP_ROW + TOP_ROW };
+    try (Connection conn = DriverManager.getConnection(getUrl())) {
+      createSplitTable(conn, tableName, NO_BLOOM_FILTER, indexes);
+
+      runWithTimeout("ON DUPLICATE KEY IGNORE upsert into the split daughters", () -> {
+        int v2 = 1000;
+        for (String row : new String[] { BOTTOM_ROW, TOP_ROW, newRows[0], newRows[1] }) {
+          conn.createStatement().execute("UPSERT INTO " + tableName + " VALUES ('" + row
+            + "', 'ign_" + row + "', " + v2++ + ") ON DUPLICATE KEY IGNORE");
+          conn.commit();
+        }
+        return null;
+      });
+
+      assertRowCount(conn, tableName, ROWS.length + newRows.length);
+      for (String row : new String[] { BOTTOM_ROW, TOP_ROW }) {
+        assertRow(conn, tableName, indexes, row, "v1_" + row, indexOf(row));
+        if (indexes.local) {
+          assertLocalIndexLookup(conn, tableName, "ign_" + row, null);
+        }
+      }
+      assertRow(conn, tableName, indexes, newRows[0], "ign_" + newRows[0], 1002);
+      assertRow(conn, tableName, indexes, newRows[1], "ign_" + newRows[1], 1003);
     }
   }
 
@@ -215,12 +268,8 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
   @Test
   public void testScanWithSeekHintsOnAllFamiliesOfSplitDaughters() throws Exception {
     String tableName = generateUniqueName();
-    String localIndexName = "L_" + tableName;
     try (Connection conn = DriverManager.getConnection(getUrl())) {
-      createTable(conn, tableName, "BLOOMFILTER='NONE'");
-      conn.createStatement()
-        .execute("CREATE LOCAL INDEX " + localIndexName + " ON " + tableName + " (V1)");
-      splitWithoutCompactingDaughters(conn, tableName);
+      createSplitTable(conn, tableName, NO_BLOOM_FILTER, Indexes.LOCAL);
 
       // Scan twice, then use the local index. Closing the local index store file scanner of a
       // daughter must not break the later reads of the same reference files.
@@ -228,7 +277,7 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
       assertScanWithSeekHints(conn, tableName);
       assertRowCount(conn, tableName, ROWS.length);
       for (String row : new String[] { BOTTOM_ROW, TOP_ROW, "a", "z" }) {
-        assertLocalIndexLookup(conn, tableName, localIndexName, "v1_" + row, row);
+        assertLocalIndexLookup(conn, tableName, "v1_" + row, row);
       }
     }
   }
@@ -259,8 +308,13 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
     assertEquals(Arrays.asList(BOTTOM_ROW, TOP_ROW), rows);
   }
 
-  private static void createTable(Connection conn, String tableName, String tableOptions)
-    throws Exception {
+  /**
+   * Creates the table with its indexes, and splits its single region at {@link #SPLIT_ROW} with
+   * compactions switched off, so that the daughters keep reading the store files of the parent
+   * through reference files.
+   */
+  private static void createSplitTable(Connection conn, String tableName, String tableOptions,
+    Indexes indexes) throws Exception {
     conn.createStatement().execute("CREATE TABLE " + tableName
       + " (ID VARCHAR NOT NULL PRIMARY KEY, V1 VARCHAR, V2 INTEGER) " + tableOptions);
     for (int i = 0; i < ROWS.length; i++) {
@@ -268,14 +322,15 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
         + "', 'v1_" + ROWS[i] + "', " + i + ")");
     }
     conn.commit();
-  }
+    if (indexes.local) {
+      conn.createStatement()
+        .execute("CREATE LOCAL INDEX " + localIndexName(tableName) + " ON " + tableName + " (V1)");
+    }
+    if (indexes.global) {
+      conn.createStatement()
+        .execute("CREATE INDEX " + globalIndexName(tableName) + " ON " + tableName + " (V2)");
+    }
 
-  /**
-   * Splits the single region of the table at {@link #SPLIT_ROW} with compactions switched off, so
-   * that the local index family of both daughters stays on reference files.
-   */
-  private static void splitWithoutCompactingDaughters(Connection conn, String tableName)
-    throws Exception {
     TableName physicalTableName = TableName.valueOf(tableName);
     Admin admin = getAdmin(conn);
     admin.flush(physicalTableName);
@@ -290,11 +345,12 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
       Thread.sleep(100);
       regions = getUtility().getHBaseCluster().getRegions(physicalTableName);
     }
+    byte[] family = indexes.local ? LOCAL_INDEX_FAMILY : DATA_FAMILY;
     for (HRegion region : regions) {
       assertTrue(
-        "The local index family of " + region.getRegionInfo().getRegionNameAsString()
-          + " has no reference files",
-        region.getStore(LOCAL_INDEX_FAMILY).hasReferences());
+        "The family " + Bytes.toString(family) + " of "
+          + region.getRegionInfo().getRegionNameAsString() + " has no reference files",
+        region.getStore(family).hasReferences());
     }
   }
 
@@ -311,6 +367,18 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
       }
     }
     return true;
+  }
+
+  private static String localIndexName(String tableName) {
+    return "L_" + tableName;
+  }
+
+  private static String globalIndexName(String tableName) {
+    return "G_" + tableName;
+  }
+
+  private static int indexOf(String row) {
+    return Arrays.asList(ROWS).indexOf(row);
   }
 
   private static Admin getAdmin(Connection conn) throws Exception {
@@ -341,10 +409,49 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
     assertEquals(expected, rs.getInt(1));
   }
 
-  private static void assertLocalIndexLookup(Connection conn, String tableName, String indexName,
-    String v1, String expectedId) throws Exception {
+  /**
+   * Checks the row in the data table, and that the indexes of the table find it by its values.
+   */
+  private static void assertRow(Connection conn, String tableName, Indexes indexes, String id,
+    String v1, int v2) throws Exception {
+    ResultSet rs = conn.createStatement()
+      .executeQuery("SELECT V1, V2 FROM " + tableName + " WHERE ID = '" + id + "'");
+    assertTrue("No row " + id, rs.next());
+    assertEquals(v1, rs.getString(1));
+    assertEquals(v2, rs.getInt(2));
+    assertFalse(rs.next());
+    if (indexes.local) {
+      assertLocalIndexLookup(conn, tableName, v1, id);
+    }
+    if (indexes.global) {
+      assertGlobalIndexLookup(conn, tableName, v2, id);
+    }
+  }
+
+  /**
+   * Checks that the indexes no longer find the row by the values it was loaded with.
+   */
+  private static void assertOldIndexRowsDeleted(Connection conn, String tableName,
+    Indexes indexes, String id) throws Exception {
+    if (indexes.local) {
+      assertLocalIndexLookup(conn, tableName, "v1_" + id, null);
+    }
+    if (indexes.global) {
+      assertGlobalIndexLookup(conn, tableName, indexOf(id), null);
+    }
+  }
+
+  private static void assertLocalIndexLookup(Connection conn, String tableName, String v1,
+    String expectedId) throws Exception {
     String query = "SELECT ID FROM " + tableName + " WHERE V1 = '" + v1 + "'";
-    assertPlanUsesIndex(conn, query, indexName);
+    assertPlanUsesIndex(conn, query, localIndexName(tableName));
+    assertSingleRow(conn, query, expectedId);
+  }
+
+  private static void assertGlobalIndexLookup(Connection conn, String tableName, int v2,
+    String expectedId) throws Exception {
+    String query = "SELECT ID FROM " + tableName + " WHERE V2 = " + v2;
+    assertPlanUsesIndex(conn, query, globalIndexName(tableName));
     assertSingleRow(conn, query, expectedId);
   }
 
