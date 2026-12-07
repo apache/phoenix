@@ -52,9 +52,11 @@ import org.apache.phoenix.util.TestUtil;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 
 import org.apache.phoenix.thirdparty.com.google.common.collect.Maps;
 
+@Category(NeedsOwnMiniClusterTest.class)
 public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
 
   private static PreparedStatement upsertDataStmt;
@@ -96,20 +98,26 @@ public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
     }
   }
 
+  /**
+   * An update of a covered column does not change the index row key. The update adds a newer
+   * version to the same index row. Scrutiny at an SCN that excludes the update must count the row
+   * as VALID.
+   */
   @Test
-  public void testScrutinyOnRowsBeyondMaxLookBack() throws Exception {
+  public void testScrutinyOnUpdatedRowsWithinMaxLookbackAreValid() throws Exception {
     setupTables();
     try {
       upsertDataAndScrutinize(dataTableName, dataTableFullName, testClock);
-      assertBeyondMaxLookbackOutput(dataTableFullName, indexTableFullName);
     } finally {
       EnvironmentEdgeManager.reset();
     }
-
   }
 
+  /**
+   * This test applies the same check to an index on a view.
+   */
   @Test
-  public void testScrutinyOnRowsBeyondMaxLookback_viewIndex() throws Exception {
+  public void testScrutinyOnUpdatedViewIndexRowsWithinMaxLookbackAreValid() throws Exception {
     schema = "S" + generateUniqueName();
     dataTableName = "T" + generateUniqueName();
     dataTableFullName = SchemaUtil.getTableName(schema, dataTableName);
@@ -117,7 +125,6 @@ public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
     isViewIndex = true;
     viewName = "V" + generateUniqueName();
     String viewFullName = SchemaUtil.getTableName(schema, viewName);
-    String indexFullName = SchemaUtil.getTableName(schema, indexTableName);
     String dataTableDDL = "CREATE TABLE %s (ID INTEGER NOT NULL PRIMARY KEY, NAME VARCHAR, "
       + "ZIP INTEGER) COLUMN_ENCODED_BYTES = 0, VERSIONS = 1 ";
     String viewDDL = "CREATE VIEW %s AS SELECT * FROM %s";
@@ -131,8 +138,11 @@ public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
       conn.createStatement().execute(String.format(indexTableDDL, indexTableName, viewFullName));
       conn.commit();
     }
-    upsertDataAndScrutinize(viewName, viewFullName, testClock);
-    assertBeyondMaxLookbackOutput(viewFullName, indexFullName);
+    try {
+      upsertDataAndScrutinize(viewName, viewFullName, testClock);
+    } finally {
+      EnvironmentEdgeManager.reset();
+    }
   }
 
   private void assertBeyondMaxLookbackOutput(String dataTableName, String indexTableName)
@@ -186,6 +196,13 @@ public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
     }
   }
 
+  /**
+   * Inserts two rows, updates a covered column of one row, and runs scrutiny. The update gets the
+   * scrutiny timestamp. The scan at that SCN excludes the update, because the upper bound is
+   * exclusive. The initial inserts become older than the max lookback window. Max-lookback-aware
+   * compaction keeps the index version that is visible at the lower edge of the window. Thus
+   * scrutiny must report both rows as VALID.
+   */
   private void upsertDataAndScrutinize(String tableName, String tableFullName,
     ManualEnvironmentEdge testClock) throws Exception {
     try (Connection conn =
@@ -199,13 +216,15 @@ public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
       // for the initial inserts
       testClock.incrementValue(MAX_LOOKBACK / 2 * 1000);
       scrutinyTs = EnvironmentEdgeManager.currentTimeMillis();
+      // The update gets the scrutiny timestamp, so the scan at that SCN does not see it.
       updateIndexRows(conn);
-      // now go past max lookback age for the initial 2 inserts
+      // Make the initial inserts older than max lookback. The scrutiny SCN stays inside the
+      // window, because the tool rejects an SCN outside it.
       testClock.incrementValue(MAX_LOOKBACK / 2 * 1000);
       List<Job> completedJobs = runScrutiny(schema, tableName, indexTableName, scrutinyTs);
       Job job = completedJobs.get(0);
       assertTrue(job.isSuccessful());
-      assertCounters(job.getCounters());
+      assertAllRowsValid(job.getCounters());
     }
   }
 
@@ -262,6 +281,12 @@ public class IndexScrutinyWithMaxLookbackIT extends IndexScrutinyToolBaseIT {
   private void assertCounters(Counters counters) {
     assertEquals(1, getCounterValue(counters, VALID_ROW_COUNT));
     assertEquals(1, getCounterValue(counters, BEYOND_MAX_LOOKBACK_COUNT));
+    assertEquals(0, getCounterValue(counters, INVALID_ROW_COUNT));
+  }
+
+  private void assertAllRowsValid(Counters counters) {
+    assertEquals(2, getCounterValue(counters, VALID_ROW_COUNT));
+    assertEquals(0, getCounterValue(counters, BEYOND_MAX_LOOKBACK_COUNT));
     assertEquals(0, getCounterValue(counters, INVALID_ROW_COUNT));
   }
 
