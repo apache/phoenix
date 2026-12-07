@@ -66,6 +66,7 @@ import org.apache.phoenix.query.BaseTest;
 import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.schema.PTable;
 import org.apache.phoenix.schema.types.PInteger;
+import org.apache.phoenix.util.EnvironmentEdgeManager;
 import org.apache.phoenix.util.TestUtil;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -342,7 +343,7 @@ public class PhoenixSyncTableToolIT {
           targetRows);
       });
     }
-    String toTime = String.valueOf(System.currentTimeMillis());
+    String toTime = String.valueOf(getTimeAfterLastWrite());
 
     for (String tenantId : tenantIds) {
       Connection tenantSourceConn = getTenantConnection(sourceConnection, tenantId);
@@ -380,12 +381,12 @@ public class PhoenixSyncTableToolIT {
     // Insert data BEFORE the time range window
     insertTestData(sourceConnection, uniqueTableName, 1, 10);
 
-    long startTime = System.currentTimeMillis();
+    long startTime = getTimeAfterLastWrite();
 
     // Insert data WITHIN the time range window
     insertTestData(sourceConnection, uniqueTableName, 11, 20);
 
-    long endTime = System.currentTimeMillis();
+    long endTime = getTimeAfterLastWrite();
 
     // Insert data AFTER the time range window
     insertTestData(sourceConnection, uniqueTableName, 21, 30);
@@ -429,7 +430,7 @@ public class PhoenixSyncTableToolIT {
 
     // Capture consistent time range for both runs
     long fromTime = 0L;
-    long toTime = System.currentTimeMillis();
+    long toTime = getTimeAfterLastWrite();
 
     // Run sync tool for the FIRST time with explicit time range
     Job job1 = runSyncTool(uniqueTableName, "--from-time", String.valueOf(fromTime), "--to-time",
@@ -546,7 +547,7 @@ public class PhoenixSyncTableToolIT {
     }
 
     long fromTime = 0L;
-    long toTime = System.currentTimeMillis();
+    long toTime = getTimeAfterLastWrite();
 
     // First run with large chunk size
     int largeChunkSize = 10240;
@@ -632,7 +633,7 @@ public class PhoenixSyncTableToolIT {
     }
 
     long fromTime = 0L;
-    long toTime = System.currentTimeMillis();
+    long toTime = getTimeAfterLastWrite();
 
     Job job1 = runSyncTool(uniqueTableName, "--from-time", String.valueOf(fromTime), "--to-time",
       String.valueOf(toTime));
@@ -730,7 +731,7 @@ public class PhoenixSyncTableToolIT {
 
     // Capture consistent time range for both runs (ensures checkpoint lookup will match)
     long fromTime = 0L;
-    long toTime = System.currentTimeMillis();
+    long toTime = getTimeAfterLastWrite();
 
     // Run sync tool for the FIRST time
     Job job1 = runSyncTool(uniqueTableName, "--from-time", String.valueOf(fromTime), "--to-time",
@@ -771,7 +772,7 @@ public class PhoenixSyncTableToolIT {
 
     // Capture consistent time range for both runs
     long fromTime = 0L;
-    long toTime = System.currentTimeMillis();
+    long toTime = getTimeAfterLastWrite();
 
     // Run sync tool for the FIRST time (no differences, all chunks verified)
     Job job1 = runSyncToolWithLargeChunks(uniqueTableName, "--from-time", String.valueOf(fromTime),
@@ -835,9 +836,8 @@ public class PhoenixSyncTableToolIT {
     introduceAndVerifyTargetDifferences(uniqueTableName);
 
     Configuration conf = new Configuration(CLUSTERS.getHBaseCluster1().getConfiguration());
-    String[] args =
-      new String[] { "--table-name", uniqueTableName, "--target-cluster", targetZkQuorum,
-        "--chunk-size", "1", "--to-time", String.valueOf(System.currentTimeMillis()) };
+    String[] args = new String[] { "--table-name", uniqueTableName, "--target-cluster",
+      targetZkQuorum, "--chunk-size", "1", "--to-time", String.valueOf(getTimeAfterLastWrite()) };
 
     PhoenixSyncTableTool tool = new PhoenixSyncTableTool();
     tool.setConf(conf);
@@ -879,7 +879,7 @@ public class PhoenixSyncTableToolIT {
 
     String[] args = new String[] { "--table-name", uniqueTableName, "--target-cluster",
       targetZkQuorum, "--chunk-size", "1", "--run-foreground", "--to-time",
-      String.valueOf(System.currentTimeMillis()) };
+      String.valueOf(getTimeAfterLastWrite()) };
 
     PhoenixSyncTableTool tool = new PhoenixSyncTableTool();
     tool.setConf(conf);
@@ -986,7 +986,7 @@ public class PhoenixSyncTableToolIT {
 
     // Capture time range for the sync
     long fromTime = 0L;
-    long toTime = System.currentTimeMillis();
+    long toTime = getTimeAfterLastWrite();
 
     // Create a thread that will perform splits on source cluster during sync
     Thread sourceSplitThread = new Thread(() -> {
@@ -1113,7 +1113,7 @@ public class PhoenixSyncTableToolIT {
 
     // Capture time range for the sync
     long fromTime = 0L;
-    long toTime = System.currentTimeMillis();
+    long toTime = getTimeAfterLastWrite();
 
     // Create a thread that will perform merges on source cluster during sync
     Thread sourceMergeThread = new Thread(() -> {
@@ -1185,7 +1185,7 @@ public class PhoenixSyncTableToolIT {
     Configuration baselineConf = new Configuration(CLUSTERS.getHBaseCluster1().getConfiguration());
     String[] baselineArgs = new String[] { "--table-name", uniqueTableName, "--target-cluster",
       targetZkQuorum, "--run-foreground", "--chunk-size", "10240", "--to-time",
-      String.valueOf(System.currentTimeMillis()) };
+      String.valueOf(getTimeAfterLastWrite()) };
 
     PhoenixSyncTableTool baselineTool = new PhoenixSyncTableTool();
     baselineTool.setConf(baselineConf);
@@ -1202,7 +1202,7 @@ public class PhoenixSyncTableToolIT {
     int chunkSize = 10240;
 
     long fromTime = 0L;
-    long toTime = System.currentTimeMillis();
+    long toTime = getTimeAfterLastWrite();
 
     // Run sync tool while splits are happening
     Job job = runSyncToolWithChunkSize(uniqueTableName, chunkSize, conf, "--from-time",
@@ -1246,7 +1246,7 @@ public class PhoenixSyncTableToolIT {
     Configuration baselineConf = new Configuration(CLUSTERS.getHBaseCluster1().getConfiguration());
     String[] baselineArgs = new String[] { "--table-name", uniqueTableName, "--target-cluster",
       targetZkQuorum, "--run-foreground", "--chunk-size", "10240", "--to-time",
-      String.valueOf(System.currentTimeMillis()) };
+      String.valueOf(getTimeAfterLastWrite()) };
 
     PhoenixSyncTableTool baselineTool = new PhoenixSyncTableTool();
     baselineTool.setConf(baselineConf);
@@ -1287,7 +1287,7 @@ public class PhoenixSyncTableToolIT {
     targetSplitThread.start();
 
     long fromTime = 0L;
-    long toTime = System.currentTimeMillis();
+    long toTime = getTimeAfterLastWrite();
 
     // Run sync tool while splits are happening
     Job job = runSyncToolWithChunkSize(uniqueTableName, chunkSize, conf, "--from-time",
@@ -1409,7 +1409,7 @@ public class PhoenixSyncTableToolIT {
 
     // Capture time range for both runs (ensures checkpoint lookup will match)
     long fromTime = 0L;
-    long toTime = System.currentTimeMillis();
+    long toTime = getTimeAfterLastWrite();
 
     // First run: Sync should succeed and create checkpoint entries for all mappers
     Job job1 = runSyncTool(uniqueTableName, "--from-time", String.valueOf(fromTime), "--to-time",
@@ -1973,6 +1973,21 @@ public class PhoenixSyncTableToolIT {
     conn.createStatement().execute(ddl);
     conn.commit();
     ((PhoenixConnection) conn).getQueryServices().clearCache();
+  }
+
+  /**
+   * Returns a time that is later than all earlier writes and not in the future. The tool scans with
+   * an inclusive lower time bound and an exclusive upper time bound. A write in the current
+   * millisecond can therefore fall on the wrong side of a bound. This method waits until the clock
+   * moves past the current millisecond.
+   */
+  private long getTimeAfterLastWrite() throws InterruptedException {
+    long lastWriteTime = EnvironmentEdgeManager.currentTimeMillis();
+    long time;
+    while ((time = EnvironmentEdgeManager.currentTimeMillis()) <= lastWriteTime) {
+      Thread.sleep(1);
+    }
+    return time;
   }
 
   private void insertTestData(Connection conn, String tableName, int startId, int endId)
@@ -2581,7 +2596,7 @@ public class PhoenixSyncTableToolIT {
     // capture data inserted immediately before running the sync tool
     if (!additionalArgsList.contains("--to-time")) {
       argsList.add("--to-time");
-      argsList.add(String.valueOf(System.currentTimeMillis()));
+      argsList.add(String.valueOf(getTimeAfterLastWrite()));
     }
 
     String[] args = argsList.toArray(new String[0]);
