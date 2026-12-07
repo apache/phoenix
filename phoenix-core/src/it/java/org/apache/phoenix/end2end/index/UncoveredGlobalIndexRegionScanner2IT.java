@@ -37,6 +37,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -928,7 +929,11 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
 
   @Test
   public void testCount() throws Exception {
-    try (Connection conn = DriverManager.getConnection(getUrl())) {
+    // This test loads many rows and moves regions during the scan.
+    // This connection needs a longer query timeout.
+    Properties props = new Properties();
+    props.setProperty(QueryServices.THREAD_TIMEOUT_MS_ATTRIB, Long.toString(10L * 60L * 1000L));
+    try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
       String dataTableName = generateUniqueName();
       conn.createStatement().execute(
         "CREATE TABLE " + dataTableName + "(k1 BIGINT NOT NULL, k2 BIGINT NOT NULL, v1 INTEGER, "
