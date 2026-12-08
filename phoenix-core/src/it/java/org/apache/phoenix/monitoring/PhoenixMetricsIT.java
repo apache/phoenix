@@ -305,12 +305,13 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
   // Configuration for Hadoop-metrics2 comes from hadoop-metrics2.properties file located in
   // test/resources
   private boolean verifyMetricsFromSink() {
-    Map<String, Long> expectedMetrics = new HashMap<>();
-    for (GlobalMetric m : PhoenixRuntime.getGlobalPhoenixClientMetrics()) {
-      expectedMetrics.put(m.getMetricType().name(), m.getValue());
-    }
-
     for (int i = 0; i < MAX_RETRIES; i++) {
+      // A client pool thread can update a global metric after the query returns. Take a new
+      // snapshot on each try so that the check compares the sink with the current values.
+      Map<String, Long> expectedMetrics = new HashMap<>();
+      for (GlobalMetric m : PhoenixRuntime.getGlobalPhoenixClientMetrics()) {
+        expectedMetrics.put(m.getMetricType().name(), m.getValue());
+      }
       LOGGER.info("Verifying Global Metrics from Hadoop Sink, Retry: " + (i + 1));
       if (verifyMetricsFromSinkOnce(expectedMetrics)) {
         LOGGER.info("Values from Hadoop Metrics Sink match actual values");
