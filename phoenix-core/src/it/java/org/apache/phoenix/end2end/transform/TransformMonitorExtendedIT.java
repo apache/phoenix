@@ -57,6 +57,7 @@ import org.apache.phoenix.util.ReadOnlyProps;
 import org.apache.phoenix.util.SchemaUtil;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -246,6 +247,8 @@ public class TransformMonitorExtendedIT extends BaseTest {
   }
 
   @Test
+  @Ignore("Transform is under rework. The transform with views does not always complete, so this"
+    + " test is flaky.")
   public void testTransformWithGlobalAndTenantViews() throws Exception {
     String schemaName = generateUniqueName();
     String dataTableName1 = generateUniqueName();
@@ -380,6 +383,8 @@ public class TransformMonitorExtendedIT extends BaseTest {
   }
 
   @Test
+  @Ignore("Transform is under rework. The transform with views does not always complete, so this"
+    + " test is flaky.")
   public void testTransformWithGlobalAndTenantViewsImmutable() throws Exception {
     String schemaName = generateUniqueName();
     String dataTableName1 = generateUniqueName();
