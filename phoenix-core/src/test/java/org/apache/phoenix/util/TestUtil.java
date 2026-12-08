@@ -870,8 +870,8 @@ public class TestUtil {
       // clock is stopped, so check for the state going to NONE instead
       if (
         state.equals(CompactionState.NONE)
-          && (previousState != null && previousState.equals(CompactionState.MAJOR_AND_MINOR)
-            || previousState.equals(CompactionState.MAJOR))
+          && (previousState != null && (previousState.equals(CompactionState.MAJOR_AND_MINOR)
+            || previousState.equals(CompactionState.MAJOR)))
       ) {
         break;
       }
