@@ -170,6 +170,9 @@ import org.slf4j.LoggerFactory;
 import org.apache.phoenix.thirdparty.com.google.common.base.Objects;
 import org.apache.phoenix.thirdparty.com.google.common.collect.Lists;
 
+/**
+ * Shared helpers for the Phoenix unit and integration tests.
+ */
 public class TestUtil {
   private static final Logger LOGGER = LoggerFactory.getLogger(TestUtil.class);
 
