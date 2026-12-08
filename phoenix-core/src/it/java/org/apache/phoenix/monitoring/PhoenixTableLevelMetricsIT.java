@@ -634,8 +634,12 @@ public class PhoenixTableLevelMetricsIT extends BaseTest {
         fail();
       } catch (SQLException e) {
         assertEquals(OPERATION_TIMED_OUT.getErrorCode(), e.getErrorCode());
-        assertTrue(
-          getOverAllReadRequestMetricInfo(rs).get(RESULT_SET_TIME_MS) >= queryTimeout * 1000);
+        // The client waits for the timeout on the monotonic clock. The metric uses the wall
+        // clock, which can run slightly slow on a loaded host. Allow a small gap.
+        final long clockSlackMs = 1000;
+        long resultSetTimeMs = getOverAllReadRequestMetricInfo(rs).get(RESULT_SET_TIME_MS);
+        assertTrue("Result set time " + resultSetTimeMs + " ms does not cover the query timeout",
+          resultSetTimeMs >= queryTimeout * 1000 - clockSlackMs);
       }
     }
     assertSelectQueryTableMetrics(tableName, true, 0, 1, 1, 0, 0, true, 1, 1, rs);
