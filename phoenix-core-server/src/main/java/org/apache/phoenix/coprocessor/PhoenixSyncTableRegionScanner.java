@@ -103,7 +103,7 @@ public class PhoenixSyncTableRegionScanner extends BaseRegionScanner {
   }
 
   @Override
-  public boolean next(List<Cell> results) throws IOException {
+  public boolean next(List results) throws IOException {
     return next(results, null);
   }
 
@@ -116,7 +116,7 @@ public class PhoenixSyncTableRegionScanner extends BaseRegionScanner {
    * @return true if more chunks available, false if scanning complete
    */
   @Override
-  public boolean next(List<Cell> results, ScannerContext scannerContext) throws IOException {
+  public boolean next(List results, ScannerContext scannerContext) throws IOException {
     region.startRegionOperation();
     try {
       currentChunk = createNewChunk();

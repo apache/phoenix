@@ -45,7 +45,6 @@ import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.Cell;
-import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Result;
@@ -1167,7 +1166,7 @@ public class UncoveredGlobalIndexRegionScannerIT extends BaseTest {
     try (ResultScanner scanner = index.getScanner(scan)) {
       for (Result result : scanner) {
         for (Cell cell : result.rawCells()) {
-          if (CellUtil.isDeleteFamily(cell)) {
+          if (cell.getType() == Cell.Type.DeleteFamily) {
             foundDelete = true;
             assertEquals("Stale-entry deletion must use the data row timestamp", dataTimestamp,
               cell.getTimestamp());

@@ -181,7 +181,7 @@ public class UncoveredGlobalIndexRegionScanner extends UncoveredIndexRegionScann
   }
 
   @Override
-  public boolean next(List<Cell> result, ScannerContext scannerContext) throws IOException {
+  public boolean next(List result, ScannerContext scannerContext) throws IOException {
     if (returnedRowCount >= maxRowCount) {
       result.clear();
       return false;

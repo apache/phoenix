@@ -147,9 +147,6 @@ public class PhoenixTransactionalIndexer implements RegionObserver, RegionCoproc
     RegionCoprocessorEnvironment env = (RegionCoprocessorEnvironment) c.getEnvironment();
     PhoenixIndexMetaData indexMetaData =
             new PhoenixIndexMetaDataBuilder(env).getIndexMetaData(miniBatchOp);
-
-    PhoenixIndexMetaData indexMetaData =
-      new PhoenixIndexMetaDataBuilder(env).getIndexMetaData(miniBatchOp);
     if (
       indexMetaData.getClientVersion() >= MetaDataProtocol.MIN_TX_CLIENT_SIDE_MAINTENANCE
         && !indexMetaData.hasLocalIndexes()

@@ -72,7 +72,6 @@ import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HConstants;
-import org.apache.hadoop.hbase.client.RetriesExhaustedException;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.RetriesExhaustedWithDetailsException;
 import org.apache.hadoop.hbase.util.VersionInfo;
@@ -750,8 +749,8 @@ public class ParallelPhoenixConnectionIT {
       try (Statement stmt = conn.createStatement()) {
         stmt.executeUpdate(String.format("UPSERT INTO %s VALUES(%d, 1984)", tableName, 0));
         conn.commit();
-        TestUtil.flush(CLUSTERS.getHBaseCluster1(), TableName.valueOf(tableName));
-        TestUtil.flush(CLUSTERS.getHBaseCluster2(), TableName.valueOf(tableName));
+        CLUSTERS.getHBaseCluster1().flush(TableName.valueOf(tableName));
+        CLUSTERS.getHBaseCluster2().flush(TableName.valueOf(tableName));
       }
       waitForCompletion(conn);
     }

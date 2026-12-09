@@ -82,7 +82,7 @@
     <hbase-2.6.0.runtime.version>2.6.1-hadoop3</hbase-2.6.0.runtime.version>
     <hbase-2.6.3.runtime.version>2.6.3-hadoop3</hbase-2.6.3.runtime.version>
     <hbase-2.6.runtime.version>2.6.5-hadoop3</hbase-2.6.runtime.version>
-    <hbase-3.0.runtime.version>3.0.0-beta-99-SNAPSHOT-duo40</hbase-3.0.runtime.version>
+    <hbase-3.0.runtime.version>3.0.0</hbase-3.0.runtime.version>
 
     <!-- This is a hack to work around Eclipse m2 integration brokennes. It is set to hbase.version
     when building with Hbase 2.x, and a random existing version for Hbase 3.x -->

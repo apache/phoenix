@@ -208,32 +208,22 @@ public abstract class BasePermissionsIT extends BaseTest {
       configureStatsConfigurations(serverProps);
 
       serverProps.put(LocalHBaseCluster.ASSIGN_RANDOM_PORTS, Boolean.toString(true));
+      // Restore pre-2.5.14 RPC scheduling defaults to avoid circular RPC deadlock
+      // where RS handler -> Master (getUserPermissions) -> RS (Get on hbase:acl)
+      // HBASE-29837 changed MetaRWQueueRpcExecutor defaults causing handler starvation
+      serverProps.put("hbase.ipc.server.metacallqueue.scan.ratio", Float.toString(0f));
+      serverProps.put("hbase.ipc.server.metacallqueue.read.ratio", Float.toString(0.9f));
+      serverProps.put("hbase.ipc.server.metacallqueue.handler.factor", Float.toString(0.1f));
+      // HBASE-29141 changed queue length defaults to -1 (per-handler calculation),
+      // restore explicit queue length to avoid undersized queues with few handlers
+      serverProps.put("hbase.ipc.server.max.callqueue.length", Integer.toString(1024));
+      serverProps.put("hbase.ipc.server.priority.max.callqueue.length", Integer.toString(1024));
 
       setUpTestDriver(new ReadOnlyProps(serverProps.entrySet().iterator()));
     }
 
-    Configuration config = testUtil.getConfiguration();
-    enablePhoenixHBaseAuthorization(config, useCustomAccessController);
-    configureNamespacesOnServer(config, isNamespaceMapped);
-    configureStatsConfigurations(config);
-    config.setBoolean(LocalHBaseCluster.ASSIGN_RANDOM_PORTS, true);
-    // Restore pre-2.5.14 RPC scheduling defaults to avoid circular RPC deadlock
-    // where RS handler -> Master (getUserPermissions) -> RS (Get on hbase:acl)
-    // HBASE-29837 changed MetaRWQueueRpcExecutor defaults causing handler starvation
-    config.setFloat("hbase.ipc.server.metacallqueue.scan.ratio", 0f);
-    config.setFloat("hbase.ipc.server.metacallqueue.read.ratio", 0.9f);
-    config.setFloat("hbase.ipc.server.metacallqueue.handler.factor", 0.1f);
-    // HBASE-29141 changed queue length defaults to -1 (per-handler calculation),
-    // restore explicit queue length to avoid undersized queues with few handlers
-    config.setInt("hbase.ipc.server.max.callqueue.length", 1024);
-    config.setInt("hbase.ipc.server.priority.max.callqueue.length", 1024);
-    BaseTest.setPhoenixRegionServerEndpoint(config);
-
-    }
-    System.out.println(confug.size());
-    System.out.println("asdasdconf");
-
     testUtil = utility;
+    Configuration config = utility.getConfiguration();
 
     superUser1 = User.createUserForTesting(config, SUPER_USER, new String[0]);
     superUser2 = User.createUserForTesting(config, "superUser2", new String[0]);
@@ -275,7 +265,7 @@ public abstract class BasePermissionsIT extends BaseTest {
     view2TableName = tableName + "_V2";
   }
 
-  private static void enablePhoenixHBaseAuthorization(Map<String, String> serverProps,
+  static void enablePhoenixHBaseAuthorization(Map<String, String> serverProps,
     boolean useCustomAccessController) {
     serverProps.put("hbase.superuser", SUPER_USER + "," + "superUser2");
     serverProps.put("hbase.security.authorization", Boolean.TRUE.toString());
@@ -300,13 +290,13 @@ public abstract class BasePermissionsIT extends BaseTest {
       "org.apache.hadoop.hbase.regionserver.wal.IndexedWALEditCodec");
   }
 
-  private static void configureNamespacesOnServer(Map<String, String> serverProps,
+  static void configureNamespacesOnServer(Map<String, String> serverProps,
     boolean isNamespaceMapped) {
     serverProps.put(QueryServices.IS_NAMESPACE_MAPPING_ENABLED,
       Boolean.toString(isNamespaceMapped));
   }
 
-  private static void configureStatsConfigurations(Map<String, String> serverProps) {
+  static void configureStatsConfigurations(Map<String, String> serverProps) {
     serverProps.put(QueryServices.STATS_GUIDEPOST_WIDTH_BYTES_ATTRIB, Long.toString(20));
     serverProps.put(QueryServices.STATS_UPDATE_FREQ_MS_ATTRIB, Long.toString(5));
     serverProps.put(QueryServices.MAX_SERVER_METADATA_CACHE_TIME_TO_LIVE_MS_ATTRIB,
@@ -1950,11 +1940,20 @@ public abstract class BasePermissionsIT extends BaseTest {
   }
 
   // Based on org.apache.hadoop.hbase.security.access.SecureTestUtil, which is not visible here.
-  private static List<AccessController> getAccessControllers(MiniHBaseCluster cluster) {
+  private static List<AccessController> getAccessControllers() {
     List<AccessController> result = Lists.newArrayList();
+    // The master checks grant, revoke and DDL requests against its own permission cache.
+    // Thus the wait must also include the master.
+    // The lookup uses the class type. Thus it also finds subclasses of AccessController.
+    AccessController masterAc = (AccessController) utility.getHBaseCluster().getMaster()
+            .getMasterCoprocessorHost().findCoprocessor(AccessController.class.getName());
+    if (masterAc != null) {
+      result.add(masterAc);
+    }
     for (RegionServerThread t : utility.getHBaseCluster().getLiveRegionServerThreads()) {
       for (HRegion region : t.getRegionServer().getOnlineRegionsLocalContext()) {
-        Coprocessor cp = region.getCoprocessorHost().findCoprocessor(AccessController.class);
+        Coprocessor cp =
+                region.getCoprocessorHost().findCoprocessor(AccessController.class.getName());
         if (cp != null) {
           result.add((AccessController) cp);
         }

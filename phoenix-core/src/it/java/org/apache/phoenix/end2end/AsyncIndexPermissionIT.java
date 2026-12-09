@@ -43,7 +43,6 @@ import java.util.concurrent.Callable;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.permission.FsPermission;
-import org.apache.hadoop.hbase.HBaseTestingUtility;
 import org.apache.hadoop.hbase.LocalHBaseCluster;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
@@ -95,24 +94,19 @@ public class AsyncIndexPermissionIT extends BaseTest {
       utility.shutdownMiniCluster();
       utility = null;
     }
-
-    enablePhoenixHBaseAuthorization(config, false);
-    configureNamespacesOnServer(config, true);
-    configureStatsConfigurations(config);
-    config.setBoolean(LocalHBaseCluster.ASSIGN_RANDOM_PORTS, true);
-
-    Map<String, String> serverProps = Maps.newHashMapWithExpectedSize(2);
-    serverProps.put(QueryServices.IS_NAMESPACE_MAPPING_ENABLED, Boolean.toString(true));
+    Map<String, String> serverProps = Maps.newHashMapWithExpectedSize(10);
+    enablePhoenixHBaseAuthorization(serverProps, false);
+    configureNamespacesOnServer(serverProps, true);
+    configureStatsConfigurations(serverProps);
+    serverProps.put(LocalHBaseCluster.ASSIGN_RANDOM_PORTS, Boolean.toString(true));
 
     Map<String, String> clientProps = Maps.newHashMapWithExpectedSize(2);
     clientProps.put(QueryServices.IS_NAMESPACE_MAPPING_ENABLED, Boolean.toString(true));
 
-    utility = new HBaseTestingUtility(config);
 
     setUpTestDriver(new ReadOnlyProps(serverProps.entrySet().iterator()),
       new ReadOnlyProps(clientProps.entrySet().iterator()));
-
-    superUser1 = User.createUserForTesting(config, SUPER_USER, new String[0]);
+    superUser1 = User.createUserForTesting(utility.getConfiguration(), SUPER_USER, new String[0]);
   }
 
   @Before

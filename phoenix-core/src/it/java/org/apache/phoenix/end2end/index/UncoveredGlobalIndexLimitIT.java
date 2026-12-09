@@ -363,7 +363,7 @@ public class UncoveredGlobalIndexLimitIT extends BaseTest {
     private static final AtomicInteger lookupRows = new AtomicInteger();
 
     @Override
-    public void preScannerOpen(ObserverContext<RegionCoprocessorEnvironment> context, Scan scan) {
+    public void preScannerOpen(ObserverContext<? extends RegionCoprocessorEnvironment> context, Scan scan) {
       String table =
         context.getEnvironment().getRegion().getTableDescriptor().getTableName().getNameAsString();
       if (table.equals(indexTable) || table.equals(dataTable)) {
@@ -376,7 +376,7 @@ public class UncoveredGlobalIndexLimitIT extends BaseTest {
     }
 
     @Override
-    public boolean postScannerNext(ObserverContext<RegionCoprocessorEnvironment> context,
+    public boolean postScannerNext(ObserverContext<? extends RegionCoprocessorEnvironment> context,
       InternalScanner scanner, List<Result> results, int limit, boolean hasMore) {
       String table =
         context.getEnvironment().getRegion().getTableDescriptor().getTableName().getNameAsString();

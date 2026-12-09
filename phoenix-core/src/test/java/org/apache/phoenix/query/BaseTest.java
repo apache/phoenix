@@ -18,6 +18,7 @@
 package org.apache.phoenix.query;
 
 import static org.apache.hadoop.hbase.coprocessor.CoprocessorHost.REGIONSERVER_COPROCESSOR_CONF_KEY;
+import org.apache.hadoop.hbase.SingleProcessHBaseCluster;
 import static org.apache.phoenix.hbase.index.write.ParallelWriterIndexCommitter.NUM_CONCURRENT_INDEX_WRITER_THREADS_CONF_KEY;
 import static org.apache.phoenix.query.QueryConstants.MILLIS_IN_DAY;
 import static org.apache.phoenix.query.QueryServices.DROP_METADATA_ATTRIB;
@@ -464,7 +465,7 @@ public abstract class BaseTest {
     ) {
       return;
     }
-    MiniHBaseCluster cluster = utility.getHBaseCluster();
+    SingleProcessHBaseCluster cluster = utility.getHBaseCluster();
     HMaster master = cluster == null ? null : cluster.getMaster();
     if (
       master == null || !master.isActiveMaster() || !master.isInitialized() || master.isAborted()
