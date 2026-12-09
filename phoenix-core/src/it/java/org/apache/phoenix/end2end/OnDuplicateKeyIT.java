@@ -36,6 +36,7 @@ import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.client.Result;
@@ -49,6 +50,7 @@ import org.apache.phoenix.util.EnvironmentEdgeManager;
 import org.apache.phoenix.util.PhoenixRuntime;
 import org.apache.phoenix.util.PropertiesUtil;
 import org.apache.phoenix.util.QueryUtil;
+import org.junit.After;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.junit.runner.RunWith;
@@ -64,6 +66,15 @@ public class OnDuplicateKeyIT extends ParallelStatsDisabledIT {
 
   public OnDuplicateKeyIT(String indexDDL) {
     this.indexDDL = indexDDL;
+  }
+
+  // Each test case creates new tables. Drop them after each case, because hundreds of open
+  // regions in one class exhaust the heap of the test JVM. The test driver keeps the HBase
+  // table when Phoenix drops a table, so drop the HBase tables also.
+  @After
+  public void dropTables() throws Exception {
+    deletePriorMetaData(HConstants.LATEST_TIMESTAMP, getUrl());
+    disableAndDropNonSystemTables();
   }
 
   @Parameters
