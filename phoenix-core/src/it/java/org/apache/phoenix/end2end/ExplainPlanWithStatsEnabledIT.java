@@ -531,7 +531,9 @@ public class ExplainPlanWithStatsEnabledIT extends ParallelStatsEnabledIT {
     String tenant2 = "tenant2";
     String tenant3 = "tenant3";
     String tenant4 = "tenant4";
-    MyClock clock = new MyClock(1000);
+    // The test clock also drives the HBase client and server clocks. Start it at the current
+    // time, so a clock swap does not break the retry timers of client calls in progress.
+    MyClock clock = new MyClock(EnvironmentEdgeManager.currentTimeMillis());
 
     createMultitenantTableAndViews(tenant1View, tenant2View, tenant3View, tenant4View, tenant1,
       tenant2, tenant3, tenant4, multiTenantBaseTable, clock);
