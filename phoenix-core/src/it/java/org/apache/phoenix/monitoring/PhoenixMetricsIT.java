@@ -193,14 +193,14 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
     assertEquals(0, GLOBAL_MUTATION_INDEX_COMMIT_FAILURE_COUNT.getMetric().getValue());
 
     assertTrue(GLOBAL_SCAN_BYTES.getMetric().getValue() > 0);
-    assertTrue(GLOBAL_QUERY_TIME.getMetric().getValue() > 0);
+    // The query time and the task times have whole-millisecond resolution. A short query can
+    // take less than one millisecond, so the values can be zero. Check only that they are recorded.
+    assertTrue(GLOBAL_QUERY_TIME.getMetric().getNumberOfSamples() > 0);
     // The pool thread records the task times after it gives the scan result to the client.
     // Wait until it records them.
     getUtility().waitFor(10000, 10,
       () -> GLOBAL_TASK_END_TO_END_TIME.getMetric().getNumberOfSamples() > 0
         && GLOBAL_TASK_EXECUTION_TIME.getMetric().getNumberOfSamples() > 0);
-    assertTrue(GLOBAL_TASK_END_TO_END_TIME.getMetric().getValue() > 0);
-    assertTrue(GLOBAL_TASK_EXECUTION_TIME.getMetric().getValue() > 0);
 
     assertTrue(GLOBAL_HBASE_COUNT_RPC_CALLS.getMetric().getValue() > 0);
     // HBase adds whole milliseconds between scan calls. A short scan can finish in less
@@ -515,10 +515,15 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
     ddlConn.close();
 
     int numRows = 10;
-    Connection conn = insertRowsInTable(tableName, numRows);
+    Connection conn;
+    try (TickWaitClock clock = TickWaitClock.inject()) {
+      conn = insertRowsInTable(tableName, numRows);
+    }
     PhoenixConnection pConn = conn.unwrap(PhoenixConnection.class);
     Map<String, Map<MetricType, Long>> mutationMetrics =
       PhoenixRuntime.getWriteMetricInfoForMutationsSinceLastReset(pConn);
+    assertEquals("There should have been write metrics only for one table: " + tableName, 1,
+      mutationMetrics.size());
     for (Entry<String, Map<MetricType, Long>> entry : mutationMetrics.entrySet()) {
       String t = entry.getKey();
       assertEquals("Table names didn't match!", tableName, t);
@@ -581,8 +586,10 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
 
     Connection conn = DriverManager.getConnection(getUrl());
     String upsertSelect = "UPSERT INTO " + tableName2 + " SELECT * FROM " + tableName1;
-    conn.createStatement().executeUpdate(upsertSelect);
-    conn.commit();
+    try (TickWaitClock clock = TickWaitClock.inject()) {
+      conn.createStatement().executeUpdate(upsertSelect);
+      conn.commit();
+    }
     PhoenixConnection pConn = conn.unwrap(PhoenixConnection.class);
 
     Map<String, Map<MetricType, Long>> mutationMetrics =
@@ -606,8 +613,10 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
     insertRowsInTable(tableName, numRows);
     try (Connection conn = DriverManager.getConnection(getUrl())) {
       String delete = "DELETE FROM " + tableName;
-      conn.createStatement().execute(delete);
-      conn.commit();
+      try (TickWaitClock clock = TickWaitClock.inject()) {
+        conn.createStatement().execute(delete);
+        conn.commit();
+      }
       Map<String, Map<MetricType, Long>> mutationMetrics =
         PhoenixRuntime.getWriteMetricInfoForMutationsSinceLastReset(conn);
       assertMutationMetrics(tableName, numRows, false, mutationMetrics);
