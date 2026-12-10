@@ -165,7 +165,10 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
             BaseScannerRegionObserverConstants.SERVER_PAGE_SIZE_MS) != null
             // Index rebuild/verify MR scans are bound to a single region split and record
             // per-scan status rows; reopening them causes duplicate status entries.
-            && !ScanUtil.isIndexRebuild(scan);
+            && !ScanUtil.isIndexRebuild(scan)
+            // UPDATE STATISTICS runs server-side stats collection in a single RPC per region;
+            // reopening with a synthetic mvccReadPoint interferes with stats collection.
+            && !ScanUtil.isAnalyzeTable(scan);
   }
 
   @Override
