@@ -266,20 +266,32 @@ public class AuditLoggingIT extends ParallelStatsDisabledIT {
         rs.close();
       }
 
-      ResultSet rs2 = conn.createStatement().executeQuery(getLogsQuery);
-      int numOfUpserts = 0;
-      int numOfSelects = 0;
-      while (rs2.next()) {
-        String query = rs2.getString(7);
-        if (query.equals(selectQuery)) {
-          numOfSelects++;
-        } else if (query.contains("upsert into " + tableName + " values (")) {
-          numOfUpserts++;
+      // The query logger writes the log rows asynchronously. Read the log again until all of the
+      // upsert rows are present.
+      int retryCount = 10;
+      while (true) {
+        try {
+          ResultSet rs2 = conn.createStatement().executeQuery(getLogsQuery);
+          int numOfUpserts = 0;
+          int numOfSelects = 0;
+          while (rs2.next()) {
+            String query = rs2.getString(7);
+            if (query.equals(selectQuery)) {
+              numOfSelects++;
+            } else if (query.contains("upsert into " + tableName + " values (")) {
+              numOfUpserts++;
+            }
+          }
+          assertEquals(100, numOfUpserts);
+          assertTrue(numOfSelects > 0 && numOfSelects < 100);
+          break;
+        } catch (AssertionError e) {
+          if (retryCount-- <= 0) {
+            throw e;
+          }
+          Thread.sleep(4000);
         }
       }
-      assertEquals(numOfUpserts, 100);
-      assertTrue(numOfSelects > 0 && numOfSelects < 100);
-
     } finally {
       conn.close();
     }
