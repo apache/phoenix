@@ -28,17 +28,20 @@ import org.apache.hadoop.hbase.NamespaceDescriptor;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
+import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.jdbc.PhoenixDatabaseMetaData;
+import org.apache.phoenix.query.ConnectionQueryServices;
 import org.apache.phoenix.query.QueryConstants;
 import org.apache.phoenix.schema.types.PBoolean;
 import org.apache.phoenix.schema.types.PVarchar;
 import org.apache.phoenix.util.PropertiesUtil;
 import org.apache.phoenix.util.SchemaUtil;
 import org.apache.phoenix.util.TestUtil;
+import org.junit.After;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -47,6 +50,51 @@ import org.junit.experimental.categories.Category;
  */
 @Category(ParallelStatsDisabledTest.class)
 public class NamespaceSchemaMappingIT extends ParallelStatsDisabledIT {
+  private String namespace;
+  private String tableName;
+
+  /**
+   * The test maps a Phoenix table to an HBase table that has no Phoenix coprocessors. Other test
+   * classes in the same JVM drop all Phoenix tables, and that drop fails on this table. Thus this
+   * method sets the original mapping again, drops the Phoenix table, and removes the HBase tables
+   * and the namespace.
+   */
+  @After
+  public void cleanUpAfterTest() throws Exception {
+    if (namespace == null) {
+      return;
+    }
+    String phoenixFullTableName = namespace + "." + tableName;
+    try (Connection conn =
+      DriverManager.getConnection(getUrl(), PropertiesUtil.deepCopy(TestUtil.TEST_PROPERTIES))) {
+      ConnectionQueryServices services = conn.unwrap(PhoenixConnection.class).getQueryServices();
+      try (Admin admin = services.getAdmin();
+        Table metatable = admin.getConnection().getTable(SchemaUtil.getPhysicalName(
+          PhoenixDatabaseMetaData.SYSTEM_CATALOG_NAME_BYTES, services.getProps()))) {
+        // Write the flag only when the table row exists, so that no partial row is made.
+        byte[] tableKey = SchemaUtil.getTableKey(null, namespace, tableName);
+        if (metatable.exists(new Get(tableKey))) {
+          Put p = new Put(tableKey);
+          p.addColumn(QueryConstants.DEFAULT_COLUMN_FAMILY_BYTES,
+            PhoenixDatabaseMetaData.IS_NAMESPACE_MAPPED_BYTES, PBoolean.INSTANCE.toBytes(false));
+          metatable.put(p);
+          services.clearCache();
+          conn.createStatement().execute("DROP TABLE IF EXISTS " + phoenixFullTableName);
+        }
+        for (TableName name : new TableName[] { TableName.valueOf(namespace, tableName),
+          TableName.valueOf(phoenixFullTableName) }) {
+          if (admin.tableExists(name)) {
+            admin.disableTable(name);
+            admin.deleteTable(name);
+          }
+        }
+        admin.deleteNamespace(namespace);
+      }
+    } finally {
+      namespace = null;
+    }
+  }
+
   /**
    * Tests that when: There is a table created with older version of phoenix and a table created
    * with newer version having {@code QueryServices#IS_NAMESPACE_MAPPING_ENABLED} true, then there
@@ -56,9 +104,9 @@ public class NamespaceSchemaMappingIT extends ParallelStatsDisabledIT {
   @Test
   public void testBackWardCompatibility() throws Exception {
 
-    String namespace = generateUniqueName();
+    namespace = generateUniqueName();
     String schemaName = namespace;
-    String tableName = generateUniqueName();
+    tableName = generateUniqueName();
 
     String phoenixFullTableName = schemaName + "." + tableName;
     String hbaseFullTableName = schemaName + ":" + tableName;
