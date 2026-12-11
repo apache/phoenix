@@ -213,6 +213,25 @@ public class LocalIndexStoreFileScanner extends CompatLocalIndexStoreFileScanner
   }
 
   /**
+   * Compares the row of the seek key with the row prefix of the keys this scanner returns.
+   * {@link #getKeyPresentInHFiles(Cell)} can only translate a seek key whose row starts with that
+   * prefix. Other seek keys, for example data row keys when a scan reads the local index family
+   * too, cannot be translated.
+   * @return a negative number if the seek key sorts before all keys with the prefix, zero if the
+   *         row of the seek key starts with the prefix, and a positive number if the seek key sorts
+   *         after all keys with the prefix.
+   */
+  private static int compareRowWithPrefix(Cell cell, byte[] prefix) {
+    int length = Math.min(cell.getRowLength(), prefix.length);
+    int result =
+      Bytes.compareTo(cell.getRowArray(), cell.getRowOffset(), length, prefix, 0, length);
+    if (result != 0) {
+      return result;
+    }
+    return cell.getRowLength() < prefix.length ? -1 : 0;
+  }
+
+  /**
    * @param isSeek pass true for seek, false for reseek.
    */
   public boolean seekOrReseek(Cell cell, boolean isSeek) throws IOException {
@@ -225,6 +244,12 @@ public class LocalIndexStoreFileScanner extends CompatLocalIndexStoreFileScanner
         }
         return seekOrReseekToProperKey(isSeek, keyToSeek);
       }
+      // The rows of the top half start with the split row. A seek key at or after the split key
+      // that does not start with the split row sorts after all of them.
+      if (compareRowWithPrefix(cell, reader.getSplitRow()) > 0) {
+        close();
+        return false;
+      }
       keyToSeek = getKeyPresentInHFiles(cell);
       return seekOrReseekToProperKey(isSeek, keyToSeek);
     } else {
@@ -236,7 +261,16 @@ public class LocalIndexStoreFileScanner extends CompatLocalIndexStoreFileScanner
         !isSeek && reader.getRegionInfo().getStartKey().length == 0
           && reader.getSplitRow().length > reader.getRegionStartKeyInHFile().length
       ) {
-        keyToSeek = getKeyPresentInHFiles(cell);
+        // The rows of the bottom half of the first region start with zero bytes, see
+        // getNewRowkeyByRegionStartKeyReplacedWithSplitKey().
+        int result = compareRowWithPrefix(cell, new byte[reader.getSplitRow().length]);
+        if (result > 0) {
+          close();
+          return false;
+        }
+        if (result == 0) {
+          keyToSeek = getKeyPresentInHFiles(cell);
+        }
       }
     }
     return seekOrReseekToProperKey(isSeek, keyToSeek);
