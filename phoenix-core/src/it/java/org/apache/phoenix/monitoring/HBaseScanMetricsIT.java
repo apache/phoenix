@@ -483,10 +483,11 @@ public class HBaseScanMetricsIT extends BaseTest {
       Assert.assertEquals(0,
         (long) readMetrics.get(tableName).get(MetricType.BYTES_READ_FROM_BLOCKCACHE));
     }
-    Assert.assertTrue(readMetrics.get(tableName).get(MetricType.RPC_SCAN_PROCESSING_TIME) > 0);
-    // HBase measures the file system read time in whole milliseconds. A fast block read can
-    // record zero, so this method does not check the read time. The block read count and the
-    // bytes read from the file system show that the reads occurred.
+    // HBase measures these times in whole milliseconds, so a fast read can record zero. These
+    // checks make sure that the metrics are present. The block read count and the bytes read
+    // from the file system show that the reads occurred.
+    Assert.assertTrue(readMetrics.get(tableName).get(MetricType.RPC_SCAN_PROCESSING_TIME) >= 0);
+    Assert.assertTrue(readMetrics.get(tableName).get(MetricType.FS_READ_TIME) >= 0);
   }
 
   private void assertOnReadsFromBlockcache(String tableName,
