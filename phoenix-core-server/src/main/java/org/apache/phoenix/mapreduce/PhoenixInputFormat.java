@@ -109,22 +109,10 @@ public class PhoenixInputFormat<T extends DBWritable> extends InputFormat<NullWr
       }
       PhoenixConfigurationUtil.setSplitByStats(context.getConfiguration(), false);
     }
-    List<InputSplit> baseSplits = getBaseSplits(context);
-    return coalescingEnabled
-      ? RegionServerSplitCoalescer.coalesceWithGuard(baseSplits)
-      : baseSplits;
-  }
-
-  /**
-   * Generates the raw region-boundary splits (one {@link PhoenixInputSplit} per region, or per scan
-   * when splitting by stats) without any coalescing. Exposed as a seam so subclasses that need to
-   * post-process the region-granular splits (e.g. filter already-processed regions) can do so
-   * before opting into coalescing themselves.
-   */
-  protected List<InputSplit> getBaseSplits(JobContext context) throws IOException {
     final Configuration configuration = context.getConfiguration();
     final QueryPlan queryPlan = getQueryPlan(context, configuration);
-    return generateSplits(queryPlan, configuration);
+    List<InputSplit> splits = generateSplits(queryPlan, configuration);
+    return coalescingEnabled ? RegionServerSplitCoalescer.coalesceWithGuard(splits) : splits;
   }
 
   /**

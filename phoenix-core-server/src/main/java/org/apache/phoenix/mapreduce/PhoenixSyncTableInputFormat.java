@@ -79,7 +79,10 @@ public class PhoenixSyncTableInputFormat extends PhoenixInputFormat<DBWritable> 
     String targetZkQuorum = PhoenixSyncTableTool.getPhoenixSyncTableTargetZkQuorum(conf);
     Long fromTime = PhoenixSyncTableTool.getPhoenixSyncTableFromTime(conf);
     Long toTime = PhoenixSyncTableTool.getPhoenixSyncTableToTime(conf);
-    List<InputSplit> allSplits = getBaseSplits(context);
+    // Splits must stay region-granular so completed regions can be filtered below. Coalescing is
+    // applied after filtering, using this tool's own key, so never the base-class flag.
+    conf.setBoolean(SPLIT_COALESCING_ENABLED, false);
+    List<InputSplit> allSplits = super.getSplits(context);
     if (allSplits == null || allSplits.isEmpty()) {
       throw new IOException(String.format(
         "PhoenixInputFormat generated no splits for table %s. Check table exists and has regions.",

@@ -66,27 +66,31 @@ import org.junit.experimental.categories.Category;
 public class PhoenixInputFormatSplitCoalescingIT extends BaseTest {
 
   private static final int SALT_BUCKETS = 4;
+  // Small enough that this test's few rows still yield several guideposts per region.
+  private static final int GUIDEPOST_WIDTH_BYTES = 100;
   private static String tableName;
 
   @BeforeClass
   public static synchronized void doSetup() throws Exception {
     NUM_SLAVES_BASE = 2;
     setUpTestDriver(ReadOnlyProps.EMPTY_PROPS, ReadOnlyProps.EMPTY_PROPS);
-    createAndPopulateTable();
+    tableName = generateUniqueName();
+    createAndPopulateTable(tableName, "");
   }
 
   /**
    * Salting pre-splits the table into {@code SALT_BUCKETS} regions at creation, giving more than
    * one region-granular split (spread across the RegionServers) for coalescing to collapse.
+   * @param extraOptions additional table options, each starting with a comma (may be empty)
    */
-  private static void createAndPopulateTable() throws Exception {
-    tableName = generateUniqueName();
+  private static void createAndPopulateTable(String name, String extraOptions) throws Exception {
     Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
     try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
-      conn.createStatement().execute("CREATE TABLE " + tableName
-        + " (PK INTEGER NOT NULL PRIMARY KEY, V VARCHAR) SALT_BUCKETS=" + SALT_BUCKETS);
+      conn.createStatement().execute(
+        "CREATE TABLE " + name + " (PK INTEGER NOT NULL PRIMARY KEY, V VARCHAR) SALT_BUCKETS="
+          + SALT_BUCKETS + extraOptions);
       try (PreparedStatement upsert =
-        conn.prepareStatement("UPSERT INTO " + tableName + " (PK, V) VALUES (?, ?)")) {
+        conn.prepareStatement("UPSERT INTO " + name + " (PK, V) VALUES (?, ?)")) {
         for (int i = 0; i < 100; i++) {
           upsert.setInt(1, i);
           upsert.setString(2, "v" + i);
@@ -106,13 +110,7 @@ public class PhoenixInputFormatSplitCoalescingIT extends BaseTest {
       "Salted table should generate more than one region-granular split, got " + baseline.size(),
       baseline.size() > 1);
 
-    // Every region-granular split carries the host:port identity of the RegionServer hosting it.
-    Set<String> servers = new HashSet<>();
-    for (InputSplit split : baseline) {
-      String server = ((PhoenixInputSplit) split).getRegionServerName();
-      assertNotNull("Region split should have a RegionServer identity", server);
-      servers.add(server);
-    }
+    Set<String> servers = distinctServers(baseline);
 
     assertEquals("Coalescing must produce exactly one split per distinct RegionServer (host:port)",
       servers.size(), coalesced.size());
@@ -155,19 +153,71 @@ public class PhoenixInputFormatSplitCoalescingIT extends BaseTest {
   }
 
   /**
-   * Runs {@link PhoenixInputFormat#getSplits} against the live cluster with coalescing on/off.
-   * Stats splitting is set to track {@code coalescingEnabled}: off for the baseline (so it yields
-   * raw one-scan-per-region splits to compare against), on for the coalescing path (so
-   * {@code getSplits}'s own auto-disable of stats splitting is exercised).
+   * Coalescing must work when the job asks for stats-based splitting (the default). On a table with
+   * guideposts, stats splitting turns each region into several single-scan splits; coalescing must
+   * still produce one split per RegionServer and keep every scan.
+   * <p>
+   * This pins the contract, not the mechanism: {@code getSplits} also switches stats splitting off
+   * before coalescing, but that only changes the summed split length (each sub-scan split carries
+   * the full region size), which is 0 on a mini-cluster and so not observable here.
+   */
+  @Test
+  public void coalescingWithStatsSplittingEnabledCoalescesPerRegionServer() throws Exception {
+    String statsTable = generateUniqueName();
+    createAndPopulateTable(statsTable, ", GUIDE_POSTS_WIDTH=" + GUIDEPOST_WIDTH_BYTES);
+    try (Connection conn =
+      DriverManager.getConnection(getUrl(), PropertiesUtil.deepCopy(TEST_PROPERTIES))) {
+      conn.createStatement().execute("UPDATE STATISTICS " + statsTable);
+    }
+    int regionCount = getUtility().getAdmin().getRegions(TableName.valueOf(statsTable)).size();
+
+    // Precondition: stats splitting really fragments regions on this table, so the coalescing call
+    // below genuinely starts from many single-scan splits rather than one split per region.
+    List<InputSplit> statsSplits = getSplits(statsTable, true, false);
+    assertTrue("Stats splitting should fragment regions into more splits than the " + regionCount
+      + " regions, got " + statsSplits.size(), statsSplits.size() > regionCount);
+
+    List<InputSplit> regionSplits = getSplits(statsTable, false, false);
+    List<InputSplit> coalesced = getSplits(statsTable, true, true);
+
+    assertEquals("Coalescing must give one split per RegionServer even when stats splitting is on",
+      distinctServers(regionSplits).size(), coalesced.size());
+    assertEquals("Coalescing must keep exactly the scans of the uncoalesced region splits",
+      scanRanges(regionSplits), scanRanges(coalesced));
+  }
+
+  /**
+   * Runs {@link PhoenixInputFormat#getSplits} on the main table with coalescing on/off. Stats
+   * splitting tracks {@code coalescingEnabled}: off for the baseline (raw one-scan-per-region
+   * splits to compare against), on for the coalescing path. The main table has no guideposts, so
+   * stats splitting is a no-op here; for coalescing with stats splitting on, see
+   * {@link #coalescingWithStatsSplittingEnabledCoalescesPerRegionServer}.
    */
   private List<InputSplit> getSplits(boolean coalescingEnabled) throws Exception {
+    return getSplits(tableName, coalescingEnabled, coalescingEnabled);
+  }
+
+  /** Runs {@link PhoenixInputFormat#getSplits} on {@code table} with the given settings. */
+  private List<InputSplit> getSplits(String table, boolean splitByStats, boolean coalescingEnabled)
+    throws Exception {
     Configuration conf = new Configuration(getUtility().getConfiguration());
     Job job = Job.getInstance(conf);
-    PhoenixMapReduceUtil.setInput(job, DummyDBWritable.class, tableName, null, "PK");
-    PhoenixConfigurationUtil.setSplitByStats(job.getConfiguration(), coalescingEnabled);
+    PhoenixMapReduceUtil.setInput(job, DummyDBWritable.class, table, null, "PK");
+    PhoenixConfigurationUtil.setSplitByStats(job.getConfiguration(), splitByStats);
     job.getConfiguration().setBoolean(PhoenixInputFormat.SPLIT_COALESCING_ENABLED,
       coalescingEnabled);
     return new PhoenixInputFormat<DummyDBWritable>().getSplits(job);
+  }
+
+  /** The {@code host:port} identities of the RegionServers hosting the given splits. */
+  private static Set<String> distinctServers(List<InputSplit> splits) {
+    Set<String> servers = new HashSet<>();
+    for (InputSplit split : splits) {
+      String server = ((PhoenixInputSplit) split).getRegionServerName();
+      assertNotNull("Region split should have a RegionServer identity", server);
+      servers.add(server);
+    }
+    return servers;
   }
 
   private static int countScans(List<InputSplit> splits) {
