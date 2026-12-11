@@ -21,6 +21,8 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.Objects;
 import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.io.WritableUtils;
@@ -283,7 +285,8 @@ public class LiteralExpression extends BaseTerminalExpression {
   public int hashCode() {
     final int prime = 31;
     int result = 1;
-    result = prime * result + ((value == null) ? 0 : value.hashCode());
+    // A binary literal holds a byte array, so equal literals must compare the array contents.
+    result = prime * result + Arrays.deepHashCode(new Object[] { value });
     return result;
   }
 
@@ -293,10 +296,7 @@ public class LiteralExpression extends BaseTerminalExpression {
     if (obj == null) return false;
     if (getClass() != obj.getClass()) return false;
     LiteralExpression other = (LiteralExpression) obj;
-    if (value == null) {
-      if (other.value != null) return false;
-    } else if (!value.equals(other.value)) return false;
-    return true;
+    return Objects.deepEquals(value, other.value);
   }
 
   @Override
