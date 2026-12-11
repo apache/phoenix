@@ -71,9 +71,12 @@ public class OnDuplicateKeyIT extends ParallelStatsDisabledIT {
   // Each test case creates new tables. Drop them after each case, because hundreds of open
   // regions in one class exhaust the heap of the test JVM. The test driver keeps the HBase
   // table when Phoenix drops a table, so drop the HBase tables also.
+  // This class creates no schemas, so the cleanup does not drop schemas. Other classes in the
+  // same test JVM can leave catalog rows that name a schema with no schema row. A drop of such a
+  // schema fails.
   @After
   public void dropTables() throws Exception {
-    deletePriorMetaData(HConstants.LATEST_TIMESTAMP, getUrl());
+    deletePriorTables(HConstants.LATEST_TIMESTAMP, getUrl());
     disableAndDropNonSystemTables();
   }
 
