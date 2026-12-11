@@ -1018,6 +1018,24 @@ public class QueryCompilerTest extends BaseConnectionlessQueryTest {
   }
 
   @Test
+  public void testGroupByRepeatedBinaryLiteral() throws Exception {
+    // Each occurrence of a binary literal is a new expression. The GROUP BY check must find the
+    // select expression equal to the GROUP BY expression.
+    String tableName = generateUniqueName();
+    String ddl = "CREATE TABLE " + tableName + " (k varchar primary key, b varbinary)";
+    String expr = "CASE WHEN b = X'0102' THEN 1 ELSE 0 END";
+    String query = "SELECT " + expr + ", count(*) FROM " + tableName + " GROUP BY " + expr;
+    try (Connection conn = DriverManager.getConnection(getUrl())) {
+      conn.createStatement().execute(ddl);
+      conn.prepareStatement(query).executeQuery();
+    }
+    LiteralExpression first = LiteralExpression.newConstant(new byte[] { 1, 2 });
+    LiteralExpression second = LiteralExpression.newConstant(new byte[] { 1, 2 });
+    assertEquals(first, second);
+    assertEquals(first.hashCode(), second.hashCode());
+  }
+
+  @Test
   public void testRegexpSubstrSetScanKeys() throws Exception {
     // First test scan keys are set when the offset is 0 or 1.
     String query = "SELECT host FROM ptsdb WHERE regexp_substr(inst, '[a-zA-Z]+') = 'abc'";
