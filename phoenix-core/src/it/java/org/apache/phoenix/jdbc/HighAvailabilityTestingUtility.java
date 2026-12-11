@@ -54,6 +54,7 @@ import org.apache.commons.lang3.RandomUtils;
 import org.apache.curator.framework.CuratorFramework;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.*;
+import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.ipc.PhoenixRpcSchedulerFactory;
 import org.apache.hadoop.hbase.ipc.RpcExecutor;
@@ -675,7 +676,6 @@ public class HighAvailabilityTestingUtility {
       conf.set(RpcExecutor.CALL_QUEUE_TYPE_CONF_KEY,
         RpcExecutor.CALL_QUEUE_TYPE_DEADLINE_CONF_VALUE);
       conf.setInt("hbase.regionserver.metahandler.count", 2);
-      conf.setInt(HConstants.MASTER_HANDLER_COUNT, 2);
       conf.setInt("dfs.namenode.handler.count", 2);
       conf.setInt("dfs.namenode.service.handler.count", 2);
       conf.setInt("dfs.datanode.handler.count", 2);
@@ -742,7 +742,7 @@ public class HighAvailabilityTestingUtility {
   public static HighAvailabilityGroup getHighAvailibilityGroup(String jdbcUrl,
     Properties clientProperties) throws TimeoutException, InterruptedException {
     AtomicReference<HighAvailabilityGroup> haGroupRef = new AtomicReference<>();
-    GenericTestUtils.waitFor(() -> {
+    Waiter.waitFor(HBaseConfiguration.create(), 180_000, 1000, () -> {
       try {
         Optional<HighAvailabilityGroup> haGroup =
           HighAvailabilityGroup.get(jdbcUrl, clientProperties);
@@ -754,7 +754,7 @@ public class HighAvailabilityTestingUtility {
       } catch (SQLException throwables) {
         return false;
       }
-    }, 1_000, 180_000);
+    });
     return haGroupRef.get();
   }
 

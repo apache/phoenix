@@ -45,7 +45,6 @@ import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.Cell;
-import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Result;
@@ -53,7 +52,6 @@ import org.apache.hadoop.hbase.client.ResultScanner;
 import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.coprocessor.ObserverContext;
-import org.apache.hadoop.hbase.coprocessor.RegionCoprocessorEnvironment;
 import org.apache.hadoop.hbase.coprocessor.SimpleRegionObserver;
 import org.apache.phoenix.end2end.NeedsOwnMiniClusterTest;
 import org.apache.phoenix.exception.PhoenixParserException;
@@ -1168,7 +1166,7 @@ public class UncoveredGlobalIndexRegionScannerIT extends BaseTest {
     try (ResultScanner scanner = index.getScanner(scan)) {
       for (Result result : scanner) {
         for (Cell cell : result.rawCells()) {
-          if (CellUtil.isDeleteFamily(cell)) {
+          if (cell.getType() == Cell.Type.DeleteFamily) {
             foundDelete = true;
             assertEquals("Stale-entry deletion must use the data row timestamp", dataTimestamp,
               cell.getTimestamp());
@@ -1244,8 +1242,7 @@ public class UncoveredGlobalIndexRegionScannerIT extends BaseTest {
     }
 
     @Override
-    public void preScannerOpen(final ObserverContext<RegionCoprocessorEnvironment> c,
-      final Scan scan) {
+    public void preScannerOpen(final ObserverContext c, final Scan scan) {
       if (scan.getFilter() instanceof SkipScanFilter) {
         List<List<KeyRange>> slots = ((SkipScanFilter) scan.getFilter()).getSlots();
         for (List<KeyRange> ranges : slots) {

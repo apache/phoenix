@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.ExtendedCell;
 import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.PrivateCellUtil;
@@ -68,7 +69,7 @@ final class ProtoDescriptorLinkMutations {
         if (m instanceof Put) {
           for (List<Cell> family : m.getFamilyCellMap().values()) {
             for (Cell cell : family) {
-              PrivateCellUtil.updateLatestStamp(cell, now);
+              PrivateCellUtil.updateLatestStamp((ExtendedCell) cell, now);
             }
           }
         }

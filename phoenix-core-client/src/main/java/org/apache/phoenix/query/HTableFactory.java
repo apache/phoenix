@@ -22,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.Table;
+import org.apache.hadoop.hbase.util.VersionInfo;
 
 /**
  * Creates clients to access HBase tables.
@@ -42,6 +43,9 @@ public interface HTableFactory {
    * Default implementation. Uses standard HBase HTables.
    */
   static class HTableFactoryImpl implements HTableFactory {
+    private static final boolean IS_HBASE_3_OR_HIGHER =
+      VersionInfo.compareVersion(VersionInfo.getVersion(), "3.0.0") >= 0;
+
     @Override
     public Table getTable(byte[] tableName, Connection connection, ExecutorService pool)
       throws IOException {
@@ -55,7 +59,11 @@ public interface HTableFactory {
       if (pool == null) {
         return connection.getTable(TableName.valueOf(tableName));
       } else {
-        return connection.getTable(TableName.valueOf(tableName), pool);
+        Table table = connection.getTable(TableName.valueOf(tableName), pool);
+        if (IS_HBASE_3_OR_HIGHER) {
+          return new ThreadPoolDelegatingTable(table, pool);
+        }
+        return table;
       }
     }
   }

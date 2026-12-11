@@ -1322,8 +1322,7 @@ public class ScanUtil {
   }
 
   public static boolean isEmptyColumn(Cell cell, byte[] emptyCF, byte[] emptyCQ) {
-    return CellUtil.matchingFamily(cell, emptyCF, 0, emptyCF.length)
-      && CellUtil.matchingQualifier(cell, emptyCQ, 0, emptyCQ.length);
+    return CellUtil.matchingFamily(cell, emptyCF) && CellUtil.matchingQualifier(cell, emptyCQ);
   }
 
   public static long getMaxTimestamp(List<Cell> cellList) {
@@ -1674,8 +1673,14 @@ public class ScanUtil {
   }
 
   public static void getDummyResult(byte[] rowKey, List<Cell> result) {
-    Cell keyValue = PhoenixKeyValueUtil.newKeyValue(rowKey, 0, rowKey.length, EMPTY_BYTE_ARRAY,
-      EMPTY_BYTE_ARRAY, 0, EMPTY_BYTE_ARRAY, 0, EMPTY_BYTE_ARRAY.length);
+    getDummyResult(rowKey, -1L, result);
+  }
+
+  public static void getDummyResult(byte[] rowKey, long mvccReadPoint, List<Cell> result) {
+    int rowKeyLength = rowKey == null ? 0 : rowKey.length;
+    byte[] value = mvccReadPoint >= 0 ? Bytes.toBytes(mvccReadPoint) : EMPTY_BYTE_ARRAY;
+    Cell keyValue = PhoenixKeyValueUtil.newKeyValue(rowKey, 0, rowKeyLength, EMPTY_BYTE_ARRAY,
+            EMPTY_BYTE_ARRAY, 0, value, 0, value.length);
     result.add(keyValue);
   }
 
@@ -1703,11 +1708,11 @@ public class ScanUtil {
     return isDummy(cell);
   }
 
-  public static boolean isDummy(List<Cell> result) {
+  public static boolean isDummy(List result) {
     if (result.size() != 1) {
       return false;
     }
-    Cell cell = result.get(0);
+    Cell cell = (Cell) result.get(0);
     return isDummy(cell);
   }
 

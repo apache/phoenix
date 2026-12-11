@@ -319,7 +319,7 @@ public class TableResultIterator implements ResultIterator {
           if (ScanUtil.isReversed(scan)) {
             ScanUtil.setupReverseScan(scan);
           }
-          this.scanIterator = new ScanningResultIterator(htable.getScanner(scan), scan,
+          this.scanIterator = new ScanningResultIterator(htable.getScanner(scan), htable, scan,
             scanMetricsHolder, plan.getContext(), isMapReduceContext, maxQueryEndTime);
         } catch (IOException e) {
           Closeables.closeQuietly(htable);

@@ -47,18 +47,10 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.hbase.AuthUtil;
-import org.apache.hadoop.hbase.Coprocessor;
-import org.apache.hadoop.hbase.CoprocessorEnvironment;
-import org.apache.hadoop.hbase.HBaseTestingUtility;
-import org.apache.hadoop.hbase.LocalHBaseCluster;
-import org.apache.hadoop.hbase.MiniHBaseCluster;
-import org.apache.hadoop.hbase.NamespaceDescriptor;
-import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.*;
 import org.apache.hadoop.hbase.Waiter.Predicate;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.coprocessor.RegionCoprocessorEnvironment;
-import org.apache.hadoop.hbase.protobuf.ProtobufUtil;
 import org.apache.hadoop.hbase.protobuf.generated.AccessControlProtos;
 import org.apache.hadoop.hbase.regionserver.HRegion;
 import org.apache.hadoop.hbase.security.AccessDeniedException;
@@ -69,6 +61,7 @@ import org.apache.hadoop.hbase.security.access.AccessController;
 import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.access.UserPermission;
 import org.apache.hadoop.hbase.util.JVMClusterUtil.RegionServerThread;
+import org.apache.phoenix.compat.hbase.CompatUtil;
 import org.apache.phoenix.coprocessorclient.MetaDataProtocol;
 import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.jdbc.PhoenixDatabaseMetaData;
@@ -76,13 +69,14 @@ import org.apache.phoenix.jdbc.PhoenixStatement;
 import org.apache.phoenix.query.BaseTest;
 import org.apache.phoenix.query.QueryConstants;
 import org.apache.phoenix.query.QueryServices;
+import org.apache.phoenix.query.QueryServicesOptions;
 import org.apache.phoenix.schema.NewerSchemaAlreadyExistsException;
 import org.apache.phoenix.schema.TableNotFoundException;
 import org.apache.phoenix.util.PhoenixRuntime;
+import org.apache.phoenix.util.ReadOnlyProps;
 import org.apache.phoenix.util.SchemaUtil;
-import org.junit.Before;
-import org.junit.FixMethodOrder;
-import org.junit.Test;
+import org.junit.*;
+import org.junit.experimental.categories.Category;
 import org.junit.runners.MethodSorters;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -93,8 +87,11 @@ import org.apache.phoenix.thirdparty.com.google.common.collect.Maps;
 
 import org.apache.hadoop.hbase.shaded.protobuf.ResponseConverter;
 
+@Category(NeedsOwnMiniClusterTest.class)
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
 public abstract class BasePermissionsIT extends BaseTest {
+
+  private static String tmpDir;
 
   private static final Logger LOGGER = LoggerFactory.getLogger(BasePermissionsIT.class);
 
@@ -102,7 +99,7 @@ public abstract class BasePermissionsIT extends BaseTest {
 
   private static final String SUPER_USER = System.getProperty("user.name");
 
-  static HBaseTestingUtility testUtil;
+  static IntegrationTestingUtility testUtil;
   private static final Set<String> PHOENIX_SYSTEM_TABLES =
     new HashSet<>(Arrays.asList("SYSTEM.CATALOG", "SYSTEM.SEQUENCE", "SYSTEM.STATS",
       "SYSTEM.FUNCTION", "SYSTEM.MUTEX", "SYSTEM.CHILD_LINK", "SYSTEM.TRANSFORM",
@@ -166,7 +163,7 @@ public abstract class BasePermissionsIT extends BaseTest {
 
   BasePermissionsIT(final boolean isNamespaceMapped) throws Exception {
     this.isNamespaceMapped = isNamespaceMapped;
-    this.tableName = generateUniqueName();
+    this.tableName = BaseTest.generateUniqueName();
   }
 
   static void initCluster(boolean isNamespaceMapped) throws Exception {
@@ -175,57 +172,90 @@ public abstract class BasePermissionsIT extends BaseTest {
 
   static void initCluster(boolean isNamespaceMapped, boolean useCustomAccessController)
     throws Exception {
-    if (null != testUtil) {
-      testUtil.shutdownMiniCluster();
-      testUtil = null;
+    if (
+      clusterInitialized && Boolean.valueOf(isNamespaceMapped).equals(
+        utility.getConfiguration().getBoolean(QueryServices.IS_NAMESPACE_MAPPING_ENABLED, true))
+    ) {
+      // Perf optimization: no need to re-initialize the minicluster
+      return;
+    } else {
+      // This has been known to cause flakeyness
+      // Maybe we're gonna have to refactor the namespace
+      if (clusterInitialized) {
+        deletePriorMetaData(HConstants.LATEST_TIMESTAMP, url);
+        tearDownMiniCluster(0);
+        System.setProperty("java.io.tmpdir", tmpDir);
+      } else {
+        tmpDir = System.getProperty("java.io.tmpdir");
+      }
+      Map<String, String> serverProps = Maps.newHashMapWithExpectedSize(2);
+      serverProps.put(QueryServices.STATS_GUIDEPOST_WIDTH_BYTES_ATTRIB, Long.toString(20));
+      serverProps.put(QueryServices.MAX_SERVER_METADATA_CACHE_TIME_TO_LIVE_MS_ATTRIB,
+        Long.toString(5));
+      serverProps.put(QueryServices.EXTRA_JDBC_ARGUMENTS_ATTRIB,
+        QueryServicesOptions.DEFAULT_EXTRA_JDBC_ARGUMENTS);
+      serverProps.put(QueryServices.INDEX_REBUILD_PAGE_SIZE_IN_ROWS, Long.toString(8));
+      serverProps.put(QueryServices.TRANSACTIONS_ENABLED, Boolean.TRUE.toString());
+      serverProps.put(QueryServices.IS_NAMESPACE_MAPPING_ENABLED,
+        Boolean.toString(isNamespaceMapped));
+
+      serverProps.put(QueryServices.USE_STATS_FOR_PARALLELIZATION, Boolean.toString(true));
+      serverProps.put(QueryServices.STATS_UPDATE_FREQ_MS_ATTRIB, Long.toString(5));
+      serverProps.put(QueryServices.FORCE_ROW_KEY_ORDER_ATTRIB, Boolean.TRUE.toString());
+
+      enablePhoenixHBaseAuthorization(serverProps, useCustomAccessController);
+      configureNamespacesOnServer(serverProps, isNamespaceMapped);
+      configureStatsConfigurations(serverProps);
+
+      serverProps.put(LocalHBaseCluster.ASSIGN_RANDOM_PORTS, Boolean.toString(true));
+      // Restore pre-2.5.14 RPC scheduling defaults to avoid circular RPC deadlock
+      // where RS handler -> Master (getUserPermissions) -> RS (Get on hbase:acl)
+      // HBASE-29837 changed MetaRWQueueRpcExecutor defaults causing handler starvation
+      serverProps.put("hbase.ipc.server.metacallqueue.scan.ratio", Float.toString(0f));
+      serverProps.put("hbase.ipc.server.metacallqueue.read.ratio", Float.toString(0.9f));
+      serverProps.put("hbase.ipc.server.metacallqueue.handler.factor", Float.toString(0.1f));
+      // HBASE-29141 changed queue length defaults to -1 (per-handler calculation),
+      // restore explicit queue length to avoid undersized queues with few handlers
+      serverProps.put("hbase.ipc.server.max.callqueue.length", Integer.toString(1024));
+      serverProps.put("hbase.ipc.server.priority.max.callqueue.length", Integer.toString(1024));
+
+      setUpTestDriver(new ReadOnlyProps(serverProps.entrySet().iterator()));
     }
 
-    testUtil = new HBaseTestingUtility();
+    testUtil = utility;
+    Configuration config = utility.getConfiguration();
 
-    Configuration config = testUtil.getConfiguration();
-    enablePhoenixHBaseAuthorization(config, useCustomAccessController);
-    configureNamespacesOnServer(config, isNamespaceMapped);
-    configureStatsConfigurations(config);
-    config.setBoolean(LocalHBaseCluster.ASSIGN_RANDOM_PORTS, true);
-    // Restore pre-2.5.14 RPC scheduling defaults to avoid circular RPC deadlock
-    // where RS handler -> Master (getUserPermissions) -> RS (Get on hbase:acl)
-    // HBASE-29837 changed MetaRWQueueRpcExecutor defaults causing handler starvation
-    config.setFloat("hbase.ipc.server.metacallqueue.scan.ratio", 0f);
-    config.setFloat("hbase.ipc.server.metacallqueue.read.ratio", 0.9f);
-    config.setFloat("hbase.ipc.server.metacallqueue.handler.factor", 0.1f);
-    // HBASE-29141 changed queue length defaults to -1 (per-handler calculation),
-    // restore explicit queue length to avoid undersized queues with few handlers
-    config.setInt("hbase.ipc.server.max.callqueue.length", 1024);
-    config.setInt("hbase.ipc.server.priority.max.callqueue.length", 1024);
-    BaseTest.setPhoenixRegionServerEndpoint(config);
-
-    testUtil.startMiniCluster(1);
     superUser1 = User.createUserForTesting(config, SUPER_USER, new String[0]);
     superUser2 = User.createUserForTesting(config, "superUser2", new String[0]);
 
   }
 
+  @AfterClass
+  public static void deleteClusterData() throws Exception {
+    deletePriorMetaData(HConstants.LATEST_TIMESTAMP, url);
+  }
+
   @Before
   public void initUsersAndTables() {
-    Configuration configuration = testUtil.getConfiguration();
+    Configuration configuration = utility.getConfiguration();
 
-    regularUser1 = User.createUserForTesting(configuration, "regularUser1_" + generateUniqueName(),
-      new String[0]);
-    regularUser2 = User.createUserForTesting(configuration, "regularUser2_" + generateUniqueName(),
-      new String[0]);
-    regularUser3 = User.createUserForTesting(configuration, "regularUser3_" + generateUniqueName(),
-      new String[0]);
-    regularUser4 = User.createUserForTesting(configuration, "regularUser4_" + generateUniqueName(),
-      new String[0]);
+    regularUser1 = User.createUserForTesting(configuration,
+      "regularUser1_" + BaseTest.generateUniqueName(), new String[0]);
+    regularUser2 = User.createUserForTesting(configuration,
+      "regularUser2_" + BaseTest.generateUniqueName(), new String[0]);
+    regularUser3 = User.createUserForTesting(configuration,
+      "regularUser3_" + BaseTest.generateUniqueName(), new String[0]);
+    regularUser4 = User.createUserForTesting(configuration,
+      "regularUser4_" + BaseTest.generateUniqueName(), new String[0]);
 
-    groupUser = User.createUserForTesting(testUtil.getConfiguration(),
-      "groupUser_" + generateUniqueName(), new String[] { GROUP_SYSTEM_ACCESS });
+    groupUser = User.createUserForTesting(configuration,
+      "groupUser_" + BaseTest.generateUniqueName(), new String[] { GROUP_SYSTEM_ACCESS });
 
     unprivilegedUser = User.createUserForTesting(configuration,
-      "unprivilegedUser_" + generateUniqueName(), new String[0]);
+      "unprivilegedUser_" + BaseTest.generateUniqueName(), new String[0]);
 
-    schemaName = generateUniqueName();
-    tableName = generateUniqueName();
+    schemaName = BaseTest.generateUniqueName();
+    tableName = BaseTest.generateUniqueName();
     fullTableName = schemaName + "." + tableName;
     idx1TableName = tableName + "_IDX1";
     idx2TableName = tableName + "_IDX2";
@@ -235,42 +265,47 @@ public abstract class BasePermissionsIT extends BaseTest {
     view2TableName = tableName + "_V2";
   }
 
-  static void enablePhoenixHBaseAuthorization(Configuration config,
+  static void enablePhoenixHBaseAuthorization(Map<String, String> serverProps,
     boolean useCustomAccessController) {
-    config.set("hbase.superuser", SUPER_USER + "," + "superUser2");
-    config.set("hbase.security.authorization", Boolean.TRUE.toString());
-    config.set("hbase.security.exec.permission.checks", Boolean.TRUE.toString());
+    serverProps.put("hbase.superuser", SUPER_USER + "," + "superUser2");
+    serverProps.put("hbase.security.authorization", Boolean.TRUE.toString());
+
+    serverProps.put("hbase.security.exec.permission.checks", Boolean.TRUE.toString());
     if (useCustomAccessController) {
-      config.set("hbase.coprocessor.master.classes", CustomAccessController.class.getName());
-      config.set("hbase.coprocessor.region.classes", CustomAccessController.class.getName());
-      config.set("hbase.coprocessor.regionserver.classes", CustomAccessController.class.getName());
+      serverProps.put("hbase.coprocessor.master.classes", CustomAccessController.class.getName());
+      serverProps.put("hbase.coprocessor.region.classes", CustomAccessController.class.getName());
+      serverProps.put("hbase.coprocessor.regionserver.classes",
+        CustomAccessController.class.getName());
     } else {
-      config.set("hbase.coprocessor.master.classes",
+      serverProps.put("hbase.coprocessor.master.classes",
         "org.apache.hadoop.hbase.security.access.AccessController");
-      config.set("hbase.coprocessor.region.classes",
+      serverProps.put("hbase.coprocessor.region.classes",
         "org.apache.hadoop.hbase.security.access.AccessController");
-      config.set("hbase.coprocessor.regionserver.classes",
+      serverProps.put("hbase.coprocessor.regionserver.classes",
         "org.apache.hadoop.hbase.security.access.AccessController");
     }
-    config.set(QueryServices.PHOENIX_ACLS_ENABLED, "true");
+    serverProps.put(QueryServices.PHOENIX_ACLS_ENABLED, "true");
 
-    config.set("hbase.regionserver.wal.codec",
+    serverProps.put("hbase.regionserver.wal.codec",
       "org.apache.hadoop.hbase.regionserver.wal.IndexedWALEditCodec");
   }
 
-  static void configureNamespacesOnServer(Configuration conf, boolean isNamespaceMapped) {
-    conf.set(QueryServices.IS_NAMESPACE_MAPPING_ENABLED, Boolean.toString(isNamespaceMapped));
+  static void configureNamespacesOnServer(Map<String, String> serverProps,
+    boolean isNamespaceMapped) {
+    serverProps.put(QueryServices.IS_NAMESPACE_MAPPING_ENABLED,
+      Boolean.toString(isNamespaceMapped));
   }
 
-  static void configureStatsConfigurations(Configuration conf) {
-    conf.set(QueryServices.STATS_GUIDEPOST_WIDTH_BYTES_ATTRIB, Long.toString(20));
-    conf.set(QueryServices.STATS_UPDATE_FREQ_MS_ATTRIB, Long.toString(5));
-    conf.set(QueryServices.MAX_SERVER_METADATA_CACHE_TIME_TO_LIVE_MS_ATTRIB, Long.toString(5));
-    conf.set(QueryServices.USE_STATS_FOR_PARALLELIZATION, Boolean.toString(true));
+  static void configureStatsConfigurations(Map<String, String> serverProps) {
+    serverProps.put(QueryServices.STATS_GUIDEPOST_WIDTH_BYTES_ATTRIB, Long.toString(20));
+    serverProps.put(QueryServices.STATS_UPDATE_FREQ_MS_ATTRIB, Long.toString(5));
+    serverProps.put(QueryServices.MAX_SERVER_METADATA_CACHE_TIME_TO_LIVE_MS_ATTRIB,
+      Long.toString(5));
+    serverProps.put(QueryServices.USE_STATS_FOR_PARALLELIZATION, Boolean.toString(true));
   }
 
-  public static HBaseTestingUtility getUtility() {
-    return testUtil;
+  public static IntegrationTestingUtility getUtility() {
+    return utility;
   }
 
   // Utility functions to grant permissions with HBase API
@@ -374,12 +409,12 @@ public abstract class BasePermissionsIT extends BaseTest {
   }
 
   protected static String getUrl() {
-    return "jdbc:phoenix:localhost:" + testUtil.getZkCluster().getClientPort() + ":/hbase";
+    return "jdbc:phoenix+zk:localhost:" + utility.getZkCluster().getClientPort() + ":/hbase";
   }
 
   private static Set<String> getHBaseTables() throws IOException {
     Set<String> tables = new HashSet<>();
-    for (TableName tn : testUtil.getAdmin().listTableNames()) {
+    for (TableName tn : utility.getAdmin().listTableNames()) {
       tables.add(tn.getNameAsString());
     }
     return tables;
@@ -458,7 +493,7 @@ public abstract class BasePermissionsIT extends BaseTest {
     };
   }
 
-  private AccessTestAction revokePermissions(final Object ug, final String tableOrSchemaList,
+  protected AccessTestAction revokePermissions(final Object ug, final String tableOrSchemaList,
     final boolean isSchema) throws SQLException {
     return revokePermissions(ug, Collections.singleton(tableOrSchemaList), isSchema);
   }
@@ -1162,8 +1197,7 @@ public abstract class BasePermissionsIT extends BaseTest {
       // TableNotFoundException since SYSCAT doesn't exist
       // 2. Any other client --> Gets ADE, runs client server compatibility check again and gets
       // AccessDeniedException since it doesn't have EXEC perms
-      verifyDenied(getConnectionAction(), org.apache.hadoop.hbase.TableNotFoundException.class,
-        regularUser1);
+      verifyDenied(getConnectionAction(), AccessDeniedException.class, regularUser1);
     }
 
     // Initialize Phoenix to avoid timeouts later
@@ -1676,8 +1710,8 @@ public abstract class BasePermissionsIT extends BaseTest {
 
   @Test
   public void testUpsertIntoImmutableTable() throws Throwable {
-    final String schema = generateUniqueName();
-    final String tableName = generateUniqueName();
+    final String schema = BaseTest.generateUniqueName();
+    final String tableName = BaseTest.generateUniqueName();
     final String phoenixTableName = schema + "." + tableName;
     grantSystemTableAccess();
     superUser1.runAs(new PrivilegedExceptionAction<Void>() {
@@ -1879,7 +1913,7 @@ public abstract class BasePermissionsIT extends BaseTest {
         final List<UserPermission> perms = new ArrayList<>();
         if (request.getType() == AccessControlProtos.Permission.Type.Table) {
           final TableName table =
-            request.hasTableName() ? ProtobufUtil.toTableName(request.getTableName()) : null;
+            request.hasTableName() ? CompatUtil.toTableName(request.getTableName()) : null;
           perms.addAll(AccessControlClient.getUserPermissions(connection, table.getNameAsString()));
         } else if (request.getType() == AccessControlProtos.Permission.Type.Namespace) {
           final String namespace =
@@ -1906,19 +1940,20 @@ public abstract class BasePermissionsIT extends BaseTest {
   }
 
   // Based on org.apache.hadoop.hbase.security.access.SecureTestUtil, which is not visible here.
-  private static List<AccessController> getAccessControllers(MiniHBaseCluster cluster) {
+  private static List<AccessController> getAccessControllers() {
     List<AccessController> result = Lists.newArrayList();
     // The master checks grant, revoke and DDL requests against its own permission cache.
     // Thus the wait must also include the master.
     // The lookup uses the class type. Thus it also finds subclasses of AccessController.
-    AccessController masterAc =
-      cluster.getMaster().getMasterCoprocessorHost().findCoprocessor(AccessController.class);
+    AccessController masterAc = (AccessController) utility.getHBaseCluster().getMaster()
+            .getMasterCoprocessorHost().findCoprocessor(AccessController.class.getName());
     if (masterAc != null) {
       result.add(masterAc);
     }
-    for (RegionServerThread t : cluster.getLiveRegionServerThreads()) {
+    for (RegionServerThread t : utility.getHBaseCluster().getLiveRegionServerThreads()) {
       for (HRegion region : t.getRegionServer().getOnlineRegionsLocalContext()) {
-        Coprocessor cp = region.getCoprocessorHost().findCoprocessor(AccessController.class);
+        Coprocessor cp =
+                region.getCoprocessorHost().findCoprocessor(AccessController.class.getName());
         if (cp != null) {
           result.add((AccessController) cp);
         }
@@ -1936,9 +1971,9 @@ public abstract class BasePermissionsIT extends BaseTest {
 
   // Copied from org.apache.hadoop.hbase.security.access.SecureTestUtil because it's not visible
   // there
-  private static Map<AccessController, Long> getAuthManagerMTimes(MiniHBaseCluster cluster) {
+  private static Map<AccessController, Long> getAuthManagerMTimes() {
     Map<AccessController, Long> result = Maps.newHashMap();
-    for (AccessController ac : getAccessControllers(cluster)) {
+    for (AccessController ac : getAccessControllers()) {
       result.put(ac, ac.getAuthManager().getMTime());
     }
     return result;
@@ -1947,9 +1982,9 @@ public abstract class BasePermissionsIT extends BaseTest {
   // Copied from org.apache.hadoop.hbase.security.access.SecureTestUtil because it's not visible
   // there
   @SuppressWarnings("rawtypes")
-  public static void updateACLs(final HBaseTestingUtility util, Callable c) throws Exception {
+  public static void updateACLs(final IntegrationTestingUtility util, Callable c) throws Exception {
     // Get the current mtimes for all access controllers
-    final Map<AccessController, Long> oldMTimes = getAuthManagerMTimes(util.getHBaseCluster());
+    final Map<AccessController, Long> oldMTimes = getAuthManagerMTimes();
 
     // Run the update action
     c.call();
@@ -1958,7 +1993,7 @@ public abstract class BasePermissionsIT extends BaseTest {
     util.waitFor(WAIT_TIME, 100, new Predicate<IOException>() {
       @Override
       public boolean evaluate() {
-        Map<AccessController, Long> mtimes = getAuthManagerMTimes(util.getHBaseCluster());
+        Map<AccessController, Long> mtimes = getAuthManagerMTimes();
         for (Map.Entry<AccessController, Long> e : mtimes.entrySet()) {
           if (!oldMTimes.containsKey(e.getKey())) {
             LOGGER.error("Snapshot of AccessController state does not include instance on "

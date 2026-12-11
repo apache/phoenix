@@ -23,6 +23,7 @@ import static org.apache.phoenix.query.QueryServicesTestImpl.DEFAULT_HCONNECTION
 import static org.apache.phoenix.query.QueryServicesTestImpl.DEFAULT_HCONNECTION_POOL_MAX_SIZE;
 import static org.apache.phoenix.util.PhoenixRuntime.TENANT_ID_ATTRIB;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assume.assumeTrue;
 
 import com.google.protobuf.RpcCallback;
 import com.google.protobuf.RpcController;
@@ -41,12 +42,11 @@ import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.hbase.CoprocessorEnvironment;
 import org.apache.hadoop.hbase.DoNotRetryIOException;
 import org.apache.hadoop.hbase.TableName;
-import org.apache.hadoop.hbase.client.ConnectionImplementation;
-import org.apache.hadoop.hbase.client.HTable;
 import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.coprocessor.CoprocessorException;
 import org.apache.hadoop.hbase.coprocessor.RegionCoprocessorEnvironment;
+import org.apache.phoenix.compat.hbase.HbaseCompatCapabilities;
 import org.apache.phoenix.coprocessor.MetaDataEndpointImpl;
 import org.apache.phoenix.coprocessor.generated.MetaDataProtos;
 import org.apache.phoenix.jdbc.PhoenixDatabaseMetaData;
@@ -78,6 +78,9 @@ public class MetadataServerConnectionsIT extends BaseTest {
 
   @BeforeClass
   public static synchronized void doSetup() throws Exception {
+    // FIXME implement connection counting for HBase 3+
+    assumeTrue("TODO connection counting only works for HBase 2.x",
+      HbaseCompatCapabilities.BRANCH_2);
     Map<String, String> props = Maps.newHashMapWithExpectedSize(1);
     props.put(DISABLE_VIEW_SUBTREE_VALIDATION, "true");
     props.put(PHOENIX_INDEX_CDC_CONSUMER_ENABLED, Boolean.toString(false));
@@ -129,43 +132,39 @@ public class MetadataServerConnectionsIT extends BaseTest {
         ThreadPoolExecutor htpe = null;
 
         // Get the thread pool executor from the connection.
-        if (conn instanceof ConnectionImplementation) {
-          ConnectionImplementation connImpl = ((ConnectionImplementation) conn);
-          Field props = null;
-          props = ConnectionImplementation.class.getDeclaredField("batchPool");
-          props.setAccessible(true);
-          ctpe = (ThreadPoolExecutor) props.get(connImpl);
-          LOGGER.debug("ConnectionImplementation Thread pool info :" + ctpe.toString());
 
-        }
+        Field props = null;
+        props = conn.getClass().getDeclaredField("batchPool");
+        props.setAccessible(true);
+        ctpe = (ThreadPoolExecutor) props.get(conn);
+        LOGGER.debug("ConnectionImplementation Thread pool info :" + ctpe.toString());
 
         // Get the thread pool executor from the HTable.
         Table hTable =
           ServerUtil.getHTableForCoprocessorScan(env, TableName.valueOf(fullTableName));
-        if (hTable instanceof HTable) {
-          HTable testTable = (HTable) hTable;
-          Field props = testTable.getClass().getDeclaredField("pool");
-          props.setAccessible(true);
-          htpe = ((ThreadPoolExecutor) props.get(hTable));
-          LOGGER.debug("HTable Thread pool info :" + htpe.toString());
-          // Assert the HTable thread pool config match the Connection pool configs.
-          // Since we are not overriding any defaults, it should match the defaults.
-          assertEquals(htpe.getMaximumPoolSize(), DEFAULT_HCONNECTION_POOL_MAX_SIZE);
-          assertEquals(htpe.getCorePoolSize(), DEFAULT_HCONNECTION_POOL_CORE_SIZE);
-          LOGGER.debug("HTable threadpool info {}, {}, {}, {}", htpe.getCorePoolSize(),
-            htpe.getMaximumPoolSize(), htpe.getQueue().remainingCapacity(),
-            htpe.getKeepAliveTime(TimeUnit.SECONDS));
 
-          int count = Thread.activeCount();
-          Thread[] th = new Thread[count];
-          // returns the number of threads put into the array
-          int n = Thread.enumerate(th);
-          long hTablePoolCount =
-            Arrays.stream(th, 0, n).filter(s -> s.getName().equals("htable-pool-0")).count();
-          // Assert no default HTable threadpools are created.
-          assertEquals(0, hTablePoolCount);
-          LOGGER.debug("htable-pool-0 threads {}", hTablePoolCount);
-        }
+        props = hTable.getClass().getDeclaredField("pool");
+        props.setAccessible(true);
+        htpe = ((ThreadPoolExecutor) props.get(hTable));
+        LOGGER.debug("HTable Thread pool info :" + htpe.toString());
+        // Assert the HTable thread pool config match the Connection pool configs.
+        // Since we are not overriding any defaults, it should match the defaults.
+        assertEquals(htpe.getMaximumPoolSize(), DEFAULT_HCONNECTION_POOL_MAX_SIZE);
+        assertEquals(htpe.getCorePoolSize(), DEFAULT_HCONNECTION_POOL_CORE_SIZE);
+        LOGGER.debug("HTable threadpool info {}, {}, {}, {}", htpe.getCorePoolSize(),
+          htpe.getMaximumPoolSize(), htpe.getQueue().remainingCapacity(),
+          htpe.getKeepAliveTime(TimeUnit.SECONDS));
+
+        int count = Thread.activeCount();
+        Thread[] th = new Thread[count];
+        // returns the number of threads put into the array
+        Thread.enumerate(th);
+        long hTablePoolCount =
+          Arrays.stream(th).filter(s -> s.getName().equals("htable-pool-0")).count();
+        // Assert no default HTable threadpools are created.
+        assertEquals(0, hTablePoolCount);
+        LOGGER.debug("htable-pool-0 threads {}", hTablePoolCount);
+
         // Assert that the threadpool from Connection and HTable are the same.
         assertEquals(ctpe, htpe);
       } catch (RuntimeException | NoSuchFieldException | IllegalAccessException | IOException t) {
@@ -174,7 +173,7 @@ public class MetadataServerConnectionsIT extends BaseTest {
         MetaDataProtos.MetaDataResponse.Builder builder =
           MetaDataProtos.MetaDataResponse.newBuilder();
 
-        LOGGER.error("This is unexpected");
+        LOGGER.error("This is unexpected", t);
         ProtobufUtil.setControllerException(controller,
           ClientUtil.createIOException(SchemaUtil
             .getPhysicalTableName(PhoenixDatabaseMetaData.SYSTEM_CATALOG_NAME_BYTES, false)

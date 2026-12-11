@@ -2312,7 +2312,7 @@ public class PhoenixSyncTableToolIT {
     try (Admin admin = cluster.getConnection().getAdmin()) {
       admin.flush(hbaseTableName);
     }
-    TestUtil.majorCompact(cluster, hbaseTableName);
+    cluster.compact(hbaseTableName, true);
   }
 
   /**

@@ -45,6 +45,7 @@
   </licenses>
 
   <modules>
+    <module>phoenix-hbase-compat-3.0.0</module>
     <module>phoenix-hbase-compat-2.6.4</module>
     <module>phoenix-hbase-compat-2.6.0</module>
     <module>phoenix-hbase-compat-2.5.4</module>
@@ -81,6 +82,11 @@
     <hbase-2.6.0.runtime.version>2.6.1-hadoop3</hbase-2.6.0.runtime.version>
     <hbase-2.6.3.runtime.version>2.6.3-hadoop3</hbase-2.6.3.runtime.version>
     <hbase-2.6.runtime.version>2.6.5-hadoop3</hbase-2.6.runtime.version>
+    <hbase-3.0.runtime.version>3.0.0</hbase-3.0.runtime.version>
+
+    <!-- This is a hack to work around Eclipse m2 integration brokennes. It is set to hbase.version
+    when building with Hbase 2.x, and a random existing version for Hbase 3.x -->
+    <hbase2.version>${hbase.version}</hbase2.version>
 
     <compileSource>1.8</compileSource>
     <maven.compiler.source>${compileSource}</maven.compiler.source>
@@ -122,7 +128,7 @@
     <commons-codec.version>1.16.0</commons-codec.version>
     <jodatime.version>2.10.5</jodatime.version>
     <joni.version>2.1.31</joni.version>
-    <omid.version>1.1.3</omid.version>
+    <omid.version>1.1.4-SNAPSHOT-asd</omid.version>
     <stream.version>2.9.5</stream.version>
     <icu4j.version>72.1</icu4j.version>
     <guice.version>5.1.0</guice.version>
@@ -150,6 +156,7 @@
     <!-- Plugin versions -->
     <maven-eclipse-plugin.version>2.10</maven-eclipse-plugin.version>
     <maven-build-helper-plugin.version>3.5.0</maven-build-helper-plugin.version>
+    <maven-replacer-plugin.version>1.5.2</maven-replacer-plugin.version>
     <restrict-imports.enforcer.version>2.4.0</restrict-imports.enforcer.version>
     <maven-antlr-eclipse-plugin.version>${antlr.version}</maven-antlr-eclipse-plugin.version>
     <spotbugs-maven-plugin.version>4.8.1.0</spotbugs-maven-plugin.version>
@@ -182,8 +189,8 @@
     <jacocoArgLine/>
 
     <!-- JVM version dependent JVM options for running tests. Keep mostly in sync with HBase-->
-    <surefire.Xmx>2200m</surefire.Xmx>
-    <surefire.Xms>1000m</surefire.Xms>
+    <surefire.Xmx>4096m</surefire.Xmx>
+    <surefire.Xms>1500m</surefire.Xms>
 
     <phoenix-surefire.argLine>-enableassertions -Xmx${surefire.Xmx} -Xms${surefire.Xms}
       -Djava.security.egd=file:/dev/./urandom -Djava.net.preferIPv4Stack=true
@@ -274,17 +281,22 @@
       </dependency>
       <dependency>
         <groupId>org.apache.phoenix</groupId>
-        <artifactId>phoenix-client-embedded-hbase-2.6</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>org.apache.phoenix</groupId>
         <artifactId>phoenix-client-embedded-hbase-2.6.0</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>org.apache.phoenix</groupId>
         <artifactId>phoenix-client-embedded-hbase-2.6.3</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.phoenix</groupId>
+        <artifactId>phoenix-client-embedded-hbase-2.6</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.phoenix</groupId>
+        <artifactId>phoenix-client-embedded-hbase-3.0</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -309,12 +321,17 @@
       </dependency>
       <dependency>
         <groupId>org.apache.phoenix</groupId>
+        <artifactId>phoenix-client-lite-hbase-2.6</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.phoenix</groupId>
         <artifactId>phoenix-client-lite-hbase-2.6.3</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>org.apache.phoenix</groupId>
-        <artifactId>phoenix-client-lite-hbase-2.6</artifactId>
+        <artifactId>phoenix-client-lite-hbase-3.0</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -349,6 +366,11 @@
       </dependency>
       <dependency>
         <groupId>org.apache.phoenix</groupId>
+        <artifactId>phoenix-server-hbase-3.0</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.phoenix</groupId>
         <artifactId>phoenix-mapreduce-byo-shaded-hbase-hbase-2.5.0</artifactId>
         <version>${project.version}</version>
       </dependency>
@@ -369,12 +391,17 @@
       </dependency>
       <dependency>
         <groupId>org.apache.phoenix</groupId>
+        <artifactId>phoenix-mapreduce-byo-shaded-hbase-hbase-2.6.3</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.phoenix</groupId>
         <artifactId>phoenix-mapreduce-byo-shaded-hbase-hbase-2.6</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>org.apache.phoenix</groupId>
-        <artifactId>phoenix-mapreduce-byo-shaded-hbase-hbase-2.6.3</artifactId>
+        <artifactId>phoenix-mapreduce-byo-shaded-hbase-hbase-3.0</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -410,6 +437,11 @@
       <dependency>
         <groupId>org.apache.phoenix</groupId>
         <artifactId>phoenix-hbase-compat-2.6.4</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.phoenix</groupId>
+        <artifactId>phoenix-hbase-compat-3.0.0</artifactId>
         <version>${project.version}</version>
       </dependency>
       <!-- Intra-project test dependencies -->
@@ -799,6 +831,11 @@
       <dependency>
         <groupId>org.apache.hbase</groupId>
         <artifactId>hbase-annotations</artifactId>
+        <version>${hbase.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.hbase</groupId>
+        <artifactId>hbase-balancer</artifactId>
         <version>${hbase.version}</version>
       </dependency>
       <dependency>
@@ -1572,38 +1609,22 @@
           <groupId>org.codehaus.mojo</groupId>
           <artifactId>build-helper-maven-plugin</artifactId>
           <version>${maven-build-helper-plugin.version}</version>
-          <executions>
-            <execution>
-              <id>add-test-source</id>
-              <goals>
-                <goal>add-test-source</goal>
-              </goals>
-              <phase>validate</phase>
-              <configuration>
-                <sources>
-                  <source>${basedir}/src/it/java</source>
-                </sources>
-              </configuration>
-            </execution>
-            <execution>
-              <id>add-test-resource</id>
-              <goals>
-                <goal>add-test-resource</goal>
-              </goals>
-              <phase>validate</phase>
-              <configuration>
-                <resources>
-                  <resource>
-                    <directory>${basedir}/src/it/resources</directory>
-                  </resource>
-                </resources>
-              </configuration>
-            </execution>
-          </executions>
+        </plugin>
+        <plugin>
+            <groupId>com.google.code.maven-replacer-plugin</groupId>
+            <artifactId>replacer</artifactId>
+            <version>${maven-replacer-plugin.version}</version>
         </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-failsafe-plugin</artifactId>
+          <dependencies>
+            <dependency>
+              <groupId>org.apache.maven.surefire</groupId>
+              <artifactId>surefire-junit47</artifactId>
+              <version>3.2.5</version>
+            </dependency>
+          </dependencies>
           <!-- Common settings for all executions -->
           <configuration>
             <encoding>UTF-8</encoding>
@@ -1612,7 +1633,7 @@
             <redirectTestOutputToFile>${test.output.tofile}</redirectTestOutputToFile>
             <forkedProcessExitTimeoutInSeconds>180</forkedProcessExitTimeoutInSeconds>
             <shutdown>exit</shutdown>
-            <testSourceDirectory>${basedir}/src/it/java</testSourceDirectory>
+            <!--            <testSourceDirectory>${basedir}/src/it/java</testSourceDirectory>-->
             <trimStackTrace>false</trimStackTrace>
             <!-- https://www.orpiske.net/2021/04/test-woes-with-maven-failsafe-3-0-0-m5 -->
             <useModulePath>false</useModulePath>
@@ -1934,6 +1955,13 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
+          <dependencies>
+            <dependency>
+              <groupId>org.apache.maven.surefire</groupId>
+              <artifactId>surefire-junit47</artifactId>
+              <version>3.2.5</version>
+            </dependency>
+          </dependencies>
         <configuration>
           <forkCount>${numForkedUT}</forkCount>
           <reuseForks>true</reuseForks>
@@ -2252,9 +2280,10 @@
         </property>
       </activation>
       <properties>
-        <hbase.profile>2.5</hbase.profile>
-        <hbase.compat.version>2.5.4</hbase.compat.version>
-        <hbase.version>${hbase-2.5.runtime.version}</hbase.version>
+        <hbase.profile>3.0</hbase.profile>
+        <hbase.compat.version>3.0.0</hbase.compat.version>
+        <hadoop.version>3.4.2</hadoop.version>
+        <hbase.version>${hbase-3.0.runtime.version}</hbase.version>
       </properties>
     </profile>
     <profile>
@@ -2348,6 +2377,22 @@
         <hbase.compat.version>2.6.0</hbase.compat.version>
         <hadoop.version>3.3.6</hadoop.version>
         <hbase.version>${hbase-2.6.0.runtime.version}</hbase.version>
+      </properties>
+    </profile>
+    <profile>
+      <!-- This WILL work with the public -hadoop3 artifacts -->
+      <id>phoenix-hbase-compat-3.0.0</id>
+      <activation>
+        <property>
+          <name>hbase.profile</name>
+          <value>3.0</value>
+        </property>
+      </activation>
+      <properties>
+        <hbase.profile>3.0</hbase.profile>
+        <hbase.compat.version>3.0.0</hbase.compat.version>
+        <hadoop.version>3.4.2</hadoop.version>
+        <hbase.version>${hbase-3.0.runtime.version}</hbase.version>
       </properties>
     </profile>
     <profile>
@@ -2519,6 +2564,10 @@
           <family>linux</family>
           <arch>aarch64</arch>
         </os>
+        <property>
+          <name>hbase.profile</name>
+          <value>!3.0</value>
+        </property>
       </activation>
       <properties>
         <!-- PHOENIX-6475 Use custom protoc for Linux ARM64 -->
@@ -2534,6 +2583,10 @@
           <family>mac</family>
           <arch>aarch64</arch>
         </os>
+        <property>
+          <name>hbase.profile</name>
+          <value>!3.0</value>
+        </property>
       </activation>
       <properties>
         <protoc.arch>osx-x86_64</protoc.arch>

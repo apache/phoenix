@@ -125,7 +125,7 @@ public class SystemCatalogTTLLookupIT {
     }
 
     @Override
-    public void preScannerOpen(ObserverContext<RegionCoprocessorEnvironment> c, Scan scan)
+    public void preScannerOpen(ObserverContext<? extends RegionCoprocessorEnvironment> c, Scan scan)
       throws IOException {
       for (byte[] key : WATCHED_KEYS) {
         if (Bytes.equals(key, scan.getStartRow())) {

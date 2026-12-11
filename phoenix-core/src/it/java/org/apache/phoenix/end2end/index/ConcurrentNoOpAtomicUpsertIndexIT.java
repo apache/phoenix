@@ -117,7 +117,7 @@ public class ConcurrentNoOpAtomicUpsertIndexIT extends BaseTest {
     }
 
     @Override
-    public void preBatchMutate(ObserverContext<RegionCoprocessorEnvironment> c,
+    public void preBatchMutate(ObserverContext<? extends RegionCoprocessorEnvironment> c,
       MiniBatchOperationInProgress<Mutation> miniBatchOp) throws IOException {
       String tableName = c.getEnvironment().getRegionInfo().getTable().getNameAsString();
       Object[] armed = ARMED.remove(tableName);
@@ -148,7 +148,7 @@ public class ConcurrentNoOpAtomicUpsertIndexIT extends BaseTest {
     }
 
     @Override
-    public void preBatchMutate(ObserverContext<RegionCoprocessorEnvironment> c,
+    public void preBatchMutate(ObserverContext<? extends RegionCoprocessorEnvironment> c,
       MiniBatchOperationInProgress<Mutation> miniBatchOp) throws IOException {
       ThreadLocalRandom random = ThreadLocalRandom.current();
       try {

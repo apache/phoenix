@@ -17,6 +17,8 @@
  */
 package org.apache.phoenix.monitoring;
 
+import java.util.ArrayList;
+import java.util.List;
 import org.apache.commons.configuration2.SubsetConfiguration;
 import org.apache.hadoop.metrics2.AbstractMetric;
 import org.apache.hadoop.metrics2.MetricsRecord;
@@ -29,13 +31,17 @@ public class GlobalPhoenixMetricsTestSink implements MetricsSink {
   // GlobalPhoenixMetricsTestSink is invoked based on time defined in hadoop-metrics2.properties
   // This lock is to prevent concurrent access to metrics Iterable for these threads
   static final Object lock = new Object();
-  static Iterable<AbstractMetric> metrics;
+  static volatile Iterable<AbstractMetric> metrics;
 
   @Override
   public void putMetrics(MetricsRecord metricsRecord) {
     if (metricsRecord.name().equals(PHOENIX_METRICS_RECORD_NAME)) {
+      List<AbstractMetric> snapshot = new ArrayList<>();
+      for (AbstractMetric metric : metricsRecord.metrics()) {
+        snapshot.add(metric);
+      }
       synchronized (GlobalPhoenixMetricsTestSink.lock) {
-        GlobalPhoenixMetricsTestSink.metrics = metricsRecord.metrics();
+        GlobalPhoenixMetricsTestSink.metrics = snapshot;
       }
     }
   }

@@ -755,7 +755,7 @@ public class IndexDataTableSyncIT extends BaseTest {
     }
 
     @Override
-    public void preBatchMutate(ObserverContext<RegionCoprocessorEnvironment> c,
+    public void preBatchMutate(ObserverContext<? extends RegionCoprocessorEnvironment> c,
       MiniBatchOperationInProgress<Mutation> miniBatchOp) throws IOException {
       String tableName = c.getEnvironment().getRegionInfo().getTable().getNameAsString();
       if (tableName.equals(targetIndexName) && fired.compareAndSet(false, true)) {

@@ -69,6 +69,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.RandomStringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
@@ -396,7 +397,9 @@ public class ParallelPhoenixConnectionIT {
       doTestBasicOperationsWithConnection(conn, tableName, haGroupName);
       fail("Expected MutationBlockedIOException to be thrown");
     } catch (SQLException e) {
-      assertTrue(containsMutationBlockedException(e));
+      assertTrue(
+        "Expected MutationBlockedIOException in exception chain " + ExceptionUtils.getStackTrace(e),
+        containsMutationBlockedException(e));
     } finally {
       CLUSTERS.transitClusterRole(haGroup, ClusterRole.ACTIVE, ClusterRole.STANDBY);
     }
@@ -436,11 +439,21 @@ public class ParallelPhoenixConnectionIT {
     Throwable cause = e.getCause();
     // Recursively check for MutationBlockedIOException buried in exception stack.
     while (cause != null) {
-      if (cause instanceof RetriesExhaustedWithDetailsException) {
+      if (cause instanceof RetriesExhaustedWithDetailsException) { // HBase 2
         RetriesExhaustedWithDetailsException re = (RetriesExhaustedWithDetailsException) cause;
         return re.getCause(0) instanceof MutationBlockedIOException;
+      } else { // HBase 3
+        for (Throwable suppressed : e.getSuppressed()) {
+          if (suppressed instanceof MutationBlockedIOException) {
+            return true;
+          }
+          while ((suppressed = suppressed.getCause()) != null) {
+            if (suppressed instanceof MutationBlockedIOException) {
+              return true;
+            }
+          }
+        }
       }
-      cause = cause.getCause();
     }
     return false;
   }
@@ -736,8 +749,8 @@ public class ParallelPhoenixConnectionIT {
       try (Statement stmt = conn.createStatement()) {
         stmt.executeUpdate(String.format("UPSERT INTO %s VALUES(%d, 1984)", tableName, 0));
         conn.commit();
-        TestUtil.flush(CLUSTERS.getHBaseCluster1(), TableName.valueOf(tableName));
-        TestUtil.flush(CLUSTERS.getHBaseCluster2(), TableName.valueOf(tableName));
+        CLUSTERS.getHBaseCluster1().flush(TableName.valueOf(tableName));
+        CLUSTERS.getHBaseCluster2().flush(TableName.valueOf(tableName));
       }
       waitForCompletion(conn);
     }

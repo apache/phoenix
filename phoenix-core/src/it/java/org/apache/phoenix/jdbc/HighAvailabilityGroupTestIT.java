@@ -76,7 +76,7 @@ public class HighAvailabilityGroupTestIT {
   private static final Logger LOG = LoggerFactory.getLogger(HighAvailabilityGroupTestIT.class);
   private static final String ZK1 = "zk1-1\\:2181,zk1-2\\:2181::/hbase";
   private static final String ZK2 = "zk2-1\\:2181,zk2-2\\:2181::/hbase";
-  private static final String DUMMY_URL = "jdbc:phoenix:dummyhost";
+  private static final String ZK1_URL = String.format("jdbc:phoenix+zk:%s", ZK1);
   private static final PhoenixEmbeddedDriver DRIVER = mock(PhoenixEmbeddedDriver.class);
 
   /** The client properties to create a JDBC connection. */
@@ -96,7 +96,7 @@ public class HighAvailabilityGroupTestIT {
   public static void setupBeforeClass() throws SQLException {
     // Mock a connection
     PhoenixConnection connection = mock(PhoenixConnection.class);
-    when(connection.getURL()).thenReturn(ZK1);
+    when(connection.getURL()).thenReturn(ZK1_URL);
 
     // Mock a CQS
     ConnectionQueryServices cqs = mock(ConnectionQueryServicesImpl.class);
@@ -176,12 +176,11 @@ public class HighAvailabilityGroupTestIT {
   @Test
   public void testConnectToOneCluster() throws SQLException {
     // test with JDBC string
-    final String jdbcString = String.format("jdbc:phoenix:%s", ZK1);
-    haGroup.connectToOneCluster(jdbcString, clientProperties, haURLInfo);
+    haGroup.connectToOneCluster(ZK1_URL, clientProperties, haURLInfo);
     verify(DRIVER, times(1)).getConnectionQueryServices(anyString(), eq(clientProperties));
 
     // test with only ZK string
-    haGroup.connectToOneCluster(ZK1, clientProperties, haURLInfo);
+    haGroup.connectToOneCluster(ZK1_URL, clientProperties, haURLInfo);
     verify(DRIVER, times(2)).getConnectionQueryServices(anyString(), eq(clientProperties));
   }
 
@@ -192,9 +191,8 @@ public class HighAvailabilityGroupTestIT {
   public void testConnectToOneClusterShouldFailIfNotConnectable() throws SQLException {
     when(record.getRole(eq(ZK1))).thenReturn(ClusterRole.UNKNOWN);
     // test with JDBC string and UNKNOWN cluster role
-    final String jdbcString = String.format("jdbc:phoenix:%s", ZK1);
     try {
-      haGroup.connectToOneCluster(jdbcString, clientProperties, haURLInfo);
+      haGroup.connectToOneCluster(ZK1_URL, clientProperties, haURLInfo);
       fail("Should have failed because cluster is in UNKNOWN role");
     } catch (SQLException e) { // expected exception
       assertEquals(SQLExceptionCode.HA_CLUSTER_CAN_NOT_CONNECT.getErrorCode(), e.getErrorCode());
@@ -204,7 +202,7 @@ public class HighAvailabilityGroupTestIT {
     // test with only ZK string and OFFLINE cluster role
     when(record.getRole(eq(ZK1))).thenReturn(ClusterRole.OFFLINE);
     try {
-      haGroup.connectToOneCluster(jdbcString, clientProperties, haURLInfo);
+      haGroup.connectToOneCluster(ZK1_URL, clientProperties, haURLInfo);
       fail("Should have failed because cluster is in OFFLINE role");
     } catch (SQLException e) { // expected exception
       assertEquals(SQLExceptionCode.HA_CLUSTER_CAN_NOT_CONNECT.getErrorCode(), e.getErrorCode());
@@ -217,7 +215,7 @@ public class HighAvailabilityGroupTestIT {
    */
   @Test
   public void testConnectToOneClusterShouldFailWithNonHAJdbcString() throws SQLException {
-    final String jdbcString = "jdbc:phoenix:dummyhost";
+    final String jdbcString = "jdbc:phoenix+zk:dummyhost";
     when(record.getRole(eq("dummyhost\\:2181::/hbase"))).thenReturn(ClusterRole.UNKNOWN);
     try {
       haGroup.connectToOneCluster(jdbcString, clientProperties, haURLInfo);
@@ -266,7 +264,7 @@ public class HighAvailabilityGroupTestIT {
   @Test
   public void testIsConnectionActive() throws SQLException {
     assertFalse(haGroup.isActive(null));
-    PhoenixConnection connection = haGroup.connectToOneCluster(ZK1, clientProperties, haURLInfo);
+    PhoenixConnection connection = haGroup.connectToOneCluster(ZK1_URL, clientProperties, haURLInfo);
     assertTrue(haGroup.isActive(connection));
   }
 

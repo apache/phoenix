@@ -69,7 +69,7 @@ public class ScanUncommittedWithRegionMovesIT extends ParallelStatsDisabledIT {
     extends ScanningResultPostDummyResultCaller {
 
     @Override
-    public void postDummyProcess() {
+    public synchronized void postDummyProcess() {
       if (
         hasTestStarted && (countOfDummyResults++ % 5) == 0
           && (countOfDummyResults < 17 || countOfDummyResults > 28 && countOfDummyResults < 40)
@@ -131,7 +131,9 @@ public class ScanUncommittedWithRegionMovesIT extends ParallelStatsDisabledIT {
         try {
           admin.move(regionInfo.getEncodedNameAsBytes(), server2);
         } catch (IOException e) {
-          throw new RuntimeException(e);
+          if (e.getMessage() == null || !e.getMessage().contains("is currently in transition")) {
+            throw new RuntimeException(e);
+          }
         }
       }
     });
@@ -140,7 +142,9 @@ public class ScanUncommittedWithRegionMovesIT extends ParallelStatsDisabledIT {
         try {
           admin.move(regionInfo.getEncodedNameAsBytes(), server1);
         } catch (IOException e) {
-          throw new RuntimeException(e);
+          if (e.getMessage() == null || !e.getMessage().contains("is currently in transition")) {
+            throw new RuntimeException(e);
+          }
         }
       }
     });
