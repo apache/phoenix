@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Collect hook for the example plug-in, run by px-run after the cluster checks
+# while the cluster is still up. Writes an artifact listing the hook marker files
+# from this run, registers it in manifest.tsv, and records a metric counting the
+# rows already in hooks.tsv (earlier hook invocations and check script runs). A
+# failure in this hook is advisory only.
+
+set -euo pipefail
+: "${PX_HOOK_OUT:?the harness sets PX_HOOK_OUT for every hook}"
+: "${PX_HOME:?the harness sets PX_HOME for every hook}"
+# shellcheck source=SCRIPTDIR/../../../lib/bundle.sh
+. "$PX_HOME/lib/bundle.sh"
+calls=0
+if [ -f "$PX_HOOK_OUT/hooks.tsv" ]; then
+  calls="$(awk -F '\t' '$1 ~ /^[0-9]+$/ { n++ } END { print n + 0 }' "$PX_HOOK_OUT/hooks.tsv")"
+fi
+pb_metric plugin.example.hook_calls count "$calls" calls
+date -u '+%Y-%m-%dT%H:%M:%SZ' >>"$PX_HOOK_OUT/collect.marker"
+for marker in "$PX_HOOK_OUT"/*.marker; do
+  if [ -f "$marker" ]; then
+    printf '%s\n' "${marker##*/}"
+  fi
+done >"$PX_HOOK_OUT/markers.txt"
+printf 'path\tdescription\nmarkers.txt\tthe hook markers of the example plug-in in this run\n' \
+  >"$PX_HOOK_OUT/manifest.tsv"
