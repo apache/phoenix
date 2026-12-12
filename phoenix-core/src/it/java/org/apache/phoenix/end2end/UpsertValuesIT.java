@@ -70,14 +70,22 @@ public class UpsertValuesIT extends ParallelStatsDisabledIT {
     Properties props = new Properties();
     Connection conn = DriverManager.getConnection(getUrl(), props);
     conn.setAutoCommit(true);
+    // Two executions can get the same CURRENT_DATE() value when they run in the same
+    // millisecond. A distinct host value gives each row a unique key, so no upsert can
+    // overwrite an earlier row.
     PreparedStatement stmt = conn.prepareStatement(
-      "UPSERT INTO " + tableName + " (inst,host,\"DATE\") VALUES(?,'b',CURRENT_DATE())");
+      "UPSERT INTO " + tableName + " (inst,host,\"DATE\") VALUES(?,?,CURRENT_DATE())");
     stmt.setString(1, "a");
+    stmt.setString(2, "h1");
     stmt.execute();
+    stmt.setString(2, "h2");
     stmt.execute();
+    stmt.setString(2, "h3");
     stmt.execute();
     stmt.setString(1, "b");
+    stmt.setString(2, "h1");
     stmt.execute();
+    stmt.setString(2, "h2");
     stmt.execute();
     conn.close();
 
