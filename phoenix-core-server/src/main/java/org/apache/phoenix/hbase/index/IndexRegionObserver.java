@@ -1403,10 +1403,10 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
 
   /**
    * Restricts the scan to the data column families when the table also has local indexes. The
-   * current row state is built from data table cells only, so there is no reason to read the
-   * local index families. Reading them is also unsafe: the local index rows have a different key
-   * layout, and after a split the daughter regions read them through LocalIndexStoreFileScanner,
-   * which has to translate the seek keys. Seeking that scanner with data row keys is not supported.
+   * current row state is built from data table cells only, so there is no reason to read the local
+   * index families. Reading them is also unsafe: the local index rows have a different key layout,
+   * and after a split the daughter regions read them through LocalIndexStoreFileScanner, which has
+   * to translate the seek keys. Seeking that scanner with data row keys is not supported.
    */
   private static void addDataColumnFamilies(Region region, Scan scan) {
     TableDescriptor desc = region.getTableDescriptor();

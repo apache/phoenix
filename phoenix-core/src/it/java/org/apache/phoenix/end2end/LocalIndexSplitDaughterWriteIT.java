@@ -66,8 +66,8 @@ import org.apache.phoenix.thirdparty.com.google.common.collect.Maps;
 /**
  * Writes and reads on the daughter regions of a split, while the daughters still read their store
  * files through reference files to the parent region. The daughters read the local index family
- * with LocalIndexStoreFileScanner. Seeking that scanner with a data row key used to loop forever
- * in KeyValueHeap.generalizedSeek, which kept the RPC handlers busy until the RegionServer was
+ * with LocalIndexStoreFileScanner. Seeking that scanner with a data row key used to loop forever in
+ * KeyValueHeap.generalizedSeek, which kept the RPC handlers busy until the RegionServer was
  * restarted. The tables with only a global index have no local index family, and are here to show
  * that they are not affected.
  */
@@ -79,8 +79,8 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
   private static final byte[] LOCAL_INDEX_FAMILY =
     QueryConstants.DEFAULT_LOCAL_INDEX_COLUMN_FAMILY_BYTES;
   private static final byte[] DATA_FAMILY = QueryConstants.DEFAULT_COLUMN_FAMILY_BYTES;
-  private static final String[] ROWS = { "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k",
-    "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z" };
+  private static final String[] ROWS = { "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l",
+    "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z" };
   // In the bottom daughter, which is the first region of the table
   private static final String BOTTOM_ROW = "c";
   // In the top daughter. It does not start with the split row.
@@ -135,8 +135,8 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
   }
 
   /**
-   * The global index makes IndexRegionObserver read the current state of the rows before the
-   * write. Without a row bloom filter, it reads them with a skip scan.
+   * The global index makes IndexRegionObserver read the current state of the rows before the write.
+   * Without a row bloom filter, it reads them with a skip scan.
    */
   @Test
   public void testUpsertWithLocalAndGlobalIndex() throws Exception {
@@ -157,8 +157,8 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
   }
 
   /**
-   * ON DUPLICATE KEY UPDATE makes IndexRegionObserver read the current state of the rows before
-   * the write, even when the table has only a local index.
+   * ON DUPLICATE KEY UPDATE makes IndexRegionObserver read the current state of the rows before the
+   * write, even when the table has only a local index.
    */
   @Test
   public void testOnDuplicateKeyUpdateWithLocalIndex() throws Exception {
@@ -291,9 +291,8 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
         ranges.add(new RowRange(Bytes.toBytes(row), true, Bytes.toBytes(row), true));
       }
       scan.setFilter(new MultiRowRangeFilter(ranges));
-      try (
-        Table table = conn.unwrap(PhoenixConnection.class).getQueryServices()
-          .getTable(Bytes.toBytes(tableName));
+      try (Table table =
+        conn.unwrap(PhoenixConnection.class).getQueryServices().getTable(Bytes.toBytes(tableName));
         ResultScanner scanner = table.getScanner(scan)) {
         for (Result result : scanner) {
           rows.add(Bytes.toString(result.getRow()));
@@ -318,8 +317,8 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
     conn.createStatement().execute("CREATE TABLE " + tableName
       + " (ID VARCHAR NOT NULL PRIMARY KEY, V1 VARCHAR, V2 INTEGER) " + tableOptions);
     for (int i = 0; i < ROWS.length; i++) {
-      conn.createStatement().execute("UPSERT INTO " + tableName + " VALUES ('" + ROWS[i]
-        + "', 'v1_" + ROWS[i] + "', " + i + ")");
+      conn.createStatement().execute("UPSERT INTO " + tableName + " VALUES ('" + ROWS[i] + "', 'v1_"
+        + ROWS[i] + "', " + i + ")");
     }
     conn.commit();
     if (indexes.local) {
@@ -431,8 +430,8 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
   /**
    * Checks that the indexes no longer find the row by the values it was loaded with.
    */
-  private static void assertOldIndexRowsDeleted(Connection conn, String tableName,
-    Indexes indexes, String id) throws Exception {
+  private static void assertOldIndexRowsDeleted(Connection conn, String tableName, Indexes indexes,
+    String id) throws Exception {
     if (indexes.local) {
       assertLocalIndexLookup(conn, tableName, "v1_" + id, null);
     }
@@ -457,8 +456,7 @@ public class LocalIndexSplitDaughterWriteIT extends BaseTest {
 
   private static void assertPlanUsesIndex(Connection conn, String query, String indexName)
     throws Exception {
-    String plan =
-      QueryUtil.getExplainPlan(conn.createStatement().executeQuery("EXPLAIN " + query));
+    String plan = QueryUtil.getExplainPlan(conn.createStatement().executeQuery("EXPLAIN " + query));
     assertTrue("Query does not use " + indexName + ": " + plan, plan.contains(indexName));
   }
 
