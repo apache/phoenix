@@ -168,7 +168,9 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
             && !ScanUtil.isIndexRebuild(scan)
             // UPDATE STATISTICS runs server-side stats collection in a single RPC per region;
             // reopening with a synthetic mvccReadPoint interferes with stats collection.
-            && !ScanUtil.isAnalyzeTable(scan);
+            && !ScanUtil.isAnalyzeTable(scan)
+            // PhoenixSyncTableTool reads chunk metadata directly from HTable ResultScanner.
+            && !ScanUtil.isSyncTableChunkFormationEnabled(scan);
   }
 
   @Override

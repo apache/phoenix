@@ -94,6 +94,8 @@ public class PhoenixSyncTableToolIT {
 
   @BeforeClass
   public static void setUpBeforeClass() throws Exception {
+    CLUSTERS.getHBaseCluster1().getConfiguration().setInt(HConstants.HBASE_CLIENT_RETRIES_NUMBER, 15);
+    CLUSTERS.getHBaseCluster2().getConfiguration().setInt(HConstants.HBASE_CLIENT_RETRIES_NUMBER, 15);
     CLUSTERS.start();
     DriverManager.registerDriver(PhoenixDriver.INSTANCE);
   }
@@ -106,8 +108,8 @@ public class PhoenixSyncTableToolIT {
 
   @Before
   public void setUp() throws Exception {
-    sourceConnection = DriverManager.getConnection("jdbc:phoenix:" + CLUSTERS.getZkUrl1());
-    targetConnection = DriverManager.getConnection("jdbc:phoenix:" + CLUSTERS.getZkUrl2());
+    sourceConnection = DriverManager.getConnection(CLUSTERS.getJdbcUrl(CLUSTERS.getZkUrl1()));
+    targetConnection = DriverManager.getConnection(CLUSTERS.getJdbcUrl(CLUSTERS.getZkUrl2()));
     uniqueTableName = BaseTest.generateUniqueName();
     targetZkQuorum = String.format("%s:%d:/hbase",
       CLUSTERS.getHBaseCluster2().getConfiguration().get("hbase.zookeeper.quorum"),
@@ -2004,6 +2006,7 @@ public class PhoenixSyncTableToolIT {
       rs.close();
 
       if (count == expectedRows) {
+        waitNextMillisecond();
         return;
       }
     }
@@ -2075,7 +2078,7 @@ public class PhoenixSyncTableToolIT {
    * Upserts multiple rows on target cluster with specified names.
    */
   private void upsertRowsOnTarget(Connection conn, String tableName, int[] ids, String[] names)
-    throws SQLException {
+          throws SQLException {
     String upsert = "UPSERT INTO " + tableName + " (ID, NAME) VALUES (?, ?)";
     PreparedStatement stmt = conn.prepareStatement(upsert);
 
@@ -2086,6 +2089,20 @@ public class PhoenixSyncTableToolIT {
     }
 
     conn.commit();
+    waitNextMillisecond();
+  }
+
+  /**
+   * Sleeps for 2ms so subsequent mutations or exclusive {@code --to-time} captures do not collide
+   * on the same timestamp. Using 2ms rather than 1ms guarantees {@link System#currentTimeMillis()}
+   * crosses at least one millisecond boundary even if the OS timer wakes slightly early.
+   */
+   private static void waitNextMillisecond() {
+     try {
+       Thread.sleep(2);
+     } catch (InterruptedException e) {
+       Thread.currentThread().interrupt();
+     }
   }
 
   /**

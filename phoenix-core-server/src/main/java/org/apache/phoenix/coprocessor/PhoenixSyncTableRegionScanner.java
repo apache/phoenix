@@ -38,6 +38,7 @@ import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants;
 import org.apache.phoenix.util.PhoenixKeyValueUtil;
 import org.apache.phoenix.util.SHA256DigestUtil;
+import org.apache.phoenix.util.ScanUtil;
 import org.bouncycastle.crypto.digests.SHA256Digest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -132,6 +133,13 @@ public class PhoenixSyncTableRegionScanner extends BaseRegionScanner {
 
           if (rowCells.isEmpty()) {
             break;
+          }
+          if (ScanUtil.isDummy(rowCells)) {
+            if (hasMoreRows && PhoenixScannerContext.isReturnImmediately(scannerContext)) {
+              PhoenixScannerContext.setReturnImmediately(scannerContext);
+              break;
+            }
+            continue;
           }
 
           currentChunk.addRow(rowCells);
