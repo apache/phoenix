@@ -110,6 +110,17 @@ public class ScanningResultIterator implements ResultIterator {
     updateMetrics();
   }
 
+  private void populateProbeScannerMetrics() {
+    if (scanMetricsEnabled) {
+      ScanMetrics scanMetrics = scanner.getScanMetrics();
+      Map<String, Long> scanMetricsMap = scanMetrics.getMetricsMap();
+      // Populate request-level and global counters from the initial MVCC probe scanner,
+      // without adding a duplicate entry to SlowestScanMetricsQueue or double-counting paged rows.
+      scanMetricsHolder.populateHBaseScanMetrics(scanMetricsMap);
+      GlobalClientMetrics.populateMetrics(scanMetricsMap, 0L);
+    }
+  }
+
   private void updateMetrics() {
 
     if (scanMetricsEnabled && !scanMetricsUpdated) {
@@ -144,8 +155,7 @@ public class ScanningResultIterator implements ResultIterator {
             CompatUtil.setMvccReadPoint(scan, mvccReadPoint);
             if (htable != null && mvccReadPoint >= 0) {
               scanner.close();
-              updateMetrics();
-              scanMetricsUpdated = false;
+              populateProbeScannerMetrics();
               scanner = htable.getScanner(scan);
             }
           }

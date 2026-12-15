@@ -193,8 +193,16 @@ public class ScanMetricsHolder {
       // for each scan, so we need to handle it separately.
       if (metric.getMetricType() == MetricType.PAGED_ROWS_COUNTER) {
         changeMetric(metric, dummyRowCounter);
-      } else if (hbaseMetricName != null && !hbaseMetricName.isEmpty()) {
-        changeMetric(metric, scanMetricMap.get(hbaseMetricName));
+      }
+    }
+    populateHBaseScanMetrics(scanMetricMap);
+  }
+
+  public void populateHBaseScanMetrics(Map<String, Long> metricsMap) {
+    for (Map.Entry<MetricType, CombinableMetric> entry : metricTypeToMetric.entrySet()) {
+      String hbaseMetricName = entry.getKey().getHBaseMetricName();
+      if (hbaseMetricName != null && !hbaseMetricName.isEmpty()) {
+        changeMetric(entry.getValue(), metricsMap.get(hbaseMetricName));
       }
     }
   }
