@@ -80,7 +80,7 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
     extends ScanningResultPostValidResultCaller {
 
     @Override
-    public void postValidRowProcess() {
+    public synchronized void postValidRowProcess() {
       if (
         hasTestStarted && (countOfValidResults++ % 2) == 0
           && (countOfValidResults < 17 || countOfValidResults > 28 && countOfValidResults < 40)
@@ -102,7 +102,7 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
     extends ScanningResultPostDummyResultCaller {
 
     @Override
-    public void postDummyProcess() {
+    public synchronized void postDummyProcess() {
       if (
         hasTestStarted && (countOfDummyResults++ % 3) == 0
           && (countOfDummyResults < 17 || countOfDummyResults > 28 && countOfDummyResults < 40)
@@ -113,7 +113,9 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
           try {
             moveRegionsOfTable(table);
           } catch (IOException e) {
-            throw new RuntimeException(e);
+            if (e.getMessage() == null || !e.getMessage().contains("is currently in transition")) {
+              throw new RuntimeException(e);
+            }
           }
         });
       }
@@ -294,7 +296,9 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
         try {
           admin.move(regionInfo.getEncodedNameAsBytes(), server2);
         } catch (IOException e) {
-          throw new RuntimeException(e);
+          if (e.getMessage() == null || !e.getMessage().contains("is currently in transition")) {
+            throw new RuntimeException(e);
+          }
         }
       }
     });
@@ -303,7 +307,9 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
         try {
           admin.move(regionInfo.getEncodedNameAsBytes(), server1);
         } catch (IOException e) {
-          throw new RuntimeException(e);
+          if (e.getMessage() == null || !e.getMessage().contains("is currently in transition")) {
+            throw new RuntimeException(e);
+          }
         }
       }
     });
@@ -330,7 +336,9 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
       try {
         admin.move(regionInfo.getEncodedNameAsBytes(), server2);
       } catch (IOException e) {
-        throw new RuntimeException(e);
+        if (e.getMessage() == null || !e.getMessage().contains("is currently in transition")) {
+          throw new RuntimeException(e);
+        }
       }
     });
     regionsOnServer2.forEach(regionInfo -> {
