@@ -25,9 +25,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptor;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.io.compress.Compression;
@@ -1289,5 +1291,198 @@ public class PhoenixSyncTableOutputRepositoryTest extends BaseTest {
     assertEquals("Only the [0, 1000) region should match", 1, results.size());
     assertArrayEquals("Surviving region should be the [0, 1000) one", startKey1,
       results.get(0).getStartRowKey());
+  }
+
+  /** Writes a ROW checkpoint the way row-key mode does: start and end are both the key. */
+  private void checkpointRowKey(String tableName, long fromTime, long toTime, String tenantId,
+    byte[] key, Status status, boolean isDryRun) throws Exception {
+    Timestamp timestamp = new Timestamp(System.currentTimeMillis());
+    repository.checkpointSyncTableResult(
+      new PhoenixSyncTableCheckpointOutputRow.Builder().setTableName(tableName)
+        .setTargetCluster(targetCluster).setType(Type.ROW).setFromTime(fromTime).setToTime(toTime)
+        .setTenantId(tenantId).setIsDryRun(isDryRun).setStartRowKey(key).setEndRowKey(key)
+        .setStatus(status).setExecutionStartTime(timestamp).setExecutionEndTime(timestamp).build());
+  }
+
+  /** Keys come back in no particular order, so compare them as a set of printable strings. */
+  private static Set<String> toKeySet(List<byte[]> keys) {
+    Set<String> result = new HashSet<>();
+    for (byte[] key : keys) {
+      result.add(Bytes.toStringBinary(key));
+    }
+    assertEquals("Duplicate keys were returned", keys.size(), result.size());
+    return result;
+  }
+
+  /** One ROW checkpoint per status; returns the key stored for each status, in enum order. */
+  private byte[][] seedRowKeysOfEveryStatus(String tableName) throws Exception {
+    Status[] statuses = Status.values();
+    byte[][] keys = new byte[statuses.length][];
+    for (int i = 0; i < statuses.length; i++) {
+      keys[i] = Bytes.toBytes("key-" + statuses[i].name());
+      checkpointRowKey(tableName, 0L, 1000L, null, keys[i], statuses[i], false);
+    }
+    return keys;
+  }
+
+  @Test
+  public void testGetProcessedRowKeysRepairModeReturnsOnlyVerifiedAndRepaired() throws Exception {
+    String tableName = generateUniqueName();
+    seedRowKeysOfEveryStatus(tableName);
+
+    List<byte[]> results =
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false);
+
+    Set<String> expected = new HashSet<>();
+    expected.add("key-VERIFIED");
+    expected.add("key-REPAIRED");
+    assertEquals("Only VERIFIED and REPAIRED keys are done in repair mode", expected,
+      toKeySet(results));
+  }
+
+  @Test
+  public void testGetProcessedRowKeysDryRunReturnsEveryCheckpointedKey() throws Exception {
+    String tableName = generateUniqueName();
+    byte[][] keys = seedRowKeysOfEveryStatus(tableName);
+
+    List<byte[]> results =
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, true);
+
+    Set<String> expected = new HashSet<>();
+    for (byte[] key : keys) {
+      expected.add(Bytes.toStringBinary(key));
+    }
+    assertEquals("Dry-run skips every checkpointed key whatever its status", expected,
+      toKeySet(results));
+  }
+
+  @Test
+  public void testGetProcessedRowKeysIgnoresChunkAndRegionRows() throws Exception {
+    String tableName = generateUniqueName();
+    Timestamp timestamp = new Timestamp(System.currentTimeMillis());
+    byte[] rowKey = Bytes.toBytes("row-key");
+    repository.checkpointSyncTableResult(new PhoenixSyncTableCheckpointOutputRow.Builder()
+      .setTableName(tableName).setTargetCluster(targetCluster).setType(Type.CHUNK).setFromTime(0L)
+      .setToTime(1000L).setIsDryRun(false).setStartRowKey(Bytes.toBytes("row-chunk"))
+      .setEndRowKey(Bytes.toBytes("row-chunk-end")).setStatus(Status.VERIFIED)
+      .setExecutionStartTime(timestamp).setExecutionEndTime(timestamp).build());
+    repository.checkpointSyncTableResult(new PhoenixSyncTableCheckpointOutputRow.Builder()
+      .setTableName(tableName).setTargetCluster(targetCluster).setType(Type.REGION).setFromTime(0L)
+      .setToTime(1000L).setIsDryRun(false).setStartRowKey(Bytes.toBytes("row-region"))
+      .setEndRowKey(Bytes.toBytes("row-region-end")).setStatus(Status.VERIFIED)
+      .setExecutionStartTime(timestamp).setExecutionEndTime(timestamp).build());
+    checkpointRowKey(tableName, 0L, 1000L, null, rowKey, Status.VERIFIED, false);
+
+    List<byte[]> results =
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, true);
+
+    assertEquals("Only the ROW checkpoint should be returned", 1, results.size());
+    assertArrayEquals(rowKey, results.get(0));
+  }
+
+  @Test
+  public void testWindowModeQueriesDoNotSeeRowCheckpoints() throws Exception {
+    String tableName = generateUniqueName();
+    Timestamp timestamp = new Timestamp(System.currentTimeMillis());
+    byte[] regionStart = Bytes.toBytes("row-region");
+    byte[] chunkStart = Bytes.toBytes("row-chunk");
+    repository.checkpointSyncTableResult(new PhoenixSyncTableCheckpointOutputRow.Builder()
+      .setTableName(tableName).setTargetCluster(targetCluster).setType(Type.REGION).setFromTime(0L)
+      .setToTime(1000L).setIsDryRun(false).setStartRowKey(regionStart)
+      .setEndRowKey(Bytes.toBytes("row-region-end")).setStatus(Status.VERIFIED)
+      .setExecutionStartTime(timestamp).setExecutionEndTime(timestamp).build());
+    repository.checkpointSyncTableResult(new PhoenixSyncTableCheckpointOutputRow.Builder()
+      .setTableName(tableName).setTargetCluster(targetCluster).setType(Type.CHUNK).setFromTime(0L)
+      .setToTime(1000L).setIsDryRun(false).setStartRowKey(chunkStart)
+      .setEndRowKey(Bytes.toBytes("row-chunk-end")).setStatus(Status.VERIFIED)
+      .setExecutionStartTime(timestamp).setExecutionEndTime(timestamp).build());
+    checkpointRowKey(tableName, 0L, 1000L, null, Bytes.toBytes("row-key"), Status.VERIFIED, false);
+
+    List<PhoenixSyncTableCheckpointOutputRow> regions =
+      repository.getProcessedMapperRegions(tableName, targetCluster, 0L, 1000L, null, true);
+    assertEquals("Region query should not return the ROW checkpoint", 1, regions.size());
+    assertArrayEquals(regionStart, regions.get(0).getStartRowKey());
+
+    List<PhoenixSyncTableCheckpointOutputRow> chunks =
+      repository.getProcessedChunks(tableName, targetCluster, 0L, 1000L, null, null, null, true);
+    assertEquals("Chunk query should not return the ROW checkpoint", 1, chunks.size());
+    assertArrayEquals(chunkStart, chunks.get(0).getStartRowKey());
+  }
+
+  @Test
+  public void testGetProcessedRowKeysFiltersByExactTimeWindow() throws Exception {
+    String tableName = generateUniqueName();
+    checkpointRowKey(tableName, 0L, 1000L, null, Bytes.toBytes("in-window"), Status.VERIFIED,
+      false);
+    checkpointRowKey(tableName, 1000L, 2000L, null, Bytes.toBytes("later-window"), Status.VERIFIED,
+      false);
+
+    List<byte[]> results =
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false);
+
+    assertEquals("Only the [0, 1000) key should match", 1, results.size());
+    assertArrayEquals(Bytes.toBytes("in-window"), results.get(0));
+  }
+
+  @Test
+  public void testGetProcessedRowKeysTenantIsolation() throws Exception {
+    String tableName = generateUniqueName();
+    checkpointRowKey(tableName, 0L, 1000L, "TENANT_001", Bytes.toBytes("key-1"), Status.VERIFIED,
+      false);
+    checkpointRowKey(tableName, 0L, 1000L, "TENANT_002", Bytes.toBytes("key-2"), Status.VERIFIED,
+      false);
+    checkpointRowKey(tableName, 0L, 1000L, null, Bytes.toBytes("key-null"), Status.VERIFIED, false);
+
+    List<byte[]> tenant1 =
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, "TENANT_001", false);
+    assertEquals(1, tenant1.size());
+    assertArrayEquals(Bytes.toBytes("key-1"), tenant1.get(0));
+
+    List<byte[]> tenant2 =
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, "TENANT_002", false);
+    assertEquals(1, tenant2.size());
+    assertArrayEquals(Bytes.toBytes("key-2"), tenant2.get(0));
+
+    List<byte[]> noTenant =
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false);
+    assertEquals("Null-tenant query must not return tenant rows", 1, noTenant.size());
+    assertArrayEquals(Bytes.toBytes("key-null"), noTenant.get(0));
+  }
+
+  @Test
+  public void testGetProcessedRowKeysBinaryKeysRoundTrip() throws Exception {
+    String tableName = generateUniqueName();
+    byte[][] keys = { { 0x00, (byte) 0xFF, 0x00 }, { 0x01, 0x00 }, { (byte) 0xFF }, { 0x0A } };
+    Set<String> expected = new HashSet<>();
+    for (byte[] key : keys) {
+      checkpointRowKey(tableName, 0L, 1000L, null, key, Status.VERIFIED, false);
+      expected.add(Bytes.toStringBinary(key));
+    }
+
+    List<byte[]> results =
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false);
+
+    assertEquals("Keys with embedded or trailing 0x00 must come back byte for byte", expected,
+      toKeySet(results));
+  }
+
+  @Test
+  public void testRowCheckpointUpsertOverwritesPreviousStatus() throws Exception {
+    String tableName = generateUniqueName();
+    byte[] key = Bytes.toBytes("key-1");
+
+    // A dry-run records MISMATCHED, then a repair run over the same window overwrites it.
+    checkpointRowKey(tableName, 0L, 1000L, null, key, Status.MISMATCHED, true);
+    assertTrue("MISMATCHED key is not done in repair mode",
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false).isEmpty());
+
+    checkpointRowKey(tableName, 0L, 1000L, null, key, Status.REPAIRED, false);
+
+    List<byte[]> repairMode =
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false);
+    assertEquals(1, repairMode.size());
+    assertArrayEquals(key, repairMode.get(0));
+    assertEquals("Same primary key must stay a single row", 1,
+      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, true).size());
   }
 }

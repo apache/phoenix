@@ -89,6 +89,7 @@ public final class PhoenixSyncTableChunkRepairer {
   private final boolean isReadAllVersions;
   private final int repairBatchSize;
   private final String tableName;
+  private boolean quietPerCallLogging;
 
   public PhoenixSyncTableChunkRepairer(Connection sourceConnection, Connection targetConnection,
     PTable pTable, byte[] physicalTableName, String tableName, long fromTime, long toTime,
@@ -106,6 +107,23 @@ public final class PhoenixSyncTableChunkRepairer {
   }
 
   /**
+   * Moves the two per-call INFO lines of {@link #repair} ("Starting repair" and "Completed repair")
+   * down to DEBUG. Row-key mode calls {@code repair} once per key, which would put two INFO lines
+   * per key in the task log. WARN and ERROR lines are unaffected.
+   */
+  public void setQuietPerCallLogging(boolean quietPerCallLogging) {
+    this.quietPerCallLogging = quietPerCallLogging;
+  }
+
+  private void logPerCall(String format, Object... args) {
+    if (quietPerCallLogging) {
+      LOGGER.debug(format, args);
+    } else {
+      LOGGER.info(format, args);
+    }
+  }
+
+  /**
    * Repairs one mismatched chunk. Returns a {@link ChunkRepairResult} carrying the terminal status
    * and accumulated {@link DriftCounters}; never throws on per-chunk scan/flush failure (returns
    * {@link ChunkRepairResult.Status#REPAIR_FAILED}). The only declared {@link SQLException}
@@ -116,7 +134,7 @@ public final class PhoenixSyncTableChunkRepairer {
     throws SQLException {
     DriftCounters drift = new DriftCounters();
 
-    LOGGER.info("Starting repair for chunk source=[{}, {}] target={}{}, {}{} on table {}",
+    logPerCall("Starting repair for chunk source=[{}, {}] target={}{}, {}{} on table {}",
       Bytes.toStringBinary(req.sourceStart), Bytes.toStringBinary(req.sourceEnd),
       req.targetStartInclusive ? "[" : "(", Bytes.toStringBinary(req.targetStart),
       Bytes.toStringBinary(req.targetEnd), req.targetEndInclusive ? "]" : ")", tableName);
@@ -156,7 +174,7 @@ public final class PhoenixSyncTableChunkRepairer {
     }
 
     ChunkRepairResult result = ChunkRepairResult.completed(drift);
-    LOGGER.info("Completed repair for chunk source=[{}, {}] with status={}: {}",
+    logPerCall("Completed repair for chunk source=[{}, {}] with status={}: {}",
       Bytes.toStringBinary(req.sourceStart), Bytes.toStringBinary(req.sourceEnd), result.status,
       drift.toLogString());
     return result;
@@ -324,8 +342,8 @@ public final class PhoenixSyncTableChunkRepairer {
   /**
    * Emits a single row-scoped {@code Delete(rowKey, toTime)} for a row that is extra on target. On
    * write, HBase records one {@code DeleteFamily(cf, toTime)} per column family, shadowing every
-   * target cell at {@code ts ≤ toTime}. Cells above {@code toTime} — outside the sync window —
-   * stay untouched.
+   * target cell at {@code ts ≤ toTime}. Cells above {@code toTime} — outside the sync window — stay
+   * untouched.
    */
   private void tombstoneWholeRow(Result targetResult, List<Delete> pendingDeletes) {
     pendingDeletes.add(new Delete(targetResult.getRow(), toTime));
@@ -706,6 +724,13 @@ public final class PhoenixSyncTableChunkRepairer {
     public long cellsMissingOnTarget;
     public long cellsExtraOnTarget;
     public long cellsDifferentOnTarget;
+
+    /** True if any of the seven drift counters is non-zero. */
+    public boolean hasDrift() {
+      return rowsMissingOnTarget > 0 || rowsExtraOnTarget > 0 || rowsDifferentOnTarget > 0
+        || rowsCannotRepair > 0 || cellsMissingOnTarget > 0 || cellsExtraOnTarget > 0
+        || cellsDifferentOnTarget > 0;
+    }
 
     void addCellDrift(CellDriftCounts cellDrift) {
       cellsMissingOnTarget += cellDrift.missing;

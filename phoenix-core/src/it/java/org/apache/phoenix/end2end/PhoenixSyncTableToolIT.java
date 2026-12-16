@@ -22,10 +22,14 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -62,6 +66,7 @@ import org.apache.hadoop.hbase.coprocessor.SimpleRegionObserver;
 import org.apache.hadoop.hbase.regionserver.MiniBatchOperationInProgress;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.mapreduce.Counters;
+import org.apache.hadoop.mapreduce.InputSplit;
 import org.apache.hadoop.mapreduce.Job;
 import org.apache.hadoop.mapreduce.MRJobConfig;
 import org.apache.hadoop.mapreduce.TaskCounter;
@@ -69,12 +74,15 @@ import org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants;
 import org.apache.phoenix.jdbc.HighAvailabilityTestingUtility.HBaseTestingUtilityPair;
 import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.jdbc.PhoenixDriver;
+import org.apache.phoenix.mapreduce.PhoenixInputSplit;
 import org.apache.phoenix.mapreduce.PhoenixSyncTableCheckpointOutputRow;
+import org.apache.phoenix.mapreduce.PhoenixSyncTableCheckpointOutputRow.Status;
 import org.apache.phoenix.mapreduce.PhoenixSyncTableInputFormat;
 import org.apache.phoenix.mapreduce.PhoenixSyncTableMapper.SyncCounters;
 import org.apache.phoenix.mapreduce.PhoenixSyncTableOutputRepository;
 import org.apache.phoenix.mapreduce.PhoenixSyncTableTool;
 import org.apache.phoenix.query.BaseTest;
+import org.apache.phoenix.query.KeyRange;
 import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.schema.types.PInteger;
 import org.apache.phoenix.util.PhoenixRuntime;
@@ -86,6 +94,7 @@ import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
+import org.junit.rules.TemporaryFolder;
 import org.junit.rules.TestName;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -97,6 +106,9 @@ public class PhoenixSyncTableToolIT {
 
   @Rule
   public final TestName testName = new TestName();
+
+  @Rule
+  public final TemporaryFolder tempFolder = new TemporaryFolder();
 
   private static final HBaseTestingUtilityPair CLUSTERS = new HBaseTestingUtilityPair();
   private static final int REPLICATION_WAIT_TIMEOUT_MS = 10000;
@@ -2802,6 +2814,305 @@ public class PhoenixSyncTableToolIT {
     validateCheckpointEntries(uniqueTableName, null, null, counters);
   }
 
+  /**
+   * Row-key mode repairs exactly the listed keys: a source-only row, a target-only row, a row whose
+   * cell differs, a row that is already equal, and a key that exists on neither side. A row that
+   * differs but is not listed is left alone, and no region or chunk checkpoint is written.
+   */
+  @Test
+  public void testRowKeyModeRepairsOnlyListedKeys() throws Exception {
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long ts = base + 1L;
+    upsertAtScnSource(ts,
+      "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (1, 'only-on-source')");
+    upsertAtScnTarget(ts,
+      "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (2, 'only-on-target')");
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (4, 'alice')");
+    upsertAtScnTarget(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (4, 'bob')");
+    upsertAtScnBoth(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (5, 'same')");
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (8, 'unlisted')");
+    long toTime = waitUntilWallClockPasses(ts);
+    RawCellSummary equalRowBefore = scanRawTargetNameCells(uniqueTableName, 5);
+
+    String keyFile = writeKeyFile(integerRowKey(1), integerRowKey(2), integerRowKey(4),
+      integerRowKey(5), integerRowKey(6));
+    Job job = runSyncToolWithRowKeys(uniqueTableName, "--row-keys-file", keyFile, "--from-time",
+      "0", "--to-time", String.valueOf(toTime));
+
+    SyncCountersResult counters = getSyncCounters(job);
+    assertEquals("One map() call per listed key", 5, counters.taskCreated);
+    assertKeyCounters(counters, 2, 0, 3, 0, 0);
+    assertEquals("ROWS_MISSING_ON_TARGET", 1, counters.rowsMissingOnTarget);
+    assertEquals("ROWS_EXTRA_ON_TARGET", 1, counters.rowsExtraOnTarget);
+    assertEquals("ROWS_CANNOT_REPAIR", 0, counters.rowsCannotRepair);
+
+    assertTargetName(uniqueTableName, 1, "only-on-source");
+    assertTargetRowAbsent(uniqueTableName, 2);
+    assertTargetName(uniqueTableName, 4, "alice");
+    assertTargetName(uniqueTableName, 5, "same");
+    assertTargetRowAbsent(uniqueTableName, 6);
+    assertTargetRowAbsent(uniqueTableName, 8);
+
+    RawCellSummary equalRowAfter = scanRawTargetNameCells(uniqueTableName, 5);
+    assertEquals("An equal row must not be rewritten", equalRowBefore.putTimestamps,
+      equalRowAfter.putTimestamps);
+    assertEquals("An equal row must not get a tombstone", 0, equalRowAfter.totalDeletes());
+
+    Map<Integer, Status> expected = new LinkedHashMap<>();
+    expected.put(1, Status.REPAIRED);
+    expected.put(2, Status.REPAIRED);
+    expected.put(4, Status.REPAIRED);
+    expected.put(5, Status.VERIFIED);
+    expected.put(6, Status.VERIFIED);
+    assertEquals(expected, rowCheckpointStatuses(uniqueTableName));
+  }
+
+  /**
+   * A dry-run records MISMATCHED and changes nothing, and re-running it skips every checkpointed
+   * key. The repair run then handles only the keys that are not yet VERIFIED or REPAIRED, and a
+   * further repair run has nothing left to do.
+   */
+  @Test
+  public void testRowKeyModeDryRunThenRepairResume() throws Exception {
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long ts = base + 1L;
+    upsertAtScnSource(ts,
+      "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (1, 'only-on-source')");
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (4, 'alice')");
+    upsertAtScnTarget(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (4, 'bob')");
+    upsertAtScnBoth(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (5, 'same')");
+    String toTime = String.valueOf(waitUntilWallClockPasses(ts));
+    String keyFile = writeKeyFile(integerRowKey(1), integerRowKey(4), integerRowKey(5));
+    String[] window = { "--row-keys-file", keyFile, "--from-time", "0", "--to-time", toTime };
+
+    SyncCountersResult dryRun =
+      getSyncCounters(runSyncToolWithRowKeys(uniqueTableName, appendArg(window, "--dry-run")));
+    assertEquals(3, dryRun.taskCreated);
+    assertKeyCounters(dryRun, 1, 2, 0, 0, 0);
+    assertTargetRowAbsent(uniqueTableName, 1);
+    assertTargetName(uniqueTableName, 4, "bob");
+    Map<Integer, Status> afterDryRun = new LinkedHashMap<>();
+    afterDryRun.put(1, Status.MISMATCHED);
+    afterDryRun.put(4, Status.MISMATCHED);
+    afterDryRun.put(5, Status.VERIFIED);
+    assertEquals(afterDryRun, rowCheckpointStatuses(uniqueTableName));
+
+    SyncCountersResult secondDryRun =
+      getSyncCounters(runSyncToolWithRowKeys(uniqueTableName, appendArg(window, "--dry-run")));
+    assertEquals("A dry-run skips every key it already recorded", 0, secondDryRun.taskCreated);
+
+    SyncCountersResult repair = getSyncCounters(runSyncToolWithRowKeys(uniqueTableName, window));
+    assertEquals("Repair skips only the VERIFIED key", 2, repair.taskCreated);
+    assertKeyCounters(repair, 0, 0, 2, 0, 0);
+    Map<Integer, Status> afterRepair = new LinkedHashMap<>();
+    afterRepair.put(1, Status.REPAIRED);
+    afterRepair.put(4, Status.REPAIRED);
+    afterRepair.put(5, Status.VERIFIED);
+    assertEquals(afterRepair, rowCheckpointStatuses(uniqueTableName));
+    verifyDataIdentical(sourceConnection, targetConnection, uniqueTableName);
+
+    SyncCountersResult thirdRun = getSyncCounters(runSyncToolWithRowKeys(uniqueTableName, window));
+    assertEquals("Nothing is left to do", 0, thirdRun.taskCreated);
+  }
+
+  /**
+   * A key whose row cannot be repaired is recorded as UNREPAIRABLE and makes the tool exit
+   * non-zero, while the other listed key is still repaired. Same shadowing setup as
+   * {@link #testRepairPartialShadowWithinRow}.
+   */
+  @Test
+  public void testRowKeyModeUnrepairableExitsNonZero() throws Exception {
+    final int shadowedRowId = 5;
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long sourceTs = base + 1L;
+    final long shadowTombstoneTs = base + 2L;
+    upsertAtScnSource(sourceTs, "UPSERT INTO " + uniqueTableName
+      + " (ID, NAME, NAME_VALUE) VALUES (" + shadowedRowId + ", 'alice', 99)");
+    upsertAtScnTarget(sourceTs,
+      "UPSERT INTO " + uniqueTableName + " (ID, NAME_VALUE) VALUES (" + shadowedRowId + ", 99)");
+    writeRawDeleteColumn(targetConnection, uniqueTableName, integerRowKey(shadowedRowId), "0",
+      "NAME", shadowTombstoneTs);
+    upsertAtScnSource(sourceTs,
+      "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (1, 'only-on-source')");
+
+    RowKeyRunResult run =
+      runSyncToolForRowKeys(sourceClusterConf(), uniqueTableName, "--row-keys-file",
+        writeKeyFile(integerRowKey(1), integerRowKey(shadowedRowId)), "--from-time", "0",
+        "--to-time", String.valueOf(waitUntilWallClockPasses(shadowTombstoneTs)), "--raw-scan");
+
+    assertNotEquals("An unrepairable key must fail the run", 0, run.exitCode);
+    assertNotNull("The job ran and reported its counters", run.job);
+    SyncCountersResult counters = getSyncCounters(run.job);
+    assertKeyCounters(counters, 0, 0, 1, 1, 0);
+    assertEquals("ROWS_CANNOT_REPAIR", 1, counters.rowsCannotRepair);
+    assertTargetName(uniqueTableName, 1, "only-on-source");
+    assertTargetNameNull(uniqueTableName, shadowedRowId);
+
+    Map<Integer, Status> expected = new LinkedHashMap<>();
+    expected.put(1, Status.REPAIRED);
+    expected.put(shadowedRowId, Status.UNREPAIRABLE);
+    assertEquals(expected, rowCheckpointStatuses(uniqueTableName));
+  }
+
+  /**
+   * A key whose repair write fails is recorded as REPAIR_FAILED and makes the tool exit non-zero,
+   * while a key that needed no write is still VERIFIED. The failed keys are not skipped on a re-run
+   * with the same options, so once the target accepts writes again only they are processed and the
+   * target converges.
+   */
+  @Test
+  public void testRowKeyModeRepairFailedExitsNonZeroAndResumes() throws Exception {
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long ts = base + 1L;
+    upsertAtScnSource(ts,
+      "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (1, 'only-on-source')");
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (4, 'alice')");
+    upsertAtScnTarget(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (4, 'bob')");
+    upsertAtScnBoth(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (5, 'same')");
+    String toTime = String.valueOf(waitUntilWallClockPasses(ts));
+    String keyFile = writeKeyFile(integerRowKey(1), integerRowKey(4), integerRowKey(5));
+    String[] args = { "--row-keys-file", keyFile, "--from-time", "0", "--to-time", toTime };
+
+    TestUtil.addCoprocessor(targetConnection, uniqueTableName, RepairBatchFailingObserver.class);
+    try {
+      RowKeyRunResult failed = runSyncToolForRowKeys(sourceClusterConf(), uniqueTableName, args);
+      assertNotEquals("A key whose repair failed must fail the run", 0, failed.exitCode);
+      assertNotNull("The job ran and reported its counters", failed.job);
+      assertKeyCounters(getSyncCounters(failed.job), 1, 0, 0, 0, 2);
+    } finally {
+      TestUtil.removeCoprocessor(targetConnection, uniqueTableName,
+        RepairBatchFailingObserver.class);
+    }
+    assertTargetRowAbsent(uniqueTableName, 1);
+    assertTargetName(uniqueTableName, 4, "bob");
+    Map<Integer, Status> afterFailure = new LinkedHashMap<>();
+    afterFailure.put(1, Status.REPAIR_FAILED);
+    afterFailure.put(4, Status.REPAIR_FAILED);
+    afterFailure.put(5, Status.VERIFIED);
+    assertEquals(afterFailure, rowCheckpointStatuses(uniqueTableName));
+
+    SyncCountersResult recovery = getSyncCounters(runSyncToolWithRowKeys(uniqueTableName, args));
+    assertEquals("Only the REPAIR_FAILED keys are processed again", 2, recovery.taskCreated);
+    assertKeyCounters(recovery, 0, 0, 2, 0, 0);
+    Map<Integer, Status> afterRecovery = new LinkedHashMap<>();
+    afterRecovery.put(1, Status.REPAIRED);
+    afterRecovery.put(4, Status.REPAIRED);
+    afterRecovery.put(5, Status.VERIFIED);
+    assertEquals(afterRecovery, rowCheckpointStatuses(uniqueTableName));
+    verifyDataIdentical(sourceConnection, targetConnection, uniqueTableName);
+  }
+
+  /**
+   * Keys from three regions are grouped by the server hosting them and cut at the per-split cap.
+   * The mini cluster has one RegionServer, so the splits break only at the cap, and a split spans
+   * the region boundaries at ids 3 and 7. The keys are listed in reverse order and include id 10,
+   * whose row key ends in the newline byte, so the file also covers keys written as escapes.
+   */
+  @Test
+  public void testRowKeyModeMultiSplitAcrossRegions() throws Exception {
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long ts = base + 1L;
+    byte[][] keys = new byte[10][];
+    for (int id = 10; id >= 1; id--) {
+      upsertAtScnSource(ts,
+        "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (" + id + ", 'name-" + id + "')");
+      keys[10 - id] = integerRowKey(id);
+    }
+    String toTime = String.valueOf(waitUntilWallClockPasses(ts));
+
+    Job job = runSyncToolWithRowKeys(sourceClusterConfWithRowKeysPerSplit(3), uniqueTableName,
+      "--row-keys-file", writeKeyFile(keys), "--from-time", "0", "--to-time", toTime);
+
+    SyncCountersResult counters = getSyncCounters(job);
+    assertEquals("One map() call per key", 10, counters.taskCreated);
+    assertKeyCounters(counters, 0, 0, 10, 0, 0);
+    Map<Integer, Status> checkpoints = rowCheckpointStatuses(uniqueTableName);
+    assertEquals(10, checkpoints.size());
+    for (Status status : checkpoints.values()) {
+      assertEquals(Status.REPAIRED, status);
+    }
+    verifyDataIdentical(sourceConnection, targetConnection, uniqueTableName);
+
+    // Last, because it clears the checkpoints to rebuild the splits
+    assertEquals("Keys on one server are split at the per-split cap, in key order",
+      Arrays.asList(Arrays.asList(1, 2, 3), Arrays.asList(4, 5, 6), Arrays.asList(7, 8, 9),
+        Arrays.asList(10)),
+      rowKeySplitIds(job));
+  }
+
+  /**
+   * A malformed line in the keys file stops the tool while the splits are built, before any key is
+   * read. The valid line before it is not processed either. With a valid file the same options
+   * succeed, so the malformed line is what failed the first run.
+   */
+  @Test
+  public void testRowKeyModeMalformedFileFailsFast() throws Exception {
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long ts = base + 1L;
+    upsertAtScnSource(ts,
+      "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (1, 'only-on-source')");
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (4, 'alice')");
+    upsertAtScnTarget(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (4, 'bob')");
+    long toTime = waitUntilWallClockPasses(ts);
+
+    String badFile = writeKeyLines(Bytes.toStringBinary(integerRowKey(1)), "\\x80\\x00\\x00\\x4");
+    RowKeyRunResult failed = runSyncToolForRowKeys(sourceClusterConf(), uniqueTableName,
+      "--row-keys-file", badFile, "--from-time", "0", "--to-time", String.valueOf(toTime));
+    assertNotEquals("A malformed key line should fail the tool", 0, failed.exitCode);
+
+    assertTrue("No key may be checkpointed", rowCheckpointStatuses(uniqueTableName).isEmpty());
+    assertTargetRowAbsent(uniqueTableName, 1);
+    assertTargetName(uniqueTableName, 4, "bob");
+
+    // Same options with a valid file: the malformed line was the only reason the first run failed
+    String goodFile = writeKeyFile(integerRowKey(1), integerRowKey(4));
+    Job job = runSyncToolWithRowKeys(uniqueTableName, "--row-keys-file", goodFile, "--from-time",
+      "0", "--to-time", String.valueOf(toTime));
+    assertKeyCounters(getSyncCounters(job), 0, 0, 2, 0, 0);
+    assertTargetName(uniqueTableName, 1, "only-on-source");
+    assertTargetName(uniqueTableName, 4, "alice");
+  }
+
+  /**
+   * Keys given with {@code --row-key} behave like keys from a file: they are repaired, recorded,
+   * and skipped on an identical re-run. A malformed inline key is rejected by the tool before any
+   * job is built.
+   */
+  @Test
+  public void testRowKeyModeInlineKeys() throws Exception {
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long ts = base + 1L;
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (1, 'first')");
+    upsertAtScnSource(ts,
+      "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (10, 'newline-key')");
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (8, 'unlisted')");
+    String toTime = String.valueOf(waitUntilWallClockPasses(ts));
+    // The key of id 10 ends in the newline byte, so it has to be written as an escape
+    String[] args = { "--row-key", Bytes.toStringBinary(integerRowKey(1)), "--row-key",
+      Bytes.toStringBinary(integerRowKey(10)), "--from-time", "0", "--to-time", toTime };
+
+    SyncCountersResult first = getSyncCounters(runSyncToolWithRowKeys(uniqueTableName, args));
+    assertEquals(2, first.taskCreated);
+    assertKeyCounters(first, 0, 0, 2, 0, 0);
+    assertTargetName(uniqueTableName, 1, "first");
+    assertTargetName(uniqueTableName, 10, "newline-key");
+    assertTargetRowAbsent(uniqueTableName, 8);
+    Map<Integer, Status> expected = new LinkedHashMap<>();
+    expected.put(1, Status.REPAIRED);
+    expected.put(10, Status.REPAIRED);
+    assertEquals(expected, rowCheckpointStatuses(uniqueTableName));
+
+    SyncCountersResult rerun = getSyncCounters(runSyncToolWithRowKeys(uniqueTableName, args));
+    assertEquals("An identical re-run has nothing to process", 0, rerun.taskCreated);
+
+    PhoenixSyncTableTool tool = new PhoenixSyncTableTool();
+    tool.setConf(sourceClusterConf());
+    assertThrows(IllegalArgumentException.class,
+      () -> tool
+        .run(new String[] { "--table-name", uniqueTableName, "--target-cluster", targetZkQuorum,
+          "--run-foreground", "--row-key", "\\x80\\x00\\x00\\x4", "--to-time", toTime }));
+  }
+
   private enum SourceTombstone {
     POINT_DELETE,
     DELETE_FAMILY,
@@ -3987,6 +4298,11 @@ public class PhoenixSyncTableToolIT {
     public final long cellsMissingOnTarget;
     public final long cellsExtraOnTarget;
     public final long cellsDifferentOnTarget;
+    public final long keysVerified;
+    public final long keysMismatched;
+    public final long keysRepaired;
+    public final long keysUnrepairable;
+    public final long keysRepairFailed;
     public final long taskCreated;
     private final Counters raw;
 
@@ -4018,6 +4334,11 @@ public class PhoenixSyncTableToolIT {
       this.cellsExtraOnTarget = counters.findCounter(SyncCounters.CELLS_EXTRA_ON_TARGET).getValue();
       this.cellsDifferentOnTarget =
         counters.findCounter(SyncCounters.CELLS_DIFFERENT_ON_TARGET).getValue();
+      this.keysVerified = counters.findCounter(SyncCounters.KEYS_VERIFIED).getValue();
+      this.keysMismatched = counters.findCounter(SyncCounters.KEYS_MISMATCHED).getValue();
+      this.keysRepaired = counters.findCounter(SyncCounters.KEYS_REPAIRED).getValue();
+      this.keysUnrepairable = counters.findCounter(SyncCounters.KEYS_UNREPAIRABLE).getValue();
+      this.keysRepairFailed = counters.findCounter(SyncCounters.KEYS_REPAIR_FAILED).getValue();
       this.taskCreated = counters.findCounter(TaskCounter.MAP_INPUT_RECORDS).getValue();
     }
 
@@ -4033,12 +4354,14 @@ public class PhoenixSyncTableToolIT {
           + "mappers verified={}, mappers mismatched={}, mappers repaired={}, "
           + "mappers unrepairable={}, mappers repair_failed={}, rows missing={}, "
           + "rows extra={}, rows different={}, rows cannot repair={}, cells missing={}, "
-          + "cells extra={}, cells different={}",
+          + "cells extra={}, cells different={}, keys verified={}, keys mismatched={}, "
+          + "keys repaired={}, keys unrepairable={}, keys repair_failed={}",
         testName, sourceRowsProcessed, targetRowsProcessed, chunksVerified, chunksMismatched,
         chunksRepaired, chunksUnrepairable, chunksRepairFailed, mappersVerified, mappersMismatched,
         mappersRepaired, mappersUnrepairable, mappersRepairFailed, rowsMissingOnTarget,
         rowsExtraOnTarget, rowsDifferentOnTarget, rowsCannotRepair, cellsMissingOnTarget,
-        cellsExtraOnTarget, cellsDifferentOnTarget);
+        cellsExtraOnTarget, cellsDifferentOnTarget, keysVerified, keysMismatched, keysRepaired,
+        keysUnrepairable, keysRepairFailed);
     }
   }
 
@@ -4483,6 +4806,127 @@ public class PhoenixSyncTableToolIT {
     Configuration conf = sourceClusterConf();
     conf.setInt(PhoenixSyncTableTool.PHOENIX_SYNC_TABLE_REPAIR_BATCH_SIZE, repairBatchSize);
     return conf;
+  }
+
+  /**
+   * Returns a fresh {@link Configuration} clone of the source cluster with a custom
+   * {@link PhoenixSyncTableTool#PHOENIX_SYNC_TABLE_ROW_KEYS_PER_SPLIT} setting baked in. Used by
+   * the test that spreads row keys over several splits.
+   */
+  private static Configuration sourceClusterConfWithRowKeysPerSplit(int keysPerSplit) {
+    Configuration conf = sourceClusterConf();
+    PhoenixSyncTableTool.setPhoenixSyncTableRowKeysPerSplit(conf, keysPerSplit);
+    return conf;
+  }
+
+  /**
+   * Writes the given row keys to a new file, one per line in the {@code Bytes.toStringBinary} form
+   * the tool reads, and returns its {@code file:} URI.
+   */
+  private String writeKeyFile(byte[]... rowKeys) throws IOException {
+    String[] lines = new String[rowKeys.length];
+    for (int i = 0; i < rowKeys.length; i++) {
+      lines[i] = Bytes.toStringBinary(rowKeys[i]);
+    }
+    return writeKeyLines(lines);
+  }
+
+  /** Writes the lines to a new file as they are, so a test can plant a malformed line. */
+  private String writeKeyLines(String... lines) throws IOException {
+    File file = tempFolder.newFile();
+    Files.write(file.toPath(), (String.join("\n", lines) + "\n").getBytes(StandardCharsets.UTF_8));
+    return file.toURI().toString();
+  }
+
+  /** Exit code and job of one run of the tool, for runs where a non-zero exit is expected. */
+  private static final class RowKeyRunResult {
+    final int exitCode;
+    final Job job;
+
+    RowKeyRunResult(int exitCode, Job job) {
+      this.exitCode = exitCode;
+      this.job = job;
+    }
+  }
+
+  /**
+   * Runs the tool in the foreground with {@code additionalArgs}, which carry the row keys. Adds a
+   * {@code --to-time} of now if the caller gave none. Unlike
+   * {@link #runSyncToolWithRowKeys(Configuration, String, String...)} it does not require exit 0.
+   */
+  private RowKeyRunResult runSyncToolForRowKeys(Configuration conf, String tableName,
+    String... additionalArgs) throws Exception {
+    List<String> args = new ArrayList<>(Arrays.asList("--table-name", tableName, "--target-cluster",
+      targetZkQuorum, "--run-foreground"));
+    args.addAll(Arrays.asList(additionalArgs));
+    if (!args.contains("--to-time")) {
+      args.add("--to-time");
+      args.add(String.valueOf(waitUntilWallClockPasses(System.currentTimeMillis())));
+    }
+    PhoenixSyncTableTool tool = new PhoenixSyncTableTool();
+    tool.setConf(conf);
+    int exitCode = tool.run(args.toArray(new String[0]));
+    return new RowKeyRunResult(exitCode, tool.getJob());
+  }
+
+  private Job runSyncToolWithRowKeys(Configuration conf, String tableName, String... additionalArgs)
+    throws Exception {
+    RowKeyRunResult result = runSyncToolForRowKeys(conf, tableName, additionalArgs);
+    assertNotNull("Job should not be null", result.job);
+    assertEquals("Tool should complete successfully", 0, result.exitCode);
+    return result.job;
+  }
+
+  private Job runSyncToolWithRowKeys(String tableName, String... additionalArgs) throws Exception {
+    return runSyncToolWithRowKeys(sourceClusterConf(), tableName, additionalArgs);
+  }
+
+  /**
+   * Reads the checkpoint table and returns the status of each ROW entry by the id in its row key.
+   * Fails if any entry is not a ROW entry, or if a ROW entry's start and end key differ, since a
+   * row-key run must write neither REGION nor CHUNK entries.
+   */
+  private Map<Integer, Status> rowCheckpointStatuses(String tableName) throws SQLException {
+    Map<Integer, Status> statuses = new LinkedHashMap<>();
+    for (PhoenixSyncTableCheckpointOutputRow entry : queryCheckpointTable(sourceConnection,
+      tableName, targetZkQuorum, null)) {
+      assertEquals("Row-key mode must only write ROW checkpoints",
+        PhoenixSyncTableCheckpointOutputRow.Type.ROW, entry.getType());
+      assertTrue("A ROW checkpoint has the same start and end key",
+        Bytes.equals(entry.getStartRowKey(), entry.getEndRowKey()));
+      statuses.put((Integer) PInteger.INSTANCE.toObject(entry.getStartRowKey()), entry.getStatus());
+    }
+    return statuses;
+  }
+
+  /**
+   * Builds the splits the finished row-key job would get if none of its keys had been checkpointed
+   * yet, and returns the ids in each split. The job's own splits are not recorded anywhere a local
+   * run exposes.
+   */
+  private List<List<Integer>> rowKeySplitIds(Job job) throws Exception {
+    cleanupCheckpointTable(sourceConnection, uniqueTableName, targetZkQuorum, null);
+    List<List<Integer>> splitIds = new ArrayList<>();
+    for (InputSplit split : new PhoenixSyncTableInputFormat().getSplits(job)) {
+      List<Integer> ids = new ArrayList<>();
+      for (KeyRange range : ((PhoenixInputSplit) split).getKeyRanges()) {
+        ids.add((Integer) PInteger.INSTANCE.toObject(range.getLowerRange()));
+      }
+      splitIds.add(ids);
+    }
+    splitIds.sort((a, b) -> Integer.compare(a.get(0), b.get(0)));
+    return splitIds;
+  }
+
+  /** Pins the five per-key outcome counters of a row-key run. */
+  private void assertKeyCounters(SyncCountersResult counters, long expectedVerified,
+    long expectedMismatched, long expectedRepaired, long expectedUnrepairable,
+    long expectedRepairFailed) {
+    assertEquals("KEYS_VERIFIED", expectedVerified, counters.keysVerified);
+    assertEquals("KEYS_MISMATCHED", expectedMismatched, counters.keysMismatched);
+    assertEquals("KEYS_REPAIRED", expectedRepaired, counters.keysRepaired);
+    assertEquals("KEYS_UNREPAIRABLE", expectedUnrepairable, counters.keysUnrepairable);
+    assertEquals("KEYS_REPAIR_FAILED", expectedRepairFailed, counters.keysRepairFailed);
   }
 
   /**

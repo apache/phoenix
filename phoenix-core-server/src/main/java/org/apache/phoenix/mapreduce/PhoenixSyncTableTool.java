@@ -20,15 +20,22 @@ package org.apache.phoenix.mapreduce;
 import java.io.IOException;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Properties;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.conf.Configured;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.mapreduce.TableMapReduceUtil;
 import org.apache.hadoop.hbase.security.UserProvider;
+import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.mapreduce.Counters;
 import org.apache.hadoop.mapreduce.Job;
 import org.apache.hadoop.mapreduce.JobCounter;
@@ -88,10 +95,18 @@ import org.apache.phoenix.thirdparty.org.apache.commons.cli.ParseException;
  * hbase org.apache.phoenix.mapreduce.PhoenixSyncTableTool \ --table-name MY_TABLE \
  * --target-cluster target-zk1,target-zk2:2181:/hbase
  * </pre>
+ *
+ * <h2>Row-key mode</h2> With {@code --row-keys-file} or {@code --row-key} the tool skips chunk
+ * hashing and compares and repairs only the listed rows, one point scan per key on both clusters.
+ * Each key gets a {@code ROW} checkpoint, and a re-run with the same time window skips keys that
+ * are already verified or repaired. See {@link RowKeyParser} for the key format.
  */
 public class PhoenixSyncTableTool extends Configured implements Tool {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(PhoenixSyncTableTool.class);
+
+  /** How many inline row keys are echoed back, decoded, in the tool log. */
+  private static final int INLINE_KEYS_LOGGED = 10;
 
   private static final Option SCHEMA_NAME_OPTION =
     new Option("s", "schema", true, "Phoenix schema name (optional)");
@@ -118,6 +133,14 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     "Enable reading all cell versions (optional, disabled by default, reads only latest version)");
   private static final Option COALESCE_SPLIT_OPTION = new Option("coal", "coalesce-split", false,
     "Enable split coalescing to reduce mapper count (optional, disabled by default)");
+  private static final Option ROW_KEYS_FILE_OPTION = new Option("rkf", "row-keys-file", true,
+    "Row-key mode: file with the row keys to compare and repair, one per line, written the way "
+      + "Bytes.toStringBinary prints them (a zero byte is \\x00). Use a file:/// URI for a local "
+      + "file. Skips chunk hashing (optional)");
+  private static final Option ROW_KEY_OPTION = new Option("rk", "row-key", true,
+    "Row-key mode: one row key to compare and repair, in the same format as --row-keys-file. "
+      + "Repeat the option for more keys. Write a key that starts with - as --row-key=<key> "
+      + "(optional)");
   private static final Option HELP_OPTION = new Option("h", "help", false, "Help");
 
   public static final String PHOENIX_SYNC_TABLE_NAME = "phoenix.sync.table.table.name";
@@ -137,6 +160,14 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
   public static final String PHOENIX_SYNC_TABLE_REPAIR_BATCH_SIZE =
     "phoenix.sync.table.repair.batch.size";
   public static final int DEFAULT_PHOENIX_SYNC_TABLE_REPAIR_BATCH_SIZE = 1000;
+  // Row-key mode: repair only the listed row keys instead of walking the whole window. The keys
+  // come either from a file or inline; setting either (non-blank) switches the job into this mode.
+  public static final String PHOENIX_SYNC_TABLE_ROW_KEYS_FILE = "phoenix.sync.table.row.keys.file";
+  public static final String PHOENIX_SYNC_TABLE_ROW_KEYS_INLINE =
+    "phoenix.sync.table.row.keys.inline";
+  public static final String PHOENIX_SYNC_TABLE_ROW_KEYS_PER_SPLIT =
+    "phoenix.sync.table.row.keys.per.split";
+  public static final int DEFAULT_PHOENIX_SYNC_TABLE_ROW_KEYS_PER_SPLIT = 1000;
 
   private String schemaName;
   private String tableName;
@@ -150,6 +181,9 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
   private boolean isRawScan = false;
   private boolean isReadAllVersions = false;
   private boolean isCoalesceSplit = false;
+  // Row-key mode inputs. At most one is non-null, and both stay null in window mode.
+  private String rowKeysFile;
+  private String rowKeysInline;
 
   private String qTable;
   private String qSchemaName;
@@ -220,7 +254,8 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     configuration.set(MRJobConfig.TASK_TIMEOUT, Long.toString(syncTableQueryTimeoutMs));
   }
 
-  private void setPhoenixSyncTableToolConfiguration(Configuration configuration) {
+  @VisibleForTesting
+  void setPhoenixSyncTableToolConfiguration(Configuration configuration) {
     setPhoenixSyncTableName(configuration, qTable);
     setPhoenixSyncTableTargetZkQuorum(configuration, targetZkQuorum);
     setPhoenixSyncTableFromTime(configuration, startTime);
@@ -235,6 +270,12 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     }
     if (tenantId != null) {
       PhoenixConfigurationUtil.setTenantId(configuration, tenantId);
+    }
+    if (rowKeysFile != null) {
+      setPhoenixSyncTableRowKeysFile(configuration, rowKeysFile);
+    }
+    if (rowKeysInline != null) {
+      setPhoenixSyncTableRowKeysInline(configuration, rowKeysInline);
     }
     configuration
       .setBooleanIfUnset(PhoenixConfigurationUtil.MAPREDUCE_RANDOMIZE_MAPPER_EXECUTION_ORDER, true);
@@ -259,6 +300,9 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
       jobName.append("-").append(qSchemaName);
     }
     jobName.append("-").append(tableName);
+    if (isRowKeyMode()) {
+      jobName.append("-RowKeys");
+    }
     jobName.append("-").append(System.currentTimeMillis());
     return jobName.toString();
   }
@@ -303,6 +347,8 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     options.addOption(RAW_SCAN_OPTION);
     options.addOption(READ_ALL_VERSIONS_OPTION);
     options.addOption(COALESCE_SPLIT_OPTION);
+    options.addOption(ROW_KEYS_FILE_OPTION);
+    options.addOption(ROW_KEY_OPTION);
     options.addOption(HELP_OPTION);
     return options;
   }
@@ -318,7 +364,23 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     formatter.printHelp(cmdLineSyntax,
       "Synchronize a Phoenix table between source and target clusters", options,
       "\nExample:\n" + cmdLineSyntax + " \\\n" + "  --table-name MY_TABLE \\\n"
-        + "  --target-cluster <zk_quorum>:2181 \\\n" + "  --dry-run \\\n" + "  --coalesce-split\n",
+        + "  --target-cluster <zk_quorum>:2181 \\\n" + "  --dry-run \\\n" + "  --coalesce-split\n"
+        + "\nRow-key mode example (repairs only the listed rows):\n" + cmdLineSyntax + " \\\n"
+        + "  --table-name MY_TABLE \\\n" + "  --target-cluster <zk_quorum>:2181 \\\n"
+        + "  --row-keys-file file:///tmp/keys.txt \\\n" + "  --to-time <epoch_millis> \\\n"
+        + "  --run-foreground\n" + "Notes on row-key mode:\n"
+        + "  - Write keys the way Bytes.toStringBinary prints them, one per line, with uppercase"
+        + " \\xNN escapes.\n"
+        + "  - Use a file:/// URI for a file on the local disk, otherwise the path is read from"
+        + " the default file system.\n"
+        + "  - Pin --to-time. The default (now - 1 hour) hides newer cells, so a recent row can"
+        + " read as verified, and a re-run never resumes.\n"
+        + "  - A re-run with the same --from-time and --to-time skips keys that are already"
+        + " verified or repaired. To re-verify them, use a new --to-time.\n"
+        + "  - In a shell, single-quote keys that contain \\x.. or $, e.g. --row-key '\\x00ab'.\n"
+        + "  - A key that starts with - must be written --row-key=<key>.\n"
+        + "  - The exit code reports key outcomes only with --run-foreground. In the background 0"
+        + " only means the job was submitted.\n",
       true);
     System.exit(exitCode);
   }
@@ -359,12 +421,136 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     qTable = SchemaUtil.getQualifiedTableName(schemaName, tableName);
     qSchemaName = SchemaUtil.normalizeIdentifier(schemaName);
     PhoenixMapReduceUtil.validateTimeRange(startTime, endTime, qTable);
+    populateRowKeyModeAttributes(cmdLine);
     LOGGER.info(
       "PhoenixSyncTableTool configured - Table: {}, Schema: {}, Target: {}, "
         + "StartTime: {}, EndTime: {}, DryRun: {}, ChunkSize: {}, Foreground: {}, TenantId: {}, "
         + "RawScan: {}, ReadAllVersions: {}, CoalesceSplit: {}",
       qTable, qSchemaName, targetZkQuorum, startTime, endTime, isDryRun, chunkSizeBytes,
       isForeground, tenantId, isRawScan, isReadAllVersions, isCoalesceSplit);
+  }
+
+  /**
+   * Reads the row-key options. Does nothing when neither is given, which leaves the tool in window
+   * mode. Otherwise validates them and records the file path or the newline-joined keys for
+   * {@link #setPhoenixSyncTableToolConfiguration}.
+   * <p>
+   * Every check here guards against a run that would quietly do the wrong thing. A blank path or
+   * key would leave the configuration blank, which the mapper reads as window mode and would then
+   * repair the whole table. A stray positional argument, as in {@code --row-key a b}, is dropped by
+   * the parser, so {@code b} would never be repaired and the exit code would still be 0. A key with
+   * a line break would be split into two keys when the joined list is read back.
+   * @throws IllegalArgumentException if the options are inconsistent or a key is malformed
+   */
+  private void populateRowKeyModeAttributes(CommandLine cmdLine) {
+    String[] files = cmdLine.getOptionValues(ROW_KEYS_FILE_OPTION.getOpt());
+    String[] keys = cmdLine.getOptionValues(ROW_KEY_OPTION.getOpt());
+    if (files == null && keys == null) {
+      return;
+    }
+    if (files != null && keys != null) {
+      throw new IllegalArgumentException(String.format("Use either --%s or --%s, not both",
+        ROW_KEYS_FILE_OPTION.getLongOpt(), ROW_KEY_OPTION.getLongOpt()));
+    }
+    if (files != null && files.length > 1) {
+      throw new IllegalArgumentException(
+        String.format("--%s can be given only once", ROW_KEYS_FILE_OPTION.getLongOpt()));
+    }
+    for (Option incompatible : new Option[] { CHUNK_SIZE_OPTION, COALESCE_SPLIT_OPTION }) {
+      if (cmdLine.hasOption(incompatible.getOpt())) {
+        throw new IllegalArgumentException(
+          String.format("--%s cannot be used with --%s or --%s: row-key mode does not chunk",
+            incompatible.getLongOpt(), ROW_KEYS_FILE_OPTION.getLongOpt(),
+            ROW_KEY_OPTION.getLongOpt()));
+      }
+    }
+    if (!cmdLine.getArgList().isEmpty()) {
+      throw new IllegalArgumentException(String.format(
+        "Unexpected arguments %s. Pass every key as its own --%s <key>, and write a key that "
+          + "starts with - as --%s=<key>",
+        cmdLine.getArgList(), ROW_KEY_OPTION.getLongOpt(), ROW_KEY_OPTION.getLongOpt()));
+    }
+
+    if (files != null) {
+      if (StringUtils.isBlank(files[0])) {
+        throw new IllegalArgumentException(
+          String.format("--%s needs a file path", ROW_KEYS_FILE_OPTION.getLongOpt()));
+      }
+      rowKeysFile = files[0];
+      LOGGER.info("Row-key mode: reading the row keys from {}", rowKeysFile);
+    } else {
+      for (int i = 0; i < keys.length; i++) {
+        validateInlineRowKey(keys[i], i + 1);
+      }
+      rowKeysInline = String.join("\n", keys);
+      logInlineRowKeys(keys);
+    }
+
+    if (!cmdLine.hasOption(TO_TIME_OPTION.getOpt())) {
+      LOGGER.warn(
+        "Row-key mode without --{}: the end time defaults to now - 1 hour, so a row changed in "
+          + "the last hour can read as verified, and every run gets a new window, so a re-run "
+          + "does not skip keys it already handled. Pin --{} for a repair run.",
+        TO_TIME_OPTION.getLongOpt(), TO_TIME_OPTION.getLongOpt());
+    }
+  }
+
+  private void validateInlineRowKey(String key, int position) {
+    if (StringUtils.isBlank(key)) {
+      throw new IllegalArgumentException(
+        String.format("--%s value #%d is blank", ROW_KEY_OPTION.getLongOpt(), position));
+    }
+    if (key.indexOf('\n') >= 0 || key.indexOf('\r') >= 0) {
+      throw new IllegalArgumentException(
+        String.format("--%s value #%d contains a line break. Pass one key per --%s",
+          ROW_KEY_OPTION.getLongOpt(), position, ROW_KEY_OPTION.getLongOpt()));
+    }
+    try {
+      RowKeyParser.parseLine(key);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(String.format("Invalid --%s value #%d: %s",
+        ROW_KEY_OPTION.getLongOpt(), position, e.getMessage()), e);
+    }
+  }
+
+  /**
+   * Logs the first few inline keys as decoded, so an operator can see what the shell passed on. An
+   * unquoted {@code \x00} reaches the tool as {@code x00} and would otherwise only show up as a key
+   * that does not exist.
+   */
+  private void logInlineRowKeys(String[] keys) {
+    int shown = Math.min(keys.length, INLINE_KEYS_LOGGED);
+    List<String> decoded = new ArrayList<>(shown);
+    for (int i = 0; i < shown; i++) {
+      decoded.add(Bytes.toStringBinary(RowKeyParser.parseLine(keys[i])));
+    }
+    LOGGER.info("Row-key mode: {} inline row key(s), the first {} as decoded: {}", keys.length,
+      shown, decoded);
+  }
+
+  private boolean isRowKeyMode() {
+    return rowKeysFile != null || rowKeysInline != null;
+  }
+
+  /**
+   * Fails fast, before any job is built, if the row-keys file is missing, is not a file, or is
+   * empty. Does nothing in window mode and for inline keys.
+   * @throws IOException if the file cannot be used
+   */
+  @VisibleForTesting
+  void validateRowKeysFile() throws IOException {
+    if (rowKeysFile == null) {
+      return;
+    }
+    Path path = new Path(rowKeysFile);
+    FileSystem fileSystem = path.getFileSystem(configuration);
+    FileStatus status = fileSystem.getFileStatus(path);
+    if (!status.isFile()) {
+      throw new IOException(String.format("Row keys file %s is not a file", rowKeysFile));
+    }
+    if (status.getLen() == 0) {
+      throw new IOException(String.format("Row keys file %s is empty", rowKeysFile));
+    }
   }
 
   /**
@@ -395,6 +581,11 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
       job.submit();
       LOGGER.info("PhoenixSyncTable Job :{} submitted successfully in background for table {} ",
         job.getJobName(), qTable);
+      if (isRowKeyMode()) {
+        LOGGER.info("Exit code 0 only means the job was submitted. Check the job counters or the "
+          + "ROW checkpoints for what happened to each key, or use --{} to get an exit code that "
+          + "reflects the key outcomes.", RUN_FOREGROUND_OPTION.getLongOpt());
+      }
       return true;
     }
     LOGGER.info("Running PhoenixSyncTable job: {} for table:{} in foreground.", job.getJobName(),
@@ -465,6 +656,17 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
         chunksRepairFailed, sourceRowsProcessed, targetRowsProcessed, rowsMissingOnTarget,
         rowsExtraOnTarget, rowsDifferentOnTarget, rowsCannotRepair, cellsMissingOnTarget,
         cellsExtraOnTarget, cellsDifferentOnTarget, checkpointWriteFailed);
+      if (isRowKeyMode()) {
+        // Logged ahead of the checkpoint-failure return below, which would otherwise hide them
+        LOGGER.info(
+          "PhoenixSync row-key counters: Keys Verified: {}, Keys Mismatched: {}, "
+            + "Keys Repaired: {}, Keys Unrepairable: {}, Keys Repair Failed: {}",
+          counters.findCounter(PhoenixSyncTableMapper.SyncCounters.KEYS_VERIFIED).getValue(),
+          counters.findCounter(PhoenixSyncTableMapper.SyncCounters.KEYS_MISMATCHED).getValue(),
+          counters.findCounter(PhoenixSyncTableMapper.SyncCounters.KEYS_REPAIRED).getValue(),
+          counters.findCounter(PhoenixSyncTableMapper.SyncCounters.KEYS_UNREPAIRABLE).getValue(),
+          counters.findCounter(PhoenixSyncTableMapper.SyncCounters.KEYS_REPAIR_FAILED).getValue());
+      }
       if (checkpointWriteFailed > 0) {
         LOGGER
           .error("{} chunk(s) had a successful repair attempt but FAILED to write a checkpoint row "
@@ -474,11 +676,32 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
             + "checkpoint status.", checkpointWriteFailed, qTable);
         return false;
       }
+      if (hasUnconvergedKeys(counters)) {
+        LOGGER.error(
+          "Some row keys of table {} are not in sync: {} unrepairable and {} repair "
+            + "failed. Unrepairable keys usually need a major compaction on the target before a "
+            + "re-run can converge. A re-run with the same time window retries them.",
+          qTable,
+          counters.findCounter(PhoenixSyncTableMapper.SyncCounters.KEYS_UNREPAIRABLE).getValue(),
+          counters.findCounter(PhoenixSyncTableMapper.SyncCounters.KEYS_REPAIR_FAILED).getValue());
+        return false;
+      }
     } else {
       LOGGER.warn("Unable to retrieve job counters for table {} - job may have failed "
         + "during initialization", qTable);
     }
     return success;
+  }
+
+  /**
+   * True if row-key mode left any key that a re-run has to deal with: a key whose repair could not
+   * converge, or one that failed. A key that is only MISMATCHED (dry-run) is not counted, because a
+   * dry-run reports drift without trying to fix it.
+   */
+  @VisibleForTesting
+  static boolean hasUnconvergedKeys(Counters counters) {
+    return counters.findCounter(PhoenixSyncTableMapper.SyncCounters.KEYS_UNREPAIRABLE).getValue()
+      + counters.findCounter(PhoenixSyncTableMapper.SyncCounters.KEYS_REPAIR_FAILED).getValue() > 0;
   }
 
   @Override
@@ -496,6 +719,7 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     }
     populateSyncTableToolAttributes(cmdLine);
     try {
+      validateRowKeysFile();
       PTableType tableType = validateAndGetTableType();
       job = configureAndCreatePhoenixSyncTableJob(tableType);
       boolean result = submitPhoenixSyncTableJob();
@@ -616,6 +840,65 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     Preconditions.checkNotNull(conf);
     return conf.getInt(PHOENIX_SYNC_TABLE_REPAIR_BATCH_SIZE,
       DEFAULT_PHOENIX_SYNC_TABLE_REPAIR_BATCH_SIZE);
+  }
+
+  public static void setPhoenixSyncTableRowKeysFile(Configuration conf, String rowKeysFile) {
+    Preconditions.checkNotNull(conf);
+    conf.set(PHOENIX_SYNC_TABLE_ROW_KEYS_FILE, rowKeysFile);
+  }
+
+  /**
+   * Returns the row-keys file path, or null if unset. Read with {@code getRaw} so that a path
+   * containing {@code ${...}} is not variable-expanded.
+   */
+  public static String getPhoenixSyncTableRowKeysFile(Configuration conf) {
+    Preconditions.checkNotNull(conf);
+    return conf.getRaw(PHOENIX_SYNC_TABLE_ROW_KEYS_FILE);
+  }
+
+  /**
+   * Sets the inline row keys, one per line. See {@link #getPhoenixSyncTableRowKeysInline}.
+   */
+  public static void setPhoenixSyncTableRowKeysInline(Configuration conf, String rowKeys) {
+    Preconditions.checkNotNull(conf);
+    conf.set(PHOENIX_SYNC_TABLE_ROW_KEYS_INLINE, rowKeys);
+  }
+
+  /**
+   * Returns the newline-joined inline row keys, or null if unset. Must be read with {@code getRaw}:
+   * {@code Configuration.get} expands {@code ${...}}, and a key such as {@code a${user.name}b} is
+   * legal row-key text that would otherwise be silently rewritten to a different key.
+   */
+  public static String getPhoenixSyncTableRowKeysInline(Configuration conf) {
+    Preconditions.checkNotNull(conf);
+    return conf.getRaw(PHOENIX_SYNC_TABLE_ROW_KEYS_INLINE);
+  }
+
+  public static void setPhoenixSyncTableRowKeysPerSplit(Configuration conf, int keysPerSplit) {
+    Preconditions.checkNotNull(conf);
+    conf.setInt(PHOENIX_SYNC_TABLE_ROW_KEYS_PER_SPLIT, keysPerSplit);
+  }
+
+  /**
+   * Maximum number of row keys in one split. Must be at least 1, otherwise splitting could never
+   * make progress.
+   */
+  public static int getPhoenixSyncTableRowKeysPerSplit(Configuration conf) {
+    Preconditions.checkNotNull(conf);
+    int keysPerSplit = conf.getInt(PHOENIX_SYNC_TABLE_ROW_KEYS_PER_SPLIT,
+      DEFAULT_PHOENIX_SYNC_TABLE_ROW_KEYS_PER_SPLIT);
+    Preconditions.checkArgument(keysPerSplit >= 1, "%s must be at least 1 but was %s",
+      PHOENIX_SYNC_TABLE_ROW_KEYS_PER_SPLIT, keysPerSplit);
+    return keysPerSplit;
+  }
+
+  /**
+   * True when a non-blank row-keys file or inline row-key list is configured. This is the single
+   * predicate that decides between row-key mode and window mode.
+   */
+  public static boolean isPhoenixSyncTableRowKeyMode(Configuration conf) {
+    return StringUtils.isNotBlank(getPhoenixSyncTableRowKeysFile(conf))
+      || StringUtils.isNotBlank(getPhoenixSyncTableRowKeysInline(conf));
   }
 
   public Job getJob() {

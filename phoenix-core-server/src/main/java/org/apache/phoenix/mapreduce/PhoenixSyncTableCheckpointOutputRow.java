@@ -32,7 +32,8 @@ public class PhoenixSyncTableCheckpointOutputRow {
 
   public enum Type {
     CHUNK,
-    REGION
+    REGION,
+    ROW
   }
 
   public enum Status {

@@ -25,8 +25,11 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.sql.Timestamp;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.KeyValue.Type;
@@ -242,6 +245,21 @@ public class PhoenixSyncTableChunkRepairerTest {
     assertTrue(log.contains("cellsMissingOnTarget=5"));
     assertTrue(log.contains("cellsExtraOnTarget=6"));
     assertTrue(log.contains("cellsDifferentOnTarget=7"));
+  }
+
+  @Test
+  public void hasDriftIsFalseOnlyWhenEveryCounterIsZero() {
+    assertFalse(new DriftCounters().hasDrift());
+
+    List<Consumer<DriftCounters>> oneCounterEach = Arrays.asList(d -> d.rowsMissingOnTarget = 1,
+      d -> d.rowsExtraOnTarget = 1, d -> d.rowsDifferentOnTarget = 1, d -> d.rowsCannotRepair = 1,
+      d -> d.cellsMissingOnTarget = 1, d -> d.cellsExtraOnTarget = 1,
+      d -> d.cellsDifferentOnTarget = 1);
+    for (int i = 0; i < oneCounterEach.size(); i++) {
+      DriftCounters d = new DriftCounters();
+      oneCounterEach.get(i).accept(d);
+      assertTrue("Counter #" + i + " alone should count as drift", d.hasDrift());
+    }
   }
 
   @Test

@@ -17,6 +17,7 @@
  */
 package org.apache.phoenix.mapreduce;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -24,19 +25,25 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.HRegionLocation;
 import org.apache.hadoop.hbase.ServerName;
+import org.apache.hadoop.hbase.client.RegionInfo;
 import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.mapreduce.InputSplit;
 import org.apache.hadoop.mapreduce.RecordReader;
+import org.apache.phoenix.mapreduce.util.PhoenixConfigurationUtil;
 import org.apache.phoenix.query.ConnectionQueryServices;
 import org.apache.phoenix.query.KeyRange;
 import org.junit.Before;
@@ -583,5 +590,243 @@ public class PhoenixSyncTableInputFormatTest {
     when(mockServerName.getAddress()).thenReturn(address);
     when(mockRegionLocation.getServerName()).thenReturn(mockServerName);
     return mockRegionLocation;
+  }
+
+  /**
+   * Like {@link #createMockRegionLocation(String, byte[])}, but the location also reports the
+   * region it belongs to, so that callers can cache the region's key range.
+   */
+  private HRegionLocation createMockRegionLocation(String serverAddress, byte[] startKey,
+    byte[] endKey) {
+    HRegionLocation location = createMockRegionLocation(serverAddress, startKey);
+    RegionInfo region = mock(RegionInfo.class);
+    when(region.getStartKey()).thenReturn(startKey);
+    when(region.getEndKey()).thenReturn(endKey);
+    when(location.getRegion()).thenReturn(region);
+    return location;
+  }
+
+  /**
+   * Makes the mocked ConnectionQueryServices answer region lookups from the given regions, the way
+   * a real cluster would: the region whose [start, end) holds the key, or null if none does. An
+   * empty end means the last region.
+   */
+  private void mockRegions(String[] servers, byte[][] starts, byte[][] ends) throws Exception {
+    HRegionLocation[] locations = new HRegionLocation[servers.length];
+    for (int i = 0; i < servers.length; i++) {
+      locations[i] = createMockRegionLocation(servers[i], starts[i], ends[i]);
+    }
+    when(mockQueryServices.getTableRegionLocation(any(byte[].class), any(byte[].class)))
+      .thenAnswer(invocation -> {
+        byte[] key = invocation.getArgument(1);
+        for (int i = 0; i < servers.length; i++) {
+          if (
+            Bytes.compareTo(key, starts[i]) >= 0
+              && (ends[i].length == 0 || Bytes.compareTo(key, ends[i]) < 0)
+          ) {
+            return locations[i];
+          }
+        }
+        return null;
+      });
+  }
+
+  private static List<byte[]> keysOf(InputSplit split) {
+    List<byte[]> keys = new ArrayList<>();
+    for (KeyRange range : ((PhoenixInputSplit) split).getKeyRanges()) {
+      keys.add(range.getLowerRange());
+    }
+    return keys;
+  }
+
+  private static List<byte[]> keys(String... values) {
+    List<byte[]> keys = new ArrayList<>();
+    for (String value : values) {
+      keys.add(Bytes.toBytes(value));
+    }
+    return keys;
+  }
+
+  private static void assertKeys(List<byte[]> actual, String... expected) {
+    assertEquals(Arrays.asList(expected), toStrings(actual));
+  }
+
+  private static List<String> toStrings(List<byte[]> keys) {
+    List<String> strings = new ArrayList<>();
+    for (byte[] key : keys) {
+      strings.add(Bytes.toStringBinary(key));
+    }
+    return strings;
+  }
+
+  private static Configuration keySplitConf(int keysPerSplit) {
+    Configuration conf = new Configuration();
+    PhoenixSyncTableTool.setPhoenixSyncTableRowKeysPerSplit(conf, keysPerSplit);
+    return conf;
+  }
+
+  @Test
+  public void testSortAndDedupUsesUnsignedOrderAndCollapsesDuplicates() {
+    List<byte[]> input = new ArrayList<>();
+    input.add(new byte[] { (byte) 0x80 });
+    input.add(new byte[] { 0x7F });
+    input.add(new byte[] { 0x01, 0x00 });
+    input.add(new byte[] { 0x01 });
+    input.add(new byte[] { 0x7F });
+
+    List<byte[]> result = PhoenixSyncTableInputFormat.sortAndDedup(input);
+
+    // 0x80 sorts after 0x7F because bytes compare as unsigned, as HBase stores rows
+    assertEquals(Arrays.asList("\\x01", "\\x01\\x00", "\\x7F", "\\x80"), toStrings(result));
+  }
+
+  @Test
+  public void testDropCheckpointedKeysKeepsOrderAndIgnoresCheckpointOrder() {
+    List<byte[]> requested = keys("a", "b", "c", "d");
+
+    assertKeys(PhoenixSyncTableInputFormat.dropCheckpointedKeys(requested, keys("d", "b", "x")),
+      "a", "c");
+    assertKeys(PhoenixSyncTableInputFormat.dropCheckpointedKeys(requested, keys()), "a", "b", "c",
+      "d");
+    assertTrue("Nothing is left when every key is checkpointed", PhoenixSyncTableInputFormat
+      .dropCheckpointedKeys(requested, keys("d", "c", "b", "a")).isEmpty());
+  }
+
+  @Test
+  public void testPointScanCoversExactlyOneRow() {
+    byte[] key = { 'k', 0x00, (byte) 0xFF };
+
+    Scan scan = PhoenixSyncTableInputFormat.pointScan(key);
+
+    assertArrayEquals(key, scan.getStartRow());
+    assertTrue(scan.includeStartRow());
+    assertArrayEquals("Stop row is the key followed by a zero byte",
+      new byte[] { 'k', 0x00, (byte) 0xFF, 0x00 }, scan.getStopRow());
+    assertFalse(scan.includeStopRow());
+  }
+
+  @Test
+  public void testBuildKeySplitsRespectsKeysPerSplit() throws Exception {
+    // No region info on the location, so every key is looked up on its own
+    HRegionLocation location = createMockRegionLocation("server1:16020", Bytes.toBytes("a"));
+    when(mockQueryServices.getTableRegionLocation(any(byte[].class), any(byte[].class)))
+      .thenReturn(location);
+
+    List<InputSplit> splits = inputFormat.buildKeySplits(keySplitConf(2),
+      keys("a", "b", "c", "d", "e"), mockQueryServices, physicalTableName);
+
+    assertEquals(3, splits.size());
+    assertKeys(keysOf(splits.get(0)), "a", "b");
+    assertKeys(keysOf(splits.get(1)), "c", "d");
+    assertKeys(keysOf(splits.get(2)), "e");
+    for (InputSplit split : splits) {
+      for (Scan scan : ((PhoenixInputSplit) split).getScans()) {
+        assertArrayEquals(Bytes.add(scan.getStartRow(), new byte[] { 0 }), scan.getStopRow());
+      }
+    }
+  }
+
+  @Test
+  public void testBuildKeySplitsGroupsKeysByServerAcrossRegions() throws Exception {
+    // server1 holds the first and last region, server2 the one in between
+    mockRegions(new String[] { "server1:16020", "server2:16020", "server1:16020" },
+      new byte[][] { Bytes.toBytes(""), Bytes.toBytes("c"), Bytes.toBytes("e") },
+      new byte[][] { Bytes.toBytes("c"), Bytes.toBytes("e"), Bytes.toBytes("") });
+
+    List<InputSplit> splits = inputFormat.buildKeySplits(keySplitConf(3),
+      keys("a", "b", "c", "d", "e", "f"), mockQueryServices, physicalTableName);
+
+    assertEquals(3, splits.size());
+    assertKeys(keysOf(splits.get(0)), "a", "b", "e");
+    assertEquals("server1", splits.get(0).getLocations()[0]);
+    assertKeys(keysOf(splits.get(1)), "f");
+    assertEquals("server1", splits.get(1).getLocations()[0]);
+    assertKeys(keysOf(splits.get(2)), "c", "d");
+    assertEquals("server2", splits.get(2).getLocations()[0]);
+  }
+
+  @Test
+  public void testBuildKeySplitsLooksUpEachRegionOnce() throws Exception {
+    mockRegions(new String[] { "server1:16020", "server2:16020" },
+      new byte[][] { Bytes.toBytes(""), Bytes.toBytes("m") },
+      new byte[][] { Bytes.toBytes("m"), Bytes.toBytes("") });
+
+    List<InputSplit> splits = inputFormat.buildKeySplits(keySplitConf(100),
+      keys("a", "b", "c", "n", "o", "p"), mockQueryServices, physicalTableName);
+
+    assertEquals(2, splits.size());
+    verify(mockQueryServices, times(2)).getTableRegionLocation(any(byte[].class),
+      any(byte[].class));
+  }
+
+  @Test
+  public void testBuildKeySplitsFallsBackToUnknownServerWhenLocationMissing() throws Exception {
+    when(mockQueryServices.getTableRegionLocation(any(byte[].class), any(byte[].class)))
+      .thenReturn(null);
+
+    List<InputSplit> splits = inputFormat.buildKeySplits(keySplitConf(10), keys("a", "b"),
+      mockQueryServices, physicalTableName);
+
+    assertEquals("Keys with no known server still get a split", 1, splits.size());
+    assertKeys(keysOf(splits.get(0)), "a", "b");
+    assertEquals("UNKNOWN_SERVER is not a host, so there is no locality hint", 0,
+      splits.get(0).getLocations().length);
+  }
+
+  @Test
+  public void testBuildKeySplitsPropagatesSqlException() throws Exception {
+    when(mockQueryServices.getTableRegionLocation(any(byte[].class), any(byte[].class)))
+      .thenThrow(new SQLException("Simulated RegionServer communication failure"));
+
+    try {
+      inputFormat.buildKeySplits(keySplitConf(10), keys("a"), mockQueryServices, physicalTableName);
+      fail("Expected SQLException to be thrown for a genuine cluster error");
+    } catch (SQLException e) {
+      assertTrue(e.getMessage().contains("Simulated RegionServer communication failure"));
+    }
+  }
+
+  @Test
+  public void testBuildKeySplitsRejectsKeysPerSplitBelowOne() throws Exception {
+    try {
+      inputFormat.buildKeySplits(keySplitConf(0), keys("a"), mockQueryServices, physicalTableName);
+      fail("A cap of 0 can never make progress");
+    } catch (IllegalArgumentException e) {
+      assertTrue(e.getMessage(),
+        e.getMessage().contains(PhoenixSyncTableTool.PHOENIX_SYNC_TABLE_ROW_KEYS_PER_SPLIT));
+    }
+  }
+
+  @Test
+  public void testBuildKeySplitsWithNoKeysReturnsNoSplits() throws Exception {
+    assertTrue(inputFormat
+      .buildKeySplits(keySplitConf(10), keys(), mockQueryServices, physicalTableName).isEmpty());
+  }
+
+  @Test
+  public void testBuildKeySplitsRandomizesSplitLengthOnlyWhenEnabled() throws Exception {
+    HRegionLocation location = createMockRegionLocation("server1:16020", Bytes.toBytes("a"));
+    when(mockQueryServices.getTableRegionLocation(any(byte[].class), any(byte[].class)))
+      .thenReturn(location);
+    List<byte[]> manyKeys = new ArrayList<>();
+    for (int i = 0; i < 20; i++) {
+      manyKeys.add(new byte[] { (byte) i });
+    }
+
+    // Off by default: the length is the number of keys, one per split here
+    for (InputSplit split : inputFormat.buildKeySplits(keySplitConf(1), manyKeys, mockQueryServices,
+      physicalTableName)) {
+      assertEquals(1, split.getLength());
+    }
+
+    // On: the lengths are randomised so that YARN does not run the splits in a fixed order
+    Configuration conf = keySplitConf(1);
+    conf.setBoolean(PhoenixConfigurationUtil.MAPREDUCE_RANDOMIZE_MAPPER_EXECUTION_ORDER, true);
+    boolean anyRandomised = false;
+    for (InputSplit split : inputFormat.buildKeySplits(conf, manyKeys, mockQueryServices,
+      physicalTableName)) {
+      anyRandomised |= split.getLength() != 1;
+    }
+    assertTrue(anyRandomised);
   }
 }
