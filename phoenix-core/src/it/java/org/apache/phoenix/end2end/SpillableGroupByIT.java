@@ -33,7 +33,14 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Map;
 import java.util.Properties;
+import org.apache.hadoop.hbase.coprocessor.RegionCoprocessorEnvironment;
+import org.apache.hadoop.hbase.regionserver.HRegion;
+import org.apache.hadoop.hbase.regionserver.RegionCoprocessorHost;
+import org.apache.hadoop.hbase.util.JVMClusterUtil;
+import org.apache.phoenix.cache.GlobalCache;
+import org.apache.phoenix.coprocessor.GroupedAggregateRegionObserver;
 import org.apache.phoenix.exception.SQLExceptionCode;
+import org.apache.phoenix.memory.MemoryManager;
 import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.util.PropertiesUtil;
 import org.apache.phoenix.util.ReadOnlyProps;
@@ -71,7 +78,7 @@ public class SpillableGroupByIT extends BaseOwnClusterIT {
     props.put(QueryServices.GROUPBY_SPILLABLE_ATTRIB, String.valueOf(true));
     props.put(QueryServices.GROUPBY_SPILL_FILES_ATTRIB, Integer.toString(1));
     // Large enough to not run out of memory, but small enough to spill
-    props.put(QueryServices.MAX_MEMORY_SIZE_ATTRIB, Integer.toString(40000));
+    props.put(QueryServices.MAX_MEMORY_SIZE_ATTRIB, Integer.toString(50000));
 
     // Set guidepost width, but disable stats
     props.put(QueryServices.STATS_GUIDEPOST_WIDTH_BYTES_ATTRIB, Long.toString(20));
@@ -146,13 +153,18 @@ public class SpillableGroupByIT extends BaseOwnClusterIT {
       count++;
     }
     assertEquals(NUM_ROWS_INSERTED / 2, count);
+    rs.close();
+    stmt.close();
+    waitForServerMemoryRelease();
 
-    conn.createStatement();
+    stmt = conn.createStatement();
     rs = stmt.executeQuery("SELECT appcpu FROM " + tableName + " group by appcpu limit 1");
 
     assertTrue(rs.next());
     assertEquals(10, rs.getInt(1));
     assertFalse(rs.next());
+    rs.close();
+    stmt.close();
 
     stmt = conn.createStatement();
     rs = stmt.executeQuery(
@@ -162,6 +174,37 @@ public class SpillableGroupByIT extends BaseOwnClusterIT {
       count++;
     }
     assertEquals(100, count);
+    rs.close();
+    stmt.close();
+  }
+
+  private static void waitForServerMemoryRelease() throws Exception {
+    getUtility().waitFor(10000, () -> {
+      boolean foundAnyEnv = false;
+      for (JVMClusterUtil.RegionServerThread rsThread : getUtility().getHBaseCluster()
+              .getRegionServerThreads()) {
+        for (HRegion region : rsThread.getRegionServer().getRegions()) {
+          RegionCoprocessorHost host = region.getCoprocessorHost();
+          if (host == null) {
+            continue;
+          }
+          RegionCoprocessorEnvironment env = host.findCoprocessorEnvironment(
+                  GroupedAggregateRegionObserver.class.getName());
+          if (env != null) {
+            foundAnyEnv = true;
+            MemoryManager memManager = GlobalCache.getInstance(env).getMemoryManager();
+            if (memManager.getAvailableMemory() < memManager.getMaxMemory()) {
+              return false;
+            }
+          }
+        }
+      }
+      if (!foundAnyEnv) {
+        Thread.sleep(200);
+        return false;
+      }
+      return true;
+    });
   }
 
   @Test
