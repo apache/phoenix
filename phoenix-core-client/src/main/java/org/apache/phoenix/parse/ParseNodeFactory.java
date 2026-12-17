@@ -326,6 +326,18 @@ public class ParseNodeFactory {
       isPK, sortOrder, expressionStr, encodedQualifier, isRowTimestamp);
   }
 
+  /**
+   * Overload that carries the PROTOBUF message name (the text inside the angle brackets of
+   * {@code PROTOBUF<my.org.OrderV1>}). Pass {@code null} for non-PROTOBUF columns.
+   */
+  public ColumnDef columnDef(ColumnName columnDefName, String sqlTypeName, String protoMessageName,
+    boolean isArray, Integer arrSize, Boolean isNull, Integer maxLength, Integer scale,
+    boolean isPK, SortOrder sortOrder, String expressionStr, Integer encodedQualifier,
+    boolean isRowTimestamp) {
+    return new ColumnDef(columnDefName, sqlTypeName, isArray, arrSize, isNull, maxLength, scale,
+      isPK, sortOrder, expressionStr, encodedQualifier, isRowTimestamp, protoMessageName);
+  }
+
   public ColumnDef columnDef(ColumnName columnDefName, String sqlTypeName, boolean isArray,
     Integer arrSize, Boolean isNull, Integer maxLength, Integer scale, boolean isPK,
     SortOrder sortOrder, String expressionStr, boolean isRowTimestamp) {
@@ -396,6 +408,26 @@ public class ParseNodeFactory {
 
   public CreateSchemaStatement createSchema(String schemaName, boolean ifNotExists) {
     return new CreateSchemaStatement(schemaName, ifNotExists);
+  }
+
+  public CreateProtobufDescriptorStatement createProtobufDescriptor(String protoMessageName,
+    boolean ifNotExists, String sourceUrl) {
+    return new CreateProtobufDescriptorStatement(protoMessageName, ifNotExists, sourceUrl);
+  }
+
+  public AlterProtobufDescriptorStatement alterProtobufDescriptor(String protoMessageName,
+    boolean ifExists, String sourceUrl) {
+    return new AlterProtobufDescriptorStatement(protoMessageName, ifExists, sourceUrl);
+  }
+
+  public DropProtobufDescriptorStatement dropProtobufDescriptor(String protoMessageName,
+    boolean ifExists) {
+    return new DropProtobufDescriptorStatement(protoMessageName, ifExists);
+  }
+
+  public CreateProtobufBundleStatement createProtobufBundle(List<String> protoMessageNames,
+    boolean ifNotExists, String sourceUrl) {
+    return new CreateProtobufBundleStatement(protoMessageNames, ifNotExists, sourceUrl);
   }
 
   public CreateIndexStatement createIndex(NamedNode indexName, NamedTableNode dataTable,

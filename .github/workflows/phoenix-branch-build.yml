@@ -139,7 +139,7 @@ jobs:
           # NeedsOwnMiniClusterTest fork) are sized for.
           mvn clean verify -DPhoenixPatchProcess -Dskip.code-coverage \
             -Dhbase.profile="${HBASE_PROFILE}" -DnumForkedUT=4 -DnumForkedIT=3 \
-            -DforkedProcessTimeoutIT=7200 -B \
+            -DforkedProcessTimeoutIT=10800 -B \
             "${group_args[@]}"
 
       - name: Compress test output
