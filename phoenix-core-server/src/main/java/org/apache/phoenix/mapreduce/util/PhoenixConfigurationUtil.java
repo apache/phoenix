@@ -197,6 +197,12 @@ public final class PhoenixConfigurationUtil {
   // non-index jobs benefit less from this
   public static final boolean DEFAULT_MAPREDUCE_RANDOMIZE_MAPPER_EXECUTION_ORDER = false;
 
+  // Drop IndexTool splits that cannot hold any row of the view being indexed
+  public static final String INDEX_TOOL_VIEW_SPLIT_PRUNING_ENABLED =
+    "phoenix.mr.index_tool.view.split.pruning.enabled";
+
+  public static final boolean DEFAULT_INDEX_TOOL_VIEW_SPLIT_PRUNING_ENABLED = true;
+
   /**
    * Determines type of Phoenix Map Reduce job. 1. QUERY allows running arbitrary queries without
    * aggregates 2. UPDATE_STATS collects statistics for the table
@@ -894,5 +900,11 @@ public final class PhoenixConfigurationUtil {
     Preconditions.checkNotNull(configuration);
     return configuration.getBoolean(MAPREDUCE_RANDOMIZE_MAPPER_EXECUTION_ORDER,
       DEFAULT_MAPREDUCE_RANDOMIZE_MAPPER_EXECUTION_ORDER);
+  }
+
+  public static boolean isIndexToolViewSplitPruningEnabled(final Configuration configuration) {
+    Preconditions.checkNotNull(configuration);
+    return configuration.getBoolean(INDEX_TOOL_VIEW_SPLIT_PRUNING_ENABLED,
+      DEFAULT_INDEX_TOOL_VIEW_SPLIT_PRUNING_ENABLED);
   }
 }

@@ -32,13 +32,16 @@ import static org.apache.phoenix.schema.types.PDataType.TRUE_BYTES;
 import java.io.IOException;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Properties;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.mapreduce.InputFormat;
+import org.apache.hadoop.mapreduce.InputSplit;
 import org.apache.hadoop.mapreduce.JobContext;
 import org.apache.hadoop.mapreduce.lib.db.DBWritable;
 import org.apache.phoenix.compile.MutationPlan;
@@ -238,5 +241,33 @@ public class PhoenixServerBuildIndexInputFormat<T extends DBWritable> extends Ph
         String.format("Failed to get the query plan with error [%s]", exception.getMessage()));
       throw new RuntimeException(exception);
     }
+  }
+
+  @Override
+  protected List<InputSplit> generateSplits(final QueryPlan qplan, Configuration config)
+    throws IOException {
+    List<InputSplit> splits = super.generateSplits(qplan, config);
+    if (
+      getIsTransforming(config) || getIndexToolSourceTable(config) != SourceTable.DATA_TABLE_SOURCE
+        || !PhoenixConfigurationUtil.isIndexToolViewSplitPruningEnabled(config)
+    ) {
+      return splits;
+    }
+    ViewSplitPruner pruner = ViewSplitPruner.create(qplan.getTableRef().getTable());
+    if (pruner == null) {
+      return splits;
+    }
+    List<InputSplit> keptSplits = new ArrayList<>(splits.size());
+    for (InputSplit split : splits) {
+      for (Scan scan : ((PhoenixInputSplit) split).getScans()) {
+        if (pruner.canHold(scan.getStartRow(), scan.getStopRow())) {
+          keptSplits.add(split);
+          break;
+        }
+      }
+    }
+    LOGGER.info("Kept {} of {} splits that can hold rows of view {}", keptSplits.size(),
+      splits.size(), qplan.getTableRef().getTable().getName());
+    return keptSplits;
   }
 }
