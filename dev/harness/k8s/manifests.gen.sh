@@ -108,6 +108,10 @@ PXK_PULL_POLICY=""
 PXK_NODE_SELECTOR=""
 PXK_TOLERATIONS=""
 PXK_PULL_SECRETS=""
+# The name of the store Secret that the trace server pod mounts, or an empty string when the render
+# mounts none. On k3d the harness renders the Secret under the fixed name.
+PXK_TRACE_SECRET=""
+PXK_TRACE_SECRET_K3D=px-trace-store
 
 px_cli_spec <<'EOF'
 about Renders the Kubernetes deployment directory of one cluster under $PX_OUT, by
@@ -180,12 +184,13 @@ pxk_cpu() {
   printf '%s\n' "$((($1 * PX_K8S_CPU_MILLI_PER_GIB + 1023) / 1024))"
 }
 
+# The ingest port of the trace server takes OTLP over HTTP, so the mesh treats it as http.
 ## @description  Resolves the application protocol for a port family, returning http for web,
-##               shuffle, or REST families and tcp for all others.
+##               ingest, shuffle, or REST families and tcp for all others.
 ## @return       Writes http or tcp to stdout and exits 0.
 pxk_port_protocol() {
   case "${1:-}" in
-  http | shuffle | rest) printf 'http\n' ;;
+  http | ingest | shuffle | rest) printf 'http\n' ;;
   *) printf 'tcp\n' ;;
   esac
 }
@@ -327,6 +332,34 @@ pxk_configure() {
   pxg_check_switch PX_K8S_MESH_CORE
   pxk_image_source
   pxk_placement
+  pxk_trace_secret
+}
+
+# The store Secret comes from one of two switches. On k3d the harness renders it from the store
+# directory, and on another cluster the operator imports it and names it. The generator cannot tell
+# the two targets apart, so the backend preflight decides which switch applies. A named Secret also
+# gives operator site files, so it sets the site flag of a traced render. No message holds a value.
+## @description  Validates PX_K8S_TRACE_SECRET and sets the store Secret name and the site flag.
+## @return       Exits 0, or exits 2 on a refused value.
+pxk_trace_secret() {
+  local label
+  PXK_TRACE_SECRET=""
+  if [ -z "${PX_K8S_TRACE_SECRET:-}" ]; then
+    [ -z "$PXG_TRACE_STORE_CONF" ] || PXK_TRACE_SECRET=$PXK_TRACE_SECRET_K3D
+    return 0
+  fi
+  label="$(px_setting_label PX_K8S_TRACE_SECRET)"
+  [ "${PX_TRACE:-}" = 1 ] || px_die "$PX_EXIT_USAGE" "$label has no effect with PX_TRACE=0:" \
+    "set PX_TRACE=1, or drop it"
+  [ -n "${PX_TRACE_STORE_URL:-}" ] ||
+    px_die "$PX_EXIT_USAGE" "$label needs PX_TRACE_STORE_URL, the URL of the external store"
+  [[ $PX_K8S_TRACE_SECRET =~ $PXK_SUBDOMAIN_RE ]] || px_die "$PX_EXIT_USAGE" "$label must be" \
+    "a DNS name: lower case letters, digits, - and ."
+  [ -z "${PX_TRACE_STORE_CONF:-}" ] || px_die "$PX_EXIT_USAGE" "$label and" \
+    "$(px_setting_label PX_TRACE_STORE_CONF) exclude each other: on a px-k3d cluster the harness" \
+    "renders the store Secret from the directory, and on another cluster the operator imports it"
+  PXK_TRACE_SECRET=$PX_K8S_TRACE_SECRET
+  [ "$PXG_TRACE" != 1 ] || PXG_TRACE_SITE=1
 }
 
 ## @description  Determines whether a role requires a headless Service, which applies to every
@@ -391,8 +424,13 @@ pxk_env() {
   fi
   var="PX_${key}_JDK" && set -- "$@" "PX_JDK=${!var}"
   [ -z "$opts" ] || set -- "$@" "PX_JVM_OPTS_EXTRA=$opts"
-  var="PX_${key}_MEM_MIB" && set -- "$@" "PX_MEM_MIB=${!var}"
+  set -- "$@" "PX_MEM_MIB=$(pxg_mem_of "$role")"
   set -- "$@" "PX_ROLE=$role"
+  while IFS= read -r var; do
+    [ -z "$var" ] || set -- "$@" "$var"
+  done <<EOF
+$(pxg_trace_env "$role")
+EOF
   for var in "$@"; do
     case "${var#*=}" in
     @*) pxk_t env-field 6 "PX_M_ENV_NAME=${var%%=*}" "PX_M_FIELD=${var#*=@}" ;;
@@ -424,11 +462,9 @@ pxk_affinity() {
 ##               container, resources, probes, volume mounts, volumes, and placement constraints.
 ## @return       Writes the text to stdout and exits 0, or exits 2 on a placeholder with no value.
 pxk_pod_spec() {
-  local role=$1 kind=$2 columns=$3 key var mem restart=Never probes="" env ports affinity
+  local role=$1 kind=$2 columns=$3 mem restart=Never probes="" env ports affinity
   local mounts="" volumes=""
-  key="$(pxg_role "$role" key)"
-  var="PX_${key}_MEM_MIB"
-  mem=${!var}
+  mem="$(pxg_mem_of "$role")"
   [ "$kind" != statefulset ] || restart=Always
   env="$(pxk_env "$role" "$kind")" || exit $?
   ports="$(pxk_list 6 "$(pxk_ports 6 container-port "$role")")" || exit $?
@@ -442,7 +478,7 @@ pxk_pod_spec() {
   probes="$probes$(pxk_t probe-ready 4)" || exit $?
   mounts="$mounts$(pxk_t mount 6 PX_M_VOLUME=conf "PX_M_PATH=$PXK_CONF_MOUNT" \
     PX_M_READONLY=true)$PX_NL"
-  volumes="$volumes$(pxk_t volume-configmap 2 PX_M_VOLUME=conf PX_M_NAME=px-conf)$PX_NL"
+  volumes="$volumes$(pxk_conf_volume)$PX_NL" || exit $?
   if [ -n "$PXG_OVERLAY_HOST" ]; then
     mounts="$mounts$(pxk_t mount 6 PX_M_VOLUME=conf-overlay "PX_M_PATH=$PXK_OVERLAY_MOUNT" \
       PX_M_READONLY=true)$PX_NL"
@@ -474,6 +510,15 @@ pxk_pod_spec() {
       PX_M_READONLY=false)$PX_NL"
     [ "$kind" != pod ] ||
       volumes="$volumes$(pxk_t volume-claim 2 PX_M_VOLUME=tmp "PX_M_CLAIM=tmp-$role-0")$PX_NL"
+  fi
+  # Only the trace server pod mounts the store Secret, and only on a traced render with the site
+  # flag. The pod spec gives the pod group as fsGroup, so the group mode lets the server read it.
+  if [ "$role" = traceserver ] && [ "$PXG_TRACE" = 1 ] && [ "$PXG_TRACE_SITE" = 1 ] &&
+    [ -n "$PXK_TRACE_SECRET" ]; then
+    mounts="$mounts$(pxk_t mount 6 PX_M_VOLUME=trace-store \
+      "PX_M_PATH=$PXG_TRACE_STORE_MOUNT" PX_M_READONLY=true)$PX_NL"
+    volumes="$volumes$(pxk_t volume-secret 2 PX_M_VOLUME=trace-store \
+      "PX_M_NAME=$PXK_TRACE_SECRET")$PX_NL"
   fi
   affinity="$(pxk_affinity "$role" "$kind")" || exit $?
   pxk_t pod-spec "$columns" "PX_M_RESTART=$restart" "PX_M_GRACE=$PX_TIMEOUT_STOP" \
@@ -538,9 +583,8 @@ pxk_statefulset() {
 ## @description  Renders the pod specification for a Distributed Pherf tier role (role).
 ## @return       Writes the specification to stdout and exits 0, or exits 2 on an unbound variable.
 pxk_tier_spec() {
-  local role=$1 verb=agent var mem env="" line item ports="" mounts="" volumes="" probes
-  var="PX_$(pxg_role "$role" key)_MEM_MIB"
-  mem=${!var}
+  local role=$1 verb=agent mem env="" line item ports="" mounts="" volumes="" probes
+  mem="$(pxg_mem_of "$role")"
   if [ "$role" = pherf-controller ]; then
     verb=controller
     ports="$(pxk_ports 6 container-port "$role")" || exit $?
@@ -554,6 +598,14 @@ pxk_tier_spec() {
   else
     env="$(pxk_t env-field 6 PX_M_ENV_NAME=PHERF_AGENT_ID PX_M_FIELD=metadata.name)" || exit $?
     env="$env$PX_NL"
+    # A traced agent has no other mount. The memory volume holds the ratio file and the client
+    # configuration, so a restart of the pod clears both.
+    if [ "$PXG_TRACE_TIER" = 1 ]; then
+      mounts="$(pxk_t mount 6 PX_M_VOLUME=px-trace "PX_M_PATH=$PXG_PHERF_TRACE_RUN" \
+        PX_M_READONLY=false)" || exit $?
+      volumes="$(pxk_t volume-emptydir-memory 2 PX_M_VOLUME=px-trace \
+        "PX_M_SIZE=${PXG_PHERF_TRACE_SIZE_MIB}Mi")" || exit $?
+    fi
   fi
   while IFS= read -r line; do
     case "$line" in
@@ -720,7 +772,8 @@ EOF
 }
 
 # This step runs after placeholder validation so that raw template files are embedded verbatim as
-# YAML literal blocks without altering their byte content.
+# YAML literal blocks without altering their byte content. A file path can name a subdirectory, and
+# pxk_conf_key gives its key.
 ## @description  Appends the specified files (directory, file...) to a ConfigMap document (target)
 ##               as literal-block data items.
 ## @return       Returns exit code 0, or exits 1 when the target file cannot be written.
@@ -734,12 +787,59 @@ pxk_copy_data() {
     if [ -s "$dir/$file" ] && [ -n "$(tail -c 1 "$dir/$file")" ]; then
       chomp=-
     fi
-    { pxk_t data-block 2 "PX_M_KEY=$file" "PX_M_CHOMP=$chomp" &&
+    { pxk_t data-block 2 "PX_M_KEY=$(pxk_conf_key "$file")" "PX_M_CHOMP=$chomp" &&
       sed 's/^/    /' "$dir/$file"; } >>"$target" ||
       px_die "$PX_EXIT_FAIL" "cannot write $target"
     [ "$chomp" = + ] || printf '\n' >>"$target" ||
       px_die "$PX_EXIT_FAIL" "cannot write $target"
   done
+}
+
+# A ConfigMap key cannot hold a slash, so a period takes the place of each slash of a path. The
+# key of a file at the top level is its name.
+## @description  Converts a path relative to a configuration directory (path) to a ConfigMap key.
+## @return       Writes the key to stdout and exits 0.
+pxk_conf_key() {
+  printf '%s\n' "${1//\//.}"
+}
+
+# The entry point of a traced render reads the fragment directories of the trace server and the
+# traced clients. An untraced render needs no fragment, so its px-conf ConfigMap does not change.
+## @description  Lists the paths of the px-conf files under PXK_CONF_DIR, one per line: the top
+##               level templates, and the trace fragments on a traced render.
+## @return       Writes the paths to stdout and exits 0.
+pxk_conf_names() {
+  local file dir
+  for file in "$PXK_CONF_DIR"/*.tmpl; do
+    [ ! -f "$file" ] || printf '%s\n' "${file##*/}"
+  done
+  [ "$PXG_TRACE" = 1 ] || return 0
+  for dir in traceserver trace-client; do
+    for file in "$PXK_CONF_DIR/$dir"/*.tmpl; do
+      [ ! -f "$file" ] || printf '%s/%s\n' "$dir" "${file##*/}"
+    done
+  done
+}
+
+# With fragments the volume maps each key to its path, so the fragment directories appear under the
+# mount. Without them the volume takes every key at the top level, as before.
+## @description  Renders the px-conf volume of a pod.
+## @return       Writes the volume to stdout and exits 0, or exits 2 on a placeholder with no value.
+pxk_conf_volume() {
+  local path key entries=""
+  if [ "$PXG_TRACE" != 1 ]; then
+    pxk_t volume-configmap 2 PX_M_VOLUME=conf PX_M_NAME=px-conf
+    return 0
+  fi
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    key="$(pxk_conf_key "$path")" || exit $?
+    entries="$entries$(pxk_t key-path 6 "PX_M_KEY=$key" "PX_M_PATH=$path")$PX_NL" || exit $?
+  done <<EOF
+$(pxk_conf_names)
+EOF
+  pxk_t volume-configmap-items 2 PX_M_VOLUME=conf PX_M_NAME=px-conf \
+    "PX_M_ITEMS=$(pxk_list 6 "$entries")"
 }
 
 ## @description  Appends every template in a directory (target, directory) to a ConfigMap document
@@ -761,12 +861,10 @@ pxk_copy_dir() {
 ## @description  Renders the resource request summary rows for every generated workload document.
 ## @return       Writes the rows to stdout and exits 0.
 pxk_requests() {
-  local file role count key var mem kind name claims gib
+  local file role count mem kind name claims gib
   while read -r file role count; do
     [ -n "$file" ] || continue
-    key="$(pxg_role "$role" key)"
-    var="PX_${key}_MEM_MIB"
-    mem=${!var}
+    mem="$(pxg_mem_of "$role")"
     claims=0 gib=0
     case "$role" in
     setup) kind=Job name=setup-0 count=1 ;;
@@ -856,7 +954,7 @@ pxk_emit() {
 ## @return       Exits 0, exits 1 if a file cannot be written or a placeholder survived, or exits 2
 ##               on a placeholder with no value.
 pxk_write() {
-  local target=$1 staging=$PXG_STAGING file role count text dir list
+  local target=$1 staging=$PXG_STAGING file role count text dir list names=()
   PXK_CHECKED=()
   pxk_write_records "$staging"
   text="$(pxk_t namespace 0 "PX_M_NAMESPACE=$PXK_NAMESPACE" \
@@ -896,7 +994,13 @@ EOF
   # The runtime configuration templates intentionally retain ${PX_*} placeholders for in-pod
   # expansion. Because each pod's render.sh performs fail-closed validation on those templates at
   # container startup, they are copied verbatim byte for byte after host-side validation completes.
-  pxk_copy_dir "$staging/manifests/11-conf.yaml" "$PXK_CONF_DIR"
+  while IFS= read -r file; do
+    [ -z "$file" ] || names+=("$file")
+  done <<EOF
+$(pxk_conf_names)
+EOF
+  [ "${#names[@]}" = 0 ] || pxk_copy_data "$staging/manifests/11-conf.yaml" "$PXK_CONF_DIR" \
+    "${names[@]}"
   if [ -n "$PXG_OVERLAY_HOST" ]; then
     pxk_copy_dir "$staging/manifests/12-conf-overlay.yaml" "$staging/conf-overlay"
   fi

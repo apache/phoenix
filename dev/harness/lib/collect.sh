@@ -14,11 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Collector kit library sourced by bin/px-collect. This module implements the session collectors
-# (profile, jfr, and jmx), their ck_start and ck_stop dispatchers, and the common lifecycle
-# primitives shared across all collectors, while the periodic samplers (hiccup, host, and
-# container) and the CLI entry point reside in bin/px-collect. The artifact layout and schemas
-# produced by these collectors are defined in the "The collectors" section of docs/bundle-format.md.
+# Collector kit library sourced by bin/px-collect. This module implements the session collectors:
+# profile, jfr, jmx, and trace. It also holds their ck_start and ck_stop dispatchers and the shared
+# lifecycle functions. The periodic samplers (hiccup, host, and container) and the CLI entry point
+# are in bin/px-collect. The artifact layout and schemas produced by these collectors are defined in
+# the "The collectors" section of docs/bundle-format.md.
 #
 # Five core design invariants govern this library:
 #   1. Collectors interact with cluster instances only through sb_exec. Remote artifact files are
@@ -362,6 +362,22 @@ EOF
   return "$verdict"
 }
 
+# The jmx and trace collectors both compare a start snapshot with a stop snapshot. Each file has a
+# header row, and the value follows the key columns. A key that only the stop snapshot holds, such
+# as a counter of a restarted JVM, keeps an empty start and delta.
+## @description  Joins two snapshot files (start file, stop file, key column count) on their key
+##               columns.
+## @return       Writes the keys, start, stop and delta of each stop row to stdout and exits 0.
+ck_join() {
+  awk -F '\t' -v OFS='\t' -v n="$3" '
+    function key(   k, i) { k = $1; for (i = 2; i <= n; i++) k = k OFS $i; return k }
+    FNR == 1 { next }
+    NR == FNR { first[key()] = $(n + 1); next }
+    { k = key()
+      if (k in first) print k, first[k], $(n + 1), $(n + 1) - first[k]
+      else print k, "", $(n + 1), "" }' "$1" "$2"
+}
+
 # ---------------------------------------------------------------------------
 # JMX collector
 # ---------------------------------------------------------------------------
@@ -422,11 +438,7 @@ ck_jmx_stop() {
     ck_jmx_snapshot stop || status=$?
   fi
   if [ "$status" = 0 ] && ! ck_done jmx counters && [ -f "$PX_RUN_DIR/jmx/stop.tsv" ]; then
-    awk -F '\t' -v OFS='\t' 'FNR == 1 { next }
-      NR == FNR { first[$1 OFS $2 OFS $3 OFS $4] = $5; next }
-      { k = $1 OFS $2 OFS $3 OFS $4
-        if (k in first) print k, first[k], $5, $5 - first[k]; else print k, "", $5, "" }' \
-      "$PX_RUN_DIR/jmx/start.tsv" "$PX_RUN_DIR/jmx/stop.tsv" >"$PX_RUN_DIR/$file.tmp"
+    ck_join "$PX_RUN_DIR/jmx/start.tsv" "$PX_RUN_DIR/jmx/stop.tsv" 4 >"$PX_RUN_DIR/$file.tmp"
     { printf 'role\tindex\tbean\tcounter\tstart\tstop\tdelta\n'; cat "$PX_RUN_DIR/$file.tmp"; } \
       >"$PX_RUN_DIR/$file"
     rm -f "$PX_RUN_DIR/$file.tmp"
@@ -438,15 +450,518 @@ ck_jmx_stop() {
 }
 
 # ---------------------------------------------------------------------------
+# Trace collector
+# ---------------------------------------------------------------------------
+# The trace collector reads the trace server of a traced cluster through the px-trace-api image tool
+# in traceserver 0. It arms the client JVMs of the run through px-trace-arm in client 0. The start
+# takes a status snapshot, arms the clients and records the settings of the run. The stop disarms
+# the clients and waits until the trace server drains its queue. It then joins the two status
+# snapshots and exports the trace index, the slowest and the failed traces and the aggregates. Last,
+# it checks the logs. The window of the export is the server time of the two snapshots, so the clock
+# of the host does not matter. A loss, a partial export or a log hit gives a fail row, so the
+# verdict is ADVISORY and the collector never fails a run. The stop runs its steps only after a
+# start that wrote its snapshot, so a skipped start leaves no disarm call and no drain.
+
+# The status counters that grade a loss. root_server_kind and root_server_service count traces that
+# a server started, which the server sampler must prevent.
+CK_TRACE_LOSS="spans_dropped spans_rate_limited spans_rejected requests_rejected writerErrors"
+CK_TRACE_LOSS="$CK_TRACE_LOSS spansLost root_server_kind root_server_service"
+# The largest number of pages of the trace index walk.
+CK_TRACE_PAGES=100
+# The trace server writes this line when it serves. Its log must hold no ERROR line after it.
+CK_TRACE_READY="The trace server started with the server id"
+# The bound of one px-collect step in seconds. bin/px-collect sets it from PX_TIMEOUT_VERB.
+CK_VERB=300
+# The epoch milliseconds at which the export steps of the stop must end.
+CK_TRACE_DEADLINE=0
+# The seconds that the log check reads before the start of the collection. They cover a clock skew
+# between the host and the container runtime.
+CK_TRACE_LOG_MARGIN=5
+
+# The reason names the deploy setting that adds the trace server. When px-cluster up skipped a
+# PX_TRACE=1 request, the cluster record holds PX_TRACE_SKIP, and the reason names the skip.
+## @description  Gives the reason of the skip row for a cluster without the trace server.
+## @return       Writes the reason to stdout and exits 0.
+ck_trace_skip_reason() {
+  if [ -n "${PX_TRACE_SKIP:-}" ]; then
+    printf 'PX_TRACE=1 was skipped at up, %s\n' "$(px_trace_skip_text "$PX_TRACE_SKIP")"
+    return 0
+  fi
+  printf '%s\n' "the cluster has no trace server, deploy with PX_TRACE=1"
+}
+
+## @description  Runs px-trace-api in traceserver 0 (timeout in seconds or empty, argument...).
+##               Its stderr goes to logs/collect.log.
+## @return       Writes the JSON answer to stdout and returns the sb_exec exit status.
+ck_trace_api() {
+  local timeout=$1
+  shift
+  sb_exec "$CK_SCOPE" traceserver 0 "$timeout" -- px-trace-api "$@" </dev/null \
+    2>>"$PX_RUN_DIR/logs/collect.log"
+}
+
+## @description  Describes a failed px-trace-api call (command, exit status) for an index row.
+## @return       Writes the text to stdout and exits 0.
+ck_trace_why() {
+  case "$2" in
+  4) printf 'px-trace-api %s timed out: the trace server did not answer in time\n' "$1" ;;
+  *) printf 'px-trace-api %s in traceserver 0 ended with exit %s\n' "$1" "$2" ;;
+  esac
+}
+
+# The snapshot is the evidence of a live trace server. Exit 6, 125 and 127 mean that no trace
+# server answers, so they give a skip row. Any other failure gives a fail row.
+## @description  Writes the status snapshot traces/status-<which>.json (which: start or stop) and
+##               records its index row.
+## @return       Returns 0 for a snapshot, 6 after a skip row, or 1 after a fail row.
+ck_trace_snapshot() {
+  local which=$1 file="$PX_RUN_DIR/traces/status-$1.json" status=0
+  mkdir -p "$PX_RUN_DIR/traces" || return "$PX_EXIT_FAIL"
+  ck_trace_api "" status >"$file.tmp" || status=$?
+  if [ "$status" = 0 ] && pb_json_flat "$file.tmp" >/dev/null 2>&1; then
+    mv -f "$file.tmp" "$file"
+    pb_collector trace "$which" ok "traces/status-$which.json" "the status of the trace server"
+    return 0
+  fi
+  rm -f "${file:?}.tmp"
+  case "$status" in
+  127)
+    pb_collector trace "$which" skip "" "traceserver 0 has no px-trace-api"
+    return "$PX_EXIT_NO_OBJECT"
+    ;;
+  6 | 125)
+    pb_collector trace "$which" skip "" "traceserver 0 is absent or not running, exit $status"
+    return "$PX_EXIT_NO_OBJECT"
+    ;;
+  0) pb_collector trace "$which" fail "" "px-trace-api status gave no JSON document" ;;
+  *) pb_collector trace "$which" fail "" "$(ck_trace_why status "$status")" ;;
+  esac
+  return "$PX_EXIT_FAIL"
+}
+
+# The server writes its counters as strings, so the reader takes a string or a number that holds
+# only digits. The identity - stands for the totals of the server.
+## @description  Lists the counters of a status document (file) under a header row with the
+##               columns identity, counter and value.
+## @return       Writes the rows to stdout and exits 0, or returns 1 for a file that is not JSON.
+ck_trace_counters() {
+  local rows
+  rows="$(pb_json_flat "$1" 2>/dev/null)" || return "$PX_EXIT_FAIL"
+  printf 'identity\tcounter\tvalue\n'
+  printf '%s\n' "$rows" | awk -F '\t' -v OFS='\t' '
+    $1 ~ /^\/identities\/[0-9]+\/identity$/ { split($1, p, "/"); id[p[3]] = $3; next }
+    $3 !~ /^[0-9]+$/ { next }
+    $1 ~ /^\/totals\/[^\/]+$/ { print "-", substr($1, 9), $3; next }
+    $1 ~ /^\/(batches|spansWritten|writerErrors|spansLost)$/ { print "-", substr($1, 2), $3; next }
+    $1 ~ /^\/identities\/[0-9]+\/totals\/[^\/]+$/ {
+      split($1, p, "/")
+      if (p[3] in id) print id[p[3]], p[5], $3
+    }'
+}
+
+## @description  Gives the server time of a status snapshot (which: start or stop).
+## @return       Writes the epoch milliseconds to stdout and exits 0, or returns 1 without a time.
+ck_trace_time() {
+  local value
+  value="$(pb_json_get /timeMillis "$(pb_json_flat "$PX_RUN_DIR/traces/status-$1.json" \
+    2>/dev/null)" 2>/dev/null)" || return "$PX_EXIT_FAIL"
+  [[ $value =~ $PX_RE_INT ]] || return "$PX_EXIT_FAIL"
+  printf '%s\n' "$value"
+}
+
+# Client 0 runs the client JVMs of a run. A traced Pherf fleet adds its running agent instances.
+## @description  Lists the armed instances of the run as role and index rows.
+## @return       Writes the rows to stdout and exits 0.
+ck_trace_armed() {
+  printf 'client\t0\n'
+  ! pb_trace_tier "$PX_RUN_DIR/cluster/topology.env" || pb_trace_tier_rows "$CK_SCOPE" ||
+    true
+}
+
+# Client 0 takes the ratio through px-trace-arm. A Pherf agent takes it through its own wrapper,
+# which writes the file that its child JVMs read when they start.
+## @description  Arms the traced instances of the run at a ratio (ratio), or disarms them
+##               (--disarm).
+## @return       Returns 0, or 1 after the fail row of the step.
+ck_trace_arm() {
+  local role index status=0 failed="" step=arm ratio=${1:-}
+  [ "$1" != --disarm ] || step=disarm
+  [ "$step" = arm ] || ratio=0
+  while IFS="$PX_TAB" read -r role index; do
+    [ -n "$role" ] || continue
+    if [ "$role" = pherf-agent ]; then
+      ck_exec "$role" "$index" 'exec "$@"' "$PB_TRACE_AGENT_CONF" "$CK_RUN_ID" "$ratio" ||
+        status=$?
+    elif [ "$step" = arm ]; then
+      ck_exec "$role" "$index" 'exec px-trace-arm "$@"' "$CK_RUN_ID" "$1" phoenix-client ||
+        status=$?
+    else
+      ck_exec "$role" "$index" 'exec px-trace-arm "$@"' --disarm "$CK_RUN_ID" || status=$?
+    fi
+    [ "$status" = 0 ] || failed="$failed $role-$index:exit-$status"
+    status=0
+  done <<ROWS_EOF
+$(ck_trace_armed)
+ROWS_EOF
+  [ -n "$failed" ] || return 0
+  pb_collector trace "$step" fail "" \
+    "px-trace-arm failed in${failed}, output in logs/collect.log"
+  return "$PX_EXIT_FAIL"
+}
+
+# The store kind and the site flag come from topology.env, which never holds the store URL or the
+# store directory.
+## @description  Writes traces/config.tsv with the settings of the run (ratio).
+## @return       Returns 0, or 1 when the file cannot be written.
+ck_trace_config() {
+  local topo="$PX_RUN_DIR/cluster/topology.env" servers
+  servers="$(pb_json_rows "$(pb_json_flat "$PX_RUN_DIR/traces/status-start.json" 2>/dev/null)" \
+    /serverServiceNames | awk 'NF { s = s (s == "" ? "" : ",") $0 } END { print s }')"
+  {
+    printf 'key\tvalue\n'
+    px_tsv_row ratio "$1"
+    px_tsv_row agent_version "$(pb_env_value PX_TRACE_AGENT_VERSION "$topo")"
+    px_tsv_row servers "$(px_tsv_clean "$servers")"
+    px_tsv_row store "$(pb_env_value PX_TRACE_STORE "$topo")"
+    px_tsv_row store_site "$(pb_env_value PX_TRACE_STORE_SITE "$topo")"
+    px_tsv_row statement_text "$(pb_env_value PX_TRACE_STATEMENT_TEXT "$topo")"
+    px_tsv_row ui "$(pb_env_value PX_TRACE_UI "$topo")"
+  } >"$PX_RUN_DIR/traces/config.tsv" || return "$PX_EXIT_FAIL"
+}
+
+## @description  Gives one setting of traces/config.tsv (key).
+## @return       Writes the value to stdout and exits 0.
+ck_trace_setting() {
+  awk -F '\t' -v k="$1" 'NR > 1 && $1 == k { v = $2 } END { print v }' \
+    "$PX_RUN_DIR/traces/config.tsv" 2>/dev/null || true
+}
+
+# A cluster without PX_TRACE=1 gets one skip row and no call into an instance. Tracing together
+# with profile or jfr is allowed. On a traced cluster the server agents run also when the trace
+# server does not answer. Thus the confound row records the tracer overhead in each case.
+## @description  Starts the trace collector (the names of the collectors that the call starts).
+## @return       Returns 0, or 1 when a step wrote a fail row.
+ck_trace_start() {
+  local names=" $1 " ratio=${PX_TRACE_RATIO:-0.01} status=0 failed=0
+  if [ "$(pb_env_value PX_TRACE "$PX_RUN_DIR/cluster/topology.env")" != 1 ]; then
+    pb_collector trace cluster skip "" "$(ck_trace_skip_reason)"
+  else
+    ck_trace_snapshot start || status=$?
+    case "$status" in
+    0)
+      ck_trace_arm "$ratio" || failed=1
+      ck_trace_config "$ratio" || failed=1
+      ;;
+    "$PX_EXIT_NO_OBJECT") ;;
+    *) failed=1 ;;
+    esac
+    case "$names" in
+    *" profile "* | *" jfr "*)
+      pb_collector trace confound fail "" "profile and jfr samples include the tracer overhead"
+      failed=1
+      ;;
+    esac
+  fi
+  pb_stage begin collector@trace "Phoenix traces through the trace server"
+  return "$failed"
+}
+
+# The drain ends when the accepted span count is the same in two reads and the queue is empty. The
+# last read is the stop snapshot, so the counters and the window include every drained span.
+## @description  Waits within PX_TRACE_DRAIN_S until the trace server holds no queued span, and
+##               writes traces/status-stop.json from the last read.
+## @return       Returns 0, or 1 after a fail row.
+ck_trace_drain() {
+  local drain deadline nap=${PX_POLL_INTERVAL_S:-2} file="$PX_RUN_DIR/traces/status-stop.json"
+  local rows accepted depth last="" status
+  if ! drain="$(px_int_setting PX_TRACE_DRAIN_S 30 1 2>/dev/null)"; then
+    pb_collector trace drain fail "" "PX_TRACE_DRAIN_S needs a whole number of at least 1"
+    return "$PX_EXIT_FAIL"
+  fi
+  deadline=$(($(px_epoch_ms) + drain * 1000))
+  while :; do
+    status=0
+    ck_trace_api "" status >"$file.tmp" || status=$?
+    if [ "$status" != 0 ]; then
+      rm -f "${file:?}.tmp"
+      pb_collector trace drain fail "" "$(ck_trace_why status "$status")"
+      return "$PX_EXIT_FAIL"
+    fi
+    rows="$(pb_json_flat "$file.tmp" 2>/dev/null)" || rows=""
+    accepted="$(pb_json_get /totals/spans_accepted "$rows" 2>/dev/null)" || accepted=""
+    depth="$(pb_json_get /queueDepth "$rows" 2>/dev/null)" || depth=""
+    if [ -n "$accepted" ] && [ "$accepted" = "$last" ] && [ "$depth" = 0 ]; then
+      mv -f "$file.tmp" "$file"
+      pb_collector trace stop ok traces/status-stop.json "the status of the trace server"
+      return 0
+    fi
+    last=$accepted
+    if [ "$(px_epoch_ms)" -ge "$deadline" ]; then
+      rm -f "${file:?}.tmp"
+      pb_collector trace drain fail "" "the trace server did not drain in ${drain}s:" \
+        "spans_accepted ${accepted:-unread}, queueDepth ${depth:-unread}"
+      return "$PX_EXIT_FAIL"
+    fi
+    sleep "$nap"
+  done
+}
+
+## @description  Joins the two status snapshots into traces/counters.tsv and grades the losses.
+## @return       Returns 0, or 1 after a fail row.
+ck_trace_grade() {
+  local dir="$PX_RUN_DIR/traces" file=traces/counters.tsv loss accepted ratio failed=0
+  if ! ck_trace_counters "$dir/status-start.json" >"$dir/.start.tsv" ||
+    ! ck_trace_counters "$dir/status-stop.json" >"$dir/.stop.tsv"; then
+    rm -f "${dir:?}/.start.tsv" "${dir:?}/.stop.tsv"
+    pb_collector trace counters fail "" "a status snapshot is not a JSON document"
+    return "$PX_EXIT_FAIL"
+  fi
+  {
+    printf 'identity\tcounter\tstart\tstop\tdelta\n'
+    ck_join "$dir/.start.tsv" "$dir/.stop.tsv" 2
+  } >"$PX_RUN_DIR/$file"
+  rm -f "${dir:?}/.start.tsv" "${dir:?}/.stop.tsv"
+  pb_collector trace counters ok "$file" "the change of each trace server counter over the run"
+  loss="$(awk -F '\t' -v graded=" $CK_TRACE_LOSS " 'NR > 1 && $1 == "-" &&
+    index(graded, " " $2 " ") && $5 + 0 > 0 { s = s (s == "" ? "" : ", ") $2 " " $5 }
+    END { print s }' "$PX_RUN_DIR/$file")"
+  if [ -n "$loss" ]; then
+    pb_collector trace loss fail "" "$loss"
+    failed=1
+  fi
+  accepted="$(awk -F '\t' 'NR > 1 && $1 == "-" && $2 == "spans_accepted" { v = $5 }
+    END { print v + 0 }' "$PX_RUN_DIR/$file")"
+  ratio="$(ck_trace_setting ratio)"
+  if [ "$accepted" = 0 ] && awk -v r="$ratio" 'BEGIN { exit !(r + 0 > 0) }'; then
+    pb_collector trace accepted fail "" "the trace server accepted no span at ratio $ratio"
+    failed=1
+  fi
+  return "$failed"
+}
+
+## @description  Runs one export call of px-trace-api (output file in the bundle, argument...)
+##               within the export deadline.
+## @return       Returns 0, the px-trace-api exit status, or 124 when the deadline passed.
+ck_trace_call() {
+  local out="$PX_RUN_DIR/$1" left status=0
+  shift
+  left=$(((CK_TRACE_DEADLINE - $(px_epoch_ms)) / 1000))
+  [ "$left" -ge 1 ] || return "$SB_EXEC_TIMEOUT"
+  ck_trace_api "$left" "$@" >"$out" || status=$?
+  [ "$status" = 0 ] || rm -f "${out:?}"
+  return "$status"
+}
+
+## @description  Records the fail row of an export step (command, exit status).
+## @return       Returns 1.
+ck_trace_export_fail() {
+  if [ "$2" = "$SB_EXEC_TIMEOUT" ]; then
+    pb_collector trace export fail "" "export deadline reached"
+  else
+    pb_collector trace export fail "" "$(ck_trace_why "$1" "$2")"
+  fi
+  return "$PX_EXIT_FAIL"
+}
+
+## @description  Walks the trace list of the window (from, to) page by page into traces/index.tsv.
+## @return       Returns 0, or 1 after a fail row.
+ck_trace_index() {
+  local from=$1 to=$2 cursor="" page=0 rows next status=0 file="$PX_RUN_DIR/traces/index.tsv"
+  local page_file="$PX_RUN_DIR/traces/.page.json"
+  printf 'trace_id\tstart_ns\tduration_ns\tservice\troot_name\terror\tuser\n' >"$file.tmp"
+  while :; do
+    page=$((page + 1))
+    ck_trace_call traces/.page.json traces "$from" "$to" ${cursor:+"$cursor"} || status=$?
+    rows=""
+    [ "$status" != 0 ] || rows="$(pb_json_flat "$page_file" 2>/dev/null)" || status=1
+    rm -f "${page_file:?}"
+    if [ "$status" != 0 ]; then
+      rm -f "${file:?}.tmp"
+      ck_trace_export_fail traces "$status"
+      return "$PX_EXIT_FAIL"
+    fi
+    pb_json_rows "$rows" /traces traceId startNs durationNs service rootName error user |
+      awk 'NF' >>"$file.tmp"
+    next="$(pb_json_get /nextCursor "$rows" 2>/dev/null)" || next=""
+    [ -n "$next" ] || break
+    if [ "$page" -ge "$CK_TRACE_PAGES" ]; then
+      pb_collector trace cap fail "" "the index walk stopped at $CK_TRACE_PAGES pages"
+      break
+    fi
+    cursor=$next
+  done
+  mv -f "$file.tmp" "$file"
+  pb_collector trace index ok traces/index.tsv "$(($(wc -l <"$file") - 1)) traces in $page pages"
+}
+
+# The reader takes only the scalars before the services array of the document. Thus a large span
+# file costs one pass and never goes through the JSON reader.
+## @description  Tests whether a span file (file) holds a partial trace: orphans or unreadable
+##               spans above 0, or incomplete or truncated true.
+## @return       Returns 0 for a partial trace, or 1 otherwise.
+ck_trace_partial() {
+  awk '{ t = t $0 }
+    END {
+      i = index(t, "\"services\"")
+      if (i) t = substr(t, 1, i)
+      exit !(t ~ /"(orphans|unreadableSpans)"[ \t]*:[ \t]*[1-9]/ ||
+        t ~ /"(incomplete|truncated)"[ \t]*:[ \t]*true/)
+    }' "$1"
+}
+
+# The slowest list and the error list each give PX_TRACE_KEEP traces, and a trace on both lists is
+# exported once. Span files stay raw. The export removes a file that goes over the byte budget, and
+# then stops.
+## @description  Exports the slowest and the failed traces of the window (from, to) into
+##               traces/spans/ and the aggregates into traces/.
+## @return       Returns 0, or 1 after a fail row.
+ck_trace_export() {
+  local from=$1 to=$2 keep budget used=0 size count=0 partial=0 first="" id ids="" list status=0
+  local file artifact=traces/services.json name
+  keep=${PX_TRACE_KEEP:-50}
+  if ! px_trace_keep_valid "$keep"; then
+    pb_collector trace export fail "" "PX_TRACE_KEEP needs a whole number from 1 to 500"
+    return "$PX_EXIT_FAIL"
+  fi
+  keep=$((10#$keep))
+  if ! budget="$(px_int_setting PX_TRACE_EXPORT_MIB 256 1 2>/dev/null)"; then
+    pb_collector trace export fail "" "PX_TRACE_EXPORT_MIB needs a whole number of at least 1"
+    return "$PX_EXIT_FAIL"
+  fi
+  budget=$((budget * 1048576))
+  if ! mkdir -p "$PX_RUN_DIR/traces/spans"; then
+    pb_collector trace export fail "" "cannot create traces/spans"
+    return "$PX_EXIT_FAIL"
+  fi
+  for list in slowest errors; do
+    file="$PX_RUN_DIR/traces/.$list.json"
+    ck_trace_call "traces/.$list.json" "$list" "$from" "$to" "$keep" || status=$?
+    if [ "$status" != 0 ]; then
+      ck_trace_export_fail "$list" "$status"
+      return "$PX_EXIT_FAIL"
+    fi
+    ids="$ids$(pb_json_rows "$(pb_json_flat "$file" 2>/dev/null)" /traces traceId)$PX_NL"
+    rm -f "${file:?}"
+  done
+  for id in $(printf '%s' "$ids" | awk '/^[0-9a-f]+$/ && length($0) == 32 && !seen[$0]++'); do
+    file="$PX_RUN_DIR/traces/spans/$id.json"
+    ck_trace_call "traces/spans/$id.json" get "$id" || status=$?
+    if [ "$status" != 0 ]; then
+      ck_trace_export_fail get "$status" || true
+      break
+    fi
+    size="$(wc -c <"$file" | tr -d ' ')"
+    if [ $((used + size)) -gt "$budget" ]; then
+      rm -f "${file:?}"
+      pb_collector trace export fail "" "export budget reached after $count traces"
+      status=1
+      break
+    fi
+    used=$((used + size))
+    count=$((count + 1))
+    if ck_trace_partial "$file"; then
+      partial=$((partial + 1))
+      [ -n "$first" ] || first="traces/spans/$id.json"
+    fi
+  done
+  if [ "$partial" -gt 0 ]; then
+    pb_collector trace completeness fail "$first" \
+      "$partial traces with orphans or incomplete spans"
+  fi
+  [ "$status" = 0 ] || return "$PX_EXIT_FAIL"
+  for name in services ops servicemap; do
+    ck_trace_call "traces/$name.json" "$name" "$from" "$to" || status=$?
+    if [ "$status" != 0 ]; then
+      ck_trace_export_fail "$name" "$status"
+      return "$PX_EXIT_FAIL"
+    fi
+  done
+  [ "$count" = 0 ] || artifact=traces/spans/
+  pb_collector trace export ok "$artifact" "$count traces, $used bytes of span files"
+  [ "$partial" = 0 ] || return "$PX_EXIT_FAIL"
+}
+
+# The OpenTelemetry exporter of a client logs "Failed to export" when it loses spans. A TLS or SASL
+# failure of the store connection shows as an ERROR line in the trace server log. The container logs
+# outlive the collection, so the check reads them only from the start of the collection on.
+## @description  Checks the client, driver and trace server logs for export and store failures.
+## @return       Returns 0, or 1 after a fail row.
+ck_trace_logs() {
+  local hits="" file role index text since=- start
+  start="$(ck_started trace 5)"
+  if [[ $start =~ $PX_RE_INT ]]; then
+    since=$((($(px_epoch_ms) - start) / 1000 + CK_TRACE_LOG_MARGIN))
+  fi
+  while IFS="$PX_TAB" read -r role index; do
+    [ -n "$role" ] || continue
+    text="$(sb_logs "$CK_SCOPE" "$role" "$index" "$since" 2>/dev/null || true)"
+    case "$text" in
+    *"Failed to export"*) hits="$hits $role-$index" ;;
+    esac
+  done <<ROWS_EOF
+$(ck_trace_armed)
+ROWS_EOF
+  for file in "$PX_RUN_DIR"/logs/*.log; do
+    case "${file##*/}" in
+    '*.log' | collect.log | px-collect.log) continue ;;
+    esac
+    ! grep -q 'Failed to export' "$file" 2>/dev/null || hits="$hits logs/${file##*/}"
+  done
+  if sb_logs "$CK_SCOPE" traceserver 0 "$since" 2>/dev/null | awk -v ready="$CK_TRACE_READY" '
+    index($0, ready) { e = 0; next }
+    { for (i = 1; i <= 4 && i <= NF; i++) if ($i == "ERROR") { e++; break } }
+    END { exit !e }'; then
+    hits="$hits traceserver-0"
+  fi
+  [ -n "$hits" ] || return 0
+  pb_collector trace logs fail "" "export or store failures in the logs of${hits}"
+  return "$PX_EXIT_FAIL"
+}
+
+# The export steps share one deadline: two verb timeouts from the start of the stop, less the
+# drain bound. A second stop after a killed stop runs only the steps that wrote no row.
+## @description  Stops the trace collector, records the verdict and closes the stage window.
+## @return       Returns 0, or 1 when a step wrote a fail row.
+ck_trace_stop() {
+  local from to drain status=0
+  if [ -f "$PX_RUN_DIR/traces/status-start.json" ] && ck_done trace start; then
+    # A bad drain bound gives its fail row in the drain step. Here it only sets the deadline.
+    drain="$(px_int_setting PX_TRACE_DRAIN_S 30 1 2>/dev/null)" || drain=30
+    CK_TRACE_DEADLINE=$(($(px_epoch_ms) + (2 * CK_VERB - drain) * 1000))
+    ck_done trace disarm || ck_trace_arm --disarm || status=1
+    if ! ck_done trace stop && ! ck_done trace drain; then
+      ck_trace_drain || status=1
+    fi
+    if ck_done trace stop; then
+      ck_done trace counters || ck_trace_grade || status=1
+      from="$(ck_trace_time start)" || from=""
+      to="$(ck_trace_time stop)" || to=""
+      if [ -n "$from" ] && [ -n "$to" ] && ! ck_done trace export; then
+        [ "$to" -gt "$from" ] || to=$((from + 1))
+        if ! ck_done trace index && ! ck_trace_index "$from" "$to"; then
+          status=1
+        elif ! ck_trace_export "$from" "$to"; then
+          status=1
+        fi
+      fi
+    fi
+    ck_done trace logs || ck_trace_logs || status=1
+  fi
+  ck_verdict trace || status=$?
+  pb_stage end collector@trace
+  return "$status"
+}
+
+# ---------------------------------------------------------------------------
 # Session collector dispatch
 # ---------------------------------------------------------------------------
 
 # Callers must configure CK_TARGETS and CK_DURATION before invoking the dispatcher. Every emitted
 # record is tagged with the collector's PX_RECORD_SOURCE so that its stage end row serves as the
 # stop commit point required by invariant 5.
-## @description  Starts a session collector (name: profile, jfr, or jmx) in the bound bundle.
-## @return       Returns 0 on success, returns 1 if any target fails, or exits 6 when services.tsv
-##               is absent.
+## @description  Starts a session collector (name: profile, jfr, jmx, or trace) in the bound
+##               bundle. For trace, the next argument names the collectors that the call starts.
+## @return       Returns 0, returns 1 if any target fails, or exits 6 without services.tsv.
 ck_start() {
   PX_RECORD_SOURCE="collector:$1"
   export PX_RECORD_SOURCE
@@ -459,10 +974,11 @@ ck_start() {
     ck_session_start jfr "$CK_JFR_START" "Java Flight Recorder, settings profile" "px-$CK_RUN_ID"
     ;;
   jmx) ck_jmx_start ;;
+  trace) ck_trace_start "${2:-}" ;;
   esac
 }
 
-## @description  Stops a session collector (name: profile, jfr, or jmx) in the bound bundle.
+## @description  Stops a session collector (name: profile, jfr, jmx, or trace) in the bound bundle.
 ## @return       Returns 0 on success, returns 1 if any target fails, or exits 6 when services.tsv
 ##               is absent.
 ck_stop() {
@@ -472,5 +988,6 @@ ck_stop() {
   profile) ck_session_stop profile profiles "$CK_PROFILE_STOP" ;;
   jfr) ck_session_stop jfr jfr "$CK_JFR_STOP" "px-$CK_RUN_ID" ;;
   jmx) ck_jmx_stop ;;
+  trace) ck_trace_stop ;;
   esac
 }

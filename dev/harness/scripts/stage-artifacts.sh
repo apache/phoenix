@@ -30,18 +30,22 @@
 #                 PX_DIST_ARTIFACTS lists jhiccup.
 #   phoenix/      The Phoenix server, client, and Pherf JARs recorded in the build record, along
 #                 with the bson JAR required by the client.
+#   trace layer   Under PX_TRACE=1, the trace tarball under dist/ and the trace server JAR under
+#                 phoenix/, when the build record names both of them.
 #   plugins/<id>/ Every file belonging to each plug-in enabled by PX_PLUGINS; the plugins/
 #                 directory remains present and empty when no plug-in is enabled.
 # The pherf context contains the image root files, only the HBase archive under dist/, the client,
 # Pherf, bson, and distributed JARs under phoenix/, and module/bin/ and module/conf/ holding the
 # launch script and logging configuration of phoenix-pherf-distributed from the source tree named
-# in the build record. Staging this image requires a build record compiled with PX_PHERF=1 (via
+# in the build record. Under PX_TRACE=1 it also holds the trace tarball under dist/, when the build
+# record names it. The agents of the fleet load the trace layer from that tarball. The pherf image
+# has no trace server. Staging this image requires a build record compiled with PX_PHERF=1 (via
 # px-cluster build -e PX_PHERF=1).
 # Immediately before the script copies any archive, fetch-dist.sh verifies it against its pin. The
 # image definition unpacks the archives inside a dedicated build stage so that no archive reaches
 # the final runtime image.
 #
-# Five staging validation checks run prior to the build, and any single failure stops the process:
+# Six staging validation checks run prior to the build, and any single failure stops the process:
 #   presence    Every expected component is present in the build context, no artifact file is
 #               empty, and every build argument declared by the image definition resolves to a
 #               value.
@@ -54,6 +58,9 @@
 #   freshness   No SNAPSHOT JAR is older than a modification in the source tree.
 #   strays      The build context contains no file unexplained by the sources above, and holds no
 #               symbolic link, backup file, editor temporary file, or hidden file.
+#   overlay     The trace tarball holds exactly the agent, the sampler, LICENSE, NOTICE and the
+#               example environment file under lib/trace. The sampler holds its service
+#               registration, and the -bin tarball beside the trace tarball holds no lib/trace.
 #
 # Base images without an explicitly declared digest use a trust-on-first-use policy. The initial
 # build queries sb_image_base_digest to resolve the digest for the target build architecture,
@@ -67,6 +74,11 @@
 # context: the profile, the HBase and Hadoop releases, and the bundled ZooKeeper and Hadoop client
 # versions shipped by the HBase distribution. The deployment generator copies these values into
 # the topology record of any deployment that runs the image.
+#
+# The staging record of the harness image also tells the generator whether the image has the trace
+# layer. The row trace_agent holds the version of the staged agent, or none. An image without the
+# layer also gets the row trace_skip with its reason. The reason is tree when the build found no
+# trace server in the tree, and switch otherwise.
 #
 # Image construction delegates to sb_image_build on the bound backend so that this script remains
 # independent of any specific container runtime.
@@ -112,6 +124,13 @@ SA_ARCH=""
 SA_ARCH_KEY=""
 # Path to the file persisting trust-on-first-use base image digests.
 SA_PINS=""
+# The service registration that the trace sampler JAR must hold, and the file name of the agent.
+SA_TRACE_SPI=META-INF/services/io.opentelemetry.sdk.autoconfigure.spi.traces
+SA_TRACE_SPI="$SA_TRACE_SPI.ConfigurableSamplerProvider"
+SA_TRACE_AGENT_RE='^opentelemetry-javaagent-([0-9][A-Za-z0-9._-]*)\.jar$'
+# The version of the staged trace agent, or none, and the reason for an image without the layer.
+SA_TRACE_AGENT=none
+SA_TRACE_SKIP=""
 # Newline-separated entry listing from the archive most recently processed by sa_stage_archive.
 SA_LISTING=""
 # Accumulated PX_STAGED_* build arguments formatted as tab-separated NAME and VALUE rows.
@@ -127,6 +146,9 @@ about Stages the image build context under $PX_OUT/images/<context>/ from the im
 + and builds the image through the substrate contract.
 about px-cluster build runs it after build-phoenix.sh; PX_PHERF=1 adds the pherf
 + image.
+about Under PX_TRACE=1, the harness image gets the trace layer when the build
++ record names the trace tarball and the trace server jar. The staging record
++ holds the agent version in trace_agent, or none and the reason in trace_skip.
 opt --image NAME SA_IMAGE | harness, the multi-role image (default), or pherf,
 + the Distributed Pherf controller and agent image
 opt --stage-only - SA_STAGE_ONLY=1 | stage and check, and build nothing
@@ -212,6 +234,74 @@ sa_shipped() {
     printf -v "$2" '%s' "${hits%.jar}"
     ;;
   esac
+}
+
+# The image unpacks the trace tarball without its first three path parts, so every file must sit
+# directly in lib/trace. The check runs on the staged copy, and the -bin tarball stays outside the
+# context.
+## @description  Checks the staged trace tarball (context path, source path) and takes the agent
+##               version into SA_TRACE_AGENT.
+## @return       Always returns 0, recording each violation through sa_fail.
+sa_check_overlay() {
+  local rel=$1 src=$2 entry name agent="" sampler="" seen=" " bin
+  local sampler_name="phoenix-tracing-sampler-$SA_PHOENIX_VERSION.jar"
+  [ -f "$SA_CTX/$rel" ] || return 0
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case "$entry" in
+    */)
+      [[ $entry =~ ^[^/]+/(lib/(trace/)?)?$ ]] ||
+        sa_fail "overlay: $rel holds the directory $entry outside lib/trace"
+      continue
+      ;;
+    esac
+    if ! [[ $entry =~ ^[^/]+/lib/trace/([^/]+)$ ]]; then
+      sa_fail "overlay: $rel holds $entry outside lib/trace"
+      continue
+    fi
+    name=${BASH_REMATCH[1]}
+    case "$seen" in
+    *" $name "*) sa_fail "overlay: $rel holds $name more than once"; continue ;;
+    esac
+    seen="$seen$name "
+    case "$name" in
+    LICENSE | NOTICE | hbase-env-tracing.sh.example) ;;
+    "$sampler_name") sampler=$entry ;;
+    *)
+      if [[ $name =~ $SA_TRACE_AGENT_RE ]] && [ -z "$agent" ]; then
+        agent=${BASH_REMATCH[1]}
+      else
+        sa_fail "overlay: $rel holds $name, which is not part of the trace layer"
+      fi
+      ;;
+    esac
+  done <<EOF
+$SA_LISTING
+EOF
+  for name in LICENSE NOTICE hbase-env-tracing.sh.example; do
+    case "$seen" in
+    *" $name "*) ;;
+    *) sa_fail "overlay: $rel holds no lib/trace/$name" ;;
+    esac
+  done
+  if [ -z "$agent" ]; then
+    sa_fail "overlay: $rel holds no lib/trace/opentelemetry-javaagent-<version>.jar"
+  fi
+  if [ -z "$sampler" ]; then
+    sa_fail "overlay: $rel holds no lib/trace/$sampler_name"
+  elif ! { tar -xzOf "$SA_CTX/$rel" "$sampler" 2>/dev/null || true; } |
+    LC_ALL=C grep -q -a -F "$SA_TRACE_SPI"; then
+    sa_fail "overlay: $sampler_name holds no $SA_TRACE_SPI"
+  fi
+  bin="${src%-trace.tar.gz}-bin.tar.gz"
+  if [ ! -s "$bin" ]; then
+    sa_fail "overlay: the build made no ${bin##*/} beside ${src##*/}"
+  elif ! entry="$(tar -tzf "$bin" 2>/dev/null)"; then
+    sa_fail "integrity: ${bin##*/} does not list as a gzip tar archive"
+  elif grep -qE '^[^/]+/lib/trace(/|$)' <<<"$entry"; then
+    sa_fail "overlay: ${bin##*/} holds lib/trace, which only the trace tarball may hold"
+  fi
+  [ -z "$agent" ] || SA_TRACE_AGENT=$agent
 }
 
 ## @description  Checks whether a context-relative file path belongs to the expected staging set.
@@ -553,6 +643,27 @@ done
 SA_PATH="$(sa_record_get bson_jar)"
 sa_stage "$SA_PATH" "phoenix/${SA_PATH##*/}"
 SA_STAGED="${SA_STAGED}PX_STAGED_PHOENIX_BSON${PX_TAB}phoenix/${SA_PATH##*/}$PX_NL"
+# Stage the trace layer only under PX_TRACE=1 and only when the build record names its artifacts.
+# The harness image needs the trace tarball and the trace server JAR. The pherf image needs only the
+# tarball. Otherwise the build arguments stay empty and the image has no layer.
+SA_TRACE_JAR=""
+if ! px_is_true "${PX_TRACE:-0}"; then
+  SA_TRACE_SKIP=switch
+elif SA_PATH="$(sa_record_get trace_tarball)" &&
+  { [ "$SA_IMAGE" = pherf ] || SA_TRACE_JAR="$(sa_record_get traceserver_jar)"; }; then
+  sa_stage_archive "$SA_PATH" PX_STAGED_TRACE
+  sa_check_overlay "dist/${SA_PATH##*/}" "$SA_PATH"
+  SA_JARS+=("$SA_PATH")
+  if [ -n "$SA_TRACE_JAR" ]; then
+    sa_stage "$SA_TRACE_JAR" "phoenix/${SA_TRACE_JAR##*/}"
+    SA_STAGED="${SA_STAGED}PX_STAGED_TRACESERVER${PX_TAB}phoenix/${SA_TRACE_JAR##*/}$PX_NL"
+    SA_JARS+=("$SA_TRACE_JAR")
+  fi
+elif [ "$(sa_record_get trace_skip || true)" = tree ]; then
+  SA_TRACE_SKIP=tree
+else
+  SA_TRACE_SKIP=switch
+fi
 case "$SA_PHOENIX_VERSION" in
 *-SNAPSHOT) sa_check_fresh "$SA_TREE" "${SA_JARS[@]}" ;;
 esac
@@ -581,6 +692,8 @@ SA_STAGED_RECORD="$SA_CTX.staged.tsv"
   px_tsv_row zookeeper_version "$SA_ZOOKEEPER"
   px_tsv_row hbase_hadoop_version "$SA_HBASE_HADOOP"
   px_tsv_row arch "$SA_ARCH"
+  px_tsv_row trace_agent "$SA_TRACE_AGENT"
+  [ -z "$SA_TRACE_SKIP" ] || px_tsv_row trace_skip "$SA_TRACE_SKIP"
 } >"$SA_STAGED_RECORD" || px_die "$PX_EXIT_FAIL" "cannot write $SA_STAGED_RECORD"
 if [ "$SA_STAGE_ONLY" = 1 ]; then
   px_tsv_row context "$SA_CTX"

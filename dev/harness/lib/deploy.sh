@@ -71,7 +71,7 @@ PXG_KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # the upstream default values at instance 0 except for two families shifted so that a step of 10
 # cannot collide with a neighboring port: the RegionServer web UI moves to 16025 because 16030 is
 # the RPC port of instance 1, and the NodeManager family starts at 8140 because 8040 + 40 would
-# collide with 8080. The debug ports for singleton roles occupy 15001-15009.
+# collide with 8080. The debug ports for singleton roles occupy 15001-15010.
 PXG_TABLE="zookeeper ZK client:2181:0 debug:15006:0
 namenode NN rpc:8020:0 http:9870:0 debug:15002:0
 secondarynamenode SNN http:9868:0 debug:15003:0
@@ -82,6 +82,7 @@ nodemanager NM localizer:8140:10 rpc:8141:10 http:8142:10 shuffle:13562:10 debug
 jobhistory JHS rpc:10020:0 http:19888:0 admin:10033:0 debug:15005:0
 hbase-master MASTER rpc:16000:0 http:16010:0 debug:15001:0
 regionserver RS rpc:16020:10 http:16025:10 debug:15011:1
+traceserver TRACESERVER ingest:4318:0 http:8864:0 debug:15010:0
 client CLIENT debug:15007:0
 tooling TOOLING debug:15008:0
 setup SETUP debug:15009:0
@@ -151,6 +152,26 @@ PXG_HBASE_HADOOP=""
 PXG_TSV=""
 PXG_QUORUM=""
 PXG_SIZING_DIGEST=""
+# The trace decision of the render. PXG_TRACE is 1 only for a traced render, and PXG_TRACE_AGENT
+# then holds the version of the staged trace agent. PXG_TRACE_TIER is 1 when the traced render also
+# holds the Distributed Pherf tier, so that the pherf agents load the trace agent.
+PXG_TRACE=0
+PXG_TRACE_AGENT=""
+PXG_TRACE_TIER=0
+# The trace layer of the pherf image, and the memory file system of a traced pherf agent. The
+# memory file system holds the ratio file and the client configuration that the wrapper of the
+# image writes. Its size is a small bound in MiB, and every user of the container can write to it.
+PXG_PHERF_TRACE_LAYER=/opt/px-tools/trace
+PXG_PHERF_TRACE_RUN=/run/px-trace
+# shellcheck disable=SC2034 # The generator of each backend reads the size.
+PXG_PHERF_TRACE_SIZE_MIB=8
+# The trace store of the render. PXG_TRACE_STORE is cluster or external, and PXG_TRACE_URL then
+# holds the converted store URL. PXG_TRACE_STORE_CONF holds the resolved store directory, and
+# PXG_TRACE_SITE is 1 when operator site files configure the store connection.
+PXG_TRACE_STORE=cluster
+PXG_TRACE_URL=""
+PXG_TRACE_STORE_CONF=""
+PXG_TRACE_SITE=0
 # Column header line for services.tsv, which --check also emits above the rendered service table.
 PXG_SERVICES_HEADER='# service role index group start mem_limit_mib heap_mib direct_mib jdk'
 
@@ -206,6 +227,45 @@ pxg_role_count() {
   printf '1\n'
 }
 
+# A traced JVM loads the trace agent, which needs memory outside the heap. The agent memory adds to
+# the container limit, and the heap and the direct memory stay the same. Thus the garbage collector
+# of a traced JVM behaves as on an untraced cluster. A pherf agent container holds the resident
+# agent and one child JVM, so it gets the memory of two agents.
+## @description  Gives the memory that the trace agent adds to the container limit of a role.
+## @return       Writes the MiB value to stdout, 0 for a role without the agent, and exits 0.
+pxg_trace_agent_mib() {
+  if [ "$PXG_TRACE" = 1 ]; then
+    case "${1:-}" in
+    hbase-master | regionserver | client)
+      printf '%s\n' "$PX_TRACE_AGENT_MIB"
+      return 0
+      ;;
+    pherf-agent)
+      if [ "$PXG_TRACE_TIER" = 1 ]; then
+        printf '%s\n' "$((2 * PX_TRACE_AGENT_MIB))"
+        return 0
+      fi
+      ;;
+    esac
+  fi
+  printf '0\n'
+}
+
+# Every place that writes or sums a container limit uses this value, so the service table, the
+# sizing record and the manifests agree.
+## @description  Gives the container memory limit of a role: PX_<KEY>_MEM_MIB plus the memory of
+##               the trace agent on a traced render.
+## @return       Writes the MiB value to stdout and exits 0.
+pxg_mem_of() {
+  local var mem
+  var="PX_$(pxg_role "${1:-}" key)_MEM_MIB"
+  mem=${!var}
+  if [ "$PXG_TRACE" = 1 ]; then
+    mem=$((mem + $(pxg_trace_agent_mib "$1")))
+  fi
+  printf '%s\n' "$mem"
+}
+
 # Both deployment generators emit an identical row for the same role instance.
 ## @description  Appends a service table row for one instance (role, index) to PXG_TSV and adds its
 ##               container memory limit to the deployment memory accumulators.
@@ -213,7 +273,7 @@ pxg_role_count() {
 pxg_service_row() {
   local role=$1 index=$2 key var mem heap direct jdk group start=""
   key="$(pxg_role "$role" key)"
-  var="PX_${key}_MEM_MIB" && mem=${!var}
+  mem="$(pxg_mem_of "$role")"
   var="PX_${key}_HEAP_MIB" && heap=${!var}
   var="PX_${key}_DIRECT_MIB" && direct=${!var}
   var="PX_${key}_JDK" && jdk=${!var}
@@ -232,19 +292,60 @@ pxg_service_row() {
 
 # Because the Distributed Pherf tier image configures JVM memory as a percentage of the container
 # limit, the service table row records that percentage share as the heap size and reports zero
-# direct memory.
+# direct memory. A traced pherf agent has a larger limit, and the row still records the heap of the
+# untraced limit. The environment of the agent carries the lower percentage that gives that heap.
 ## @description  Appends a service table row for a Distributed Pherf tier instance (role, index) to
 ##               PXG_TSV and adds its container memory limit to the tier memory accumulators.
 ## @return       Exits with 0.
 pxg_tier_row() {
-  local role=$1 index=$2 var mem pct=$PXG_PHERF_AGENT_PCT
-  var="PX_$(pxg_role "$role" key)_MEM_MIB" && mem=${!var}
+  local role=$1 index=$2 var base mem pct=$PXG_PHERF_AGENT_PCT
+  var="PX_$(pxg_role "$role" key)_MEM_MIB" && base=${!var}
+  mem="$(pxg_mem_of "$role")"
   [ "$role" != pherf-controller ] || pct=$PXG_PHERF_CONTROLLER_PCT
   PXG_TSV="$PXG_TSV$(px_tsv_row "$role-$index" "$role" "$index" pherf on-demand "$mem" \
-    "$((mem * pct / 100))" 0 17)$PX_NL"
+    "$((base * pct / 100))" 0 17)$PX_NL"
   PXG_SERVICES=$((PXG_SERVICES + 1))
   PXG_MEM_TOTAL=$((PXG_MEM_TOTAL + mem))
   PXG_MEM_PHERF=$((PXG_MEM_PHERF + mem))
+}
+
+# The percentage has two decimal places on a traced agent, because the traced limit is not a round
+# multiple of the untraced limit. The heap of the untraced limit stays the same to within one MiB.
+## @description  Gives the MaxRAMPercentage of a pherf agent, which keeps the untraced heap.
+## @return       Writes the percentage to stdout and exits 0.
+pxg_tier_agent_pct() {
+  local heap hundredths
+  if [ "$PXG_TRACE_TIER" != 1 ]; then
+    printf '%s\n' "$PXG_PHERF_AGENT_PCT"
+    return 0
+  fi
+  heap=$((PX_PHERF_AGENT_MEM_MIB * PXG_PHERF_AGENT_PCT / 100))
+  hundredths=$((heap * 10000 / $(pxg_mem_of pherf-agent)))
+  printf '%d.%02d\n' "$((hundredths / 100))" "$((hundredths % 100))"
+}
+
+# The agent flags are static, so a restart needs no new value. The flags leave out the sampler
+# ratio, the run id and the instance id. The wrapper of the image writes those three into the
+# configuration file, which the agent of each JVM reads when the JVM starts. A system property
+# would override the file, so the flags never set them. The export settings match those of the
+# server agents.
+## @description  Emits the JVM flags of a traced pherf agent on one line.
+## @return       Writes the flags to stdout and exits 0.
+pxg_tier_trace_opts() {
+  local layer=$PXG_PHERF_TRACE_LAYER port
+  port="$(pxg_port traceserver ingest 0)"
+  set -- "-javaagent:$layer/opentelemetry-javaagent.jar" \
+    "-Dotel.javaagent.extensions=$layer/phoenix-tracing-sampler.jar" \
+    "-Dotel.javaagent.configuration-file=$PXG_PHERF_TRACE_RUN/current/agent.properties" \
+    -Dotel.traces.sampler=phoenix -Dotel.service.name=pherf-agent \
+    -Dotel.traces.exporter=otlp -Dotel.metrics.exporter=none -Dotel.logs.exporter=none \
+    -Dotel.exporter.otlp.protocol=http/protobuf \
+    "-Dotel.exporter.otlp.traces.endpoint=http://traceserver-0:$port/v1/traces" \
+    -Dotel.instrumentation.common.default-enabled=false \
+    -Dotel.instrumentation.opentelemetry-api.enabled=true \
+    -Dotel.instrumentation.executors.enabled=true -Dotel.bsp.max.queue.size=65536 \
+    -Dotel.bsp.schedule.delay=1000 -Djava.net.preferIPv4Stack=true
+  printf '%s\n' "$*"
 }
 
 # Both backend generators assign each tier instance the same PHERF_* environment variables in an
@@ -260,8 +361,19 @@ pxg_tier_env() {
     return 0
   fi
   printf 'PHERF_CONTROLLER=http://%s:%s\n' "$2" "$PXG_PHERF_AGENT_PORT"
-  printf 'PHERF_JAVA_OPTS=-XX:MaxRAMPercentage=%s\n' "$PXG_PHERF_AGENT_PCT"
+  if [ "$PXG_TRACE_TIER" = 1 ]; then
+    printf 'PHERF_JAVA_OPTS=-XX:MaxRAMPercentage=%s %s\n' "$(pxg_tier_agent_pct)" \
+      "$(pxg_tier_trace_opts)"
+  else
+    printf 'PHERF_JAVA_OPTS=-XX:MaxRAMPercentage=%s\n' "$PXG_PHERF_AGENT_PCT"
+  fi
   printf 'PHERF_ZOOKEEPER=%s\n' "$PXG_QUORUM"
+  # The trace lines come last. The classpath puts the memory file system first, so its
+  # hbase-site.xml, which holds the statement text switch, comes before any other.
+  if [ "$PXG_TRACE_TIER" = 1 ]; then
+    printf 'PHERF_CLASSPATH=%s/conf:/opt/pherf/lib/*\n' "$PXG_PHERF_TRACE_RUN"
+    printf 'PX_TRACE_STATEMENT_TEXT=%s\n' "$PX_TRACE_STATEMENT_TEXT"
+  fi
 }
 
 ## @description  Determines whether the given role supports scaling across multiple instances.
@@ -387,6 +499,73 @@ pxg_staged() {
       px_die "$PX_EXIT_USAGE" "the staging record $record holds no release for $name"
     fi
   done
+}
+
+# A scale of a recorded cluster keeps the trace decision of its bring-up. Only the cluster record
+# tells a scale from a fresh render with --scale, because px-cluster passes its own settings to the
+# generator in the environment.
+## @description  Reads the trace decision of the bring-up from the cluster record for --scale.
+## @return       Writes skip for a skipped PX_TRACE=1, traced for a traced cluster, or nothing for
+##               a fresh decision. Exits 0.
+pxg_trace_kept() {
+  local line
+  local -a values=()
+  [ -n "${PXG_SCALES[*]:-}" ] && [ "$PXG_NO_RECORD" = 0 ] || return 0
+  [ -n "${PX_CONFIG_RECORD:-}" ] && [ -f "$PX_CONFIG_RECORD" ] || return 0
+  while IFS= read -r line; do
+    values+=("$line")
+  done <<EOF
+$(px_config_peek "$PX_CONFIG_RECORD" PX_TRACE PX_TRACE_SKIP)
+EOF
+  [ "${values[0]:-}" = 1 ] || return 0
+  if [ -n "${values[1]:-}" ]; then
+    printf 'skip\n'
+  else
+    printf 'traced\n'
+  fi
+}
+
+# A traced render needs the version of the staged trace agent. An absent record proves nothing
+# about the image, so the render is then untraced. A record without an agent version, or with the
+# version none, also gives an untraced render. A cluster with the tier needs the same agent version
+# in the pherf image, and a pherf image without it also gives an untraced render. An untraced
+# decision renders the PX_TRACE=0 cluster. A scale of a skipped cluster stays untraced and does not
+# read the staging record again. A traced cluster cannot scale to an untraced render, because its
+# running roles have the agent.
+## @description  Decides whether a PX_TRACE=1 render is traced, from the trace_agent row of the
+##               staging record of PX_IMAGE_TAG, and sets PXG_TRACE and PXG_TRACE_AGENT.
+## @return       Exits 0, or exits 2 for an agent version outside the grammar or a lost trace agent.
+pxg_staged_trace() {
+  local kept record value where
+  PXG_TRACE=0 PXG_TRACE_AGENT="" PXG_TRACE_TIER=0
+  kept="$(pxg_trace_kept)"
+  [ "$kept" != skip ] || return 0
+  record="$(px_image_stage_record "$PX_IMAGE_TAG" 2>/dev/null)" || record=""
+  value="$(px_image_stage_value "$PX_IMAGE_TAG" trace_agent)"
+  case "$value" in
+  '' | none)
+    if [ "$kept" = traced ]; then
+      where="the image $PX_IMAGE_TAG has no staging record"
+      [ -z "$record" ] || [ ! -f "$record" ] ||
+        where="the staging record $record holds no trace agent"
+      px_die "$PX_EXIT_USAGE" "cluster ${PX_CLUSTER_ID:-default} is traced, and $where: stage" \
+        "$PX_IMAGE_TAG again with PX_TRACE=1, or bring the cluster up again"
+    fi
+    return 0
+    ;;
+  esac
+  if ! [[ $value =~ $PXG_VERSION_RE ]]; then
+    px_die "$PX_EXIT_USAGE" "the staging record $record holds the trace agent '$value'," \
+      "which is not a version: stage the image again"
+  fi
+  if [ "$PX_PHERF" = 1 ] && ! px_trace_pherf_ok "$value"; then
+    [ "$kept" != traced ] || px_die "$PX_EXIT_USAGE" "cluster ${PX_CLUSTER_ID:-default} is" \
+      "traced, and the pherf image ${PX_PHERF_IMAGE_TAG:-} holds no trace agent $value: stage" \
+      "it again with PX_TRACE=1, or bring the cluster up again"
+    return 0
+  fi
+  PXG_TRACE=1 PXG_TRACE_AGENT=$value
+  [ "$PX_PHERF" != 1 ] || PXG_TRACE_TIER=1
 }
 
 ## @description  Validates that a scaled role's instance count lies between 1 and 9 inclusive and
@@ -548,8 +727,9 @@ pxg_hundredths() {
 }
 
 # The harness has no default host sizing, so each render needs one host file from the operator.
-# The check covers the roles that the render needs. A partial sizing fails in the same way and
-# names the values that it does not set.
+# The check covers the roles that the render needs. A trace request also needs the sizing of the
+# trace server, even when the render is untraced. A partial sizing fails in the same way and names
+# the values that it does not set.
 ## @description  Stops the render unless a stage sets the host sizing of every rendered role.
 ## @return       Exits 0 when the sizing is complete, or exits 2 when it is absent or partial.
 pxg_check_host_sizing() {
@@ -557,6 +737,7 @@ pxg_check_host_sizing() {
   if [ "${PX_PHERF_TARGET:-harness}" = harness ]; then
     keys="ZK NN DN MASTER RS CLIENT TOOLING SETUP"
     [ "${PX_SNN:-0}" != 1 ] || keys="$keys SNN"
+    [ "${PX_TRACE:-0}" != 1 ] || keys="$keys TRACESERVER"
     if [ "${PX_YARN:-0}" = 1 ]; then
       keys="$keys RM NM JHS"
       names="PX_NM_RESOURCE_MIB PX_YARN_MAX_ALLOC_MIB PX_MR_TASK_MIB"
@@ -609,11 +790,21 @@ pxg_configure() {
       "letters, digits, underscore and hyphen, starting with a letter or a digit"
   fi
   pxg_check_host_sizing
-  pxg_require PX_PHERF PX_PHERF_TARGET PX_JVM_DEBUG PX_PHOENIX_HBASE_PROFILE \
+  pxg_require PX_PHERF PX_PHERF_TARGET PX_TRACE PX_JVM_DEBUG PX_PHOENIX_HBASE_PROFILE \
     PX_DIST_HBASE_VERSION PX_LABEL_PREFIX
   pxg_check_switch PX_PHERF
+  pxg_check_switch PX_TRACE
   pxg_check_switch PX_JVM_DEBUG
-  PXG_RENDERED=""
+  PXG_RENDERED="" PXG_TRACE=0 PXG_TRACE_AGENT="" PXG_TRACE_TIER=0
+  PXG_TRACE_STORE=cluster PXG_TRACE_URL="" PXG_TRACE_STORE_CONF="" PXG_TRACE_SITE=0
+  if [ "${PX_TRACE:-}" = 1 ]; then
+    pxg_configure_trace
+  else
+    for name in PX_TRACE_STORE_URL PX_TRACE_STORE_CONF; do
+      [ -z "${!name:-}" ] || px_die "$PX_EXIT_USAGE" "$(px_setting_label "$name") has no" \
+        "effect with PX_TRACE=0: set PX_TRACE=1, or drop it"
+    done
+  fi
   case "$PX_PHERF_TARGET" in
   harness) pxg_configure_harness ;;
   external)
@@ -634,6 +825,125 @@ pxg_configure() {
   if [ "$PX_PHERF" = 1 ]; then
     pxg_configure_tier
   fi
+}
+
+# The trace switches take effect only on a trace request, so a PX_TRACE=0 render reads none of them.
+# The servers of an external cluster do not export to the trace server of the harness, so a trace
+# request refuses the external target. The store checks come before the trace decision, so a bad
+# store setting fails also on a tree without the trace server. The generator cannot tell the origin
+# of the store URL, so it admits either separator and converts each escaped colon that remains.
+## @description  Validates the cluster switches of a PX_TRACE=1 request and sets the store state.
+## @return       Exits 0 when valid, or exits 2 on an unset or invalid value.
+pxg_configure_trace() {
+  pxg_require PX_TRACE_UI PX_TRACE_STATEMENT_TEXT PX_TRACE_AGENT_MIB
+  pxg_check_switch PX_TRACE_UI
+  pxg_check_switch PX_TRACE_STATEMENT_TEXT
+  pxg_check_mib PX_TRACE_AGENT_MIB
+  if [ "$PX_PHERF_TARGET" = external ]; then
+    px_die "$PX_EXIT_USAGE" "PX_TRACE=1 needs the harness target: the servers of an external" \
+      "cluster do not send spans to the trace server. Set PX_TRACE=0 for PX_PHERF_TARGET=external"
+  fi
+  if [ -n "${PX_TRACE_STORE_URL:-}" ]; then
+    PXG_TRACE_URL="$(px_trace_store_url "$PX_TRACE_STORE_URL" any)" || exit $?
+    PXG_TRACE_STORE=external
+  fi
+  pxg_trace_store_dir
+  PXG_TRACE_SITE="$(pxg_trace_store_site)"
+}
+
+# A Kubernetes Secret holds at most 1 MiB. The store directory obeys that limit on every backend.
+PXG_TRACE_STORE_MAX_BYTES=1048576
+# The store directory appears read only at this path of the trace server container on every
+# backend. The site files of the operator name their key files under it.
+# shellcheck disable=SC2034 # The generator of each backend reads the mount path.
+PXG_TRACE_STORE_MOUNT=/var/lib/px/trace-store
+
+# The store directory holds the site files of a secured store, and only the trace server mounts it.
+# The checks keep the store material outside the working tree, and they keep the directory valid as
+# one Kubernetes Secret. A link or a subdirectory does not resolve inside the container. No message
+# holds the path or a value of a file.
+## @description  Checks the store directory of PX_TRACE_STORE_CONF and sets PXG_TRACE_STORE_CONF to
+##               its resolved path, or leaves it empty when the switch is unset.
+## @return       Exits 0, or exits 2 at the first failed check.
+pxg_trace_store_dir() {
+  local label dir entry name size total=0 hits hit
+  label="$(px_setting_label PX_TRACE_STORE_CONF)"
+  [ -n "${PX_TRACE_STORE_CONF:-}" ] || return 0
+  [ -n "${PX_TRACE_STORE_URL:-}" ] ||
+    px_die "$PX_EXIT_USAGE" "$label needs PX_TRACE_STORE_URL, the URL of the external store"
+  [[ $PX_TRACE_STORE_CONF =~ $PXG_PATH_RE ]] || px_die "$PX_EXIT_USAGE" "$label must be an" \
+    "absolute path of letters, digits, spaces and . _ / + @ - only"
+  [ -d "$PX_TRACE_STORE_CONF" ] || px_die "$PX_EXIT_USAGE" "$label names no directory"
+  dir="$(px_realpath "$PX_TRACE_STORE_CONF")" ||
+    px_die "$PX_EXIT_USAGE" "$label names a directory that does not resolve"
+  [[ $dir =~ $PXG_PATH_RE ]] || px_die "$PX_EXIT_USAGE" "$label resolves to a path with a" \
+    "character outside letters, digits, spaces and . _ / + @ -"
+  if [ -n "$PX_TREE_ROOT" ] && px_path_within "$dir" "$PX_TREE_ROOT"; then
+    px_die "$PX_EXIT_USAGE" "$label names a directory inside the working tree: store material" \
+      "stays outside the repository"
+  fi
+  [ -e "$dir/hbase-site.xml" ] || [ -L "$dir/hbase-site.xml" ] ||
+    px_die "$PX_EXIT_USAGE" "$label holds no hbase-site.xml"
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name=${entry##*/}
+    [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || px_die "$PX_EXIT_USAGE" "$label holds a file name with" \
+      "a character outside letters, digits and . _ -, which a Secret key cannot hold"
+    if [ -L "$entry" ] || [ ! -f "$entry" ] || [ ! -r "$entry" ]; then
+      px_die "$PX_EXIT_USAGE" "$label holds $name, which is not a readable regular file: a link" \
+        "or a subdirectory does not resolve inside the container"
+    fi
+    size="$(wc -c <"$entry")" || px_die "$PX_EXIT_USAGE" "$label holds $name, which is unreadable"
+    total=$((total + size))
+  done
+  [ "$total" -le "$PXG_TRACE_STORE_MAX_BYTES" ] || px_die "$PX_EXIT_USAGE" "$label holds more" \
+    "than 1 MiB, which one Kubernetes Secret cannot hold"
+  for name in hbase-site.xml core-site.xml; do
+    [ -f "$dir/$name" ] || continue
+    hits="$(pxg_trace_store_refused "$dir/$name")" ||
+      px_die "$PX_EXIT_USAGE" "$label: the name check of $name fails"
+    [ -n "$hits" ] || continue
+    while IFS= read -r hit; do
+      px_error "$label: $name names $hit, which the harness owns or a store file must not set"
+    done <<EOF
+$hits
+EOF
+    px_die "$PX_EXIT_USAGE" "$label: $name names keys that a store file must not set"
+  done
+  PXG_TRACE_STORE_CONF=$dir
+}
+
+# The image library holds the one list of the keys that the harness owns. The entry point runs the
+# same check on the store mount. A subshell keeps the image functions out of the generator.
+## @description  Lists the property names of a store site file (path) that the name check refuses.
+## @return       Writes one name per line to stdout and exits 0, or exits 1 when the image library
+##               does not load.
+pxg_trace_store_refused() {
+  (
+    # shellcheck source=SCRIPTDIR/../docker/image/lib/image.sh
+    . "$PX_HOME/docker/image/lib/image.sh" && img_trace_store_refused "$1"
+  )
+}
+
+# The site flag is 1 when operator site files configure the store connection. On Compose and on
+# k3d a store directory gives them.
+## @description  Tells whether operator site files configure the store connection of the render.
+## @return       Writes 1 or 0 to stdout and exits 0.
+pxg_trace_store_site() {
+  if [ -n "$PXG_TRACE_STORE_CONF" ]; then
+    printf '1\n'
+  else
+    printf '0\n'
+  fi
+}
+
+# Only the trace server reads the store URL, so no other role gets it. Both generators write these
+# lines into the environment of the role.
+## @description  Emits the store environment of a role (role) as NAME=VALUE lines.
+## @return       Writes the lines to stdout and exits 0.
+pxg_trace_env() {
+  [ "$1" = traceserver ] && [ "$PXG_TRACE_STORE" = external ] || return 0
+  printf 'PX_TRACE_STORE_URL=%s\n' "$PXG_TRACE_URL"
 }
 
 ## @description  Validates the Distributed Pherf tier configuration, resolves PXG_QUORUM, and
@@ -696,13 +1006,17 @@ pxg_configure_harness() {
   for role in $PXG_SCALED; do
     [ "$role" = pherf-agent ] || pxg_check_count "$role"
   done
+  if [ "$PX_TRACE" = 1 ]; then
+    pxg_staged_trace
+  fi
 
   # Each role is included in the render unless its feature switch is disabled. Enabling the YARN
   # switch includes the YARN tier in the rendered deployment artifacts but does not start it at
-  # provisioning time.
+  # provisioning time. The trace server renders only when the trace decision is traced.
   for role in $PXG_ROLES; do
     case "$role" in
     secondarynamenode) [ "$PX_SNN" = 1 ] || continue ;;
+    traceserver) [ "$PXG_TRACE" = 1 ] || continue ;;
     resourcemanager | nodemanager | jobhistory) [ "$PX_YARN" = 1 ] || continue ;;
     pherf-*) continue ;;
     esac
@@ -783,6 +1097,24 @@ PX_GROUP_PHERF_MEM_MIB=$PXG_MEM_PHERF
 EOF
 }
 
+# The store kind and the site flag tell the reader where the trace tables live, and the record never
+# holds a store address. The statement text mode and the UI mode take effect only on a traced
+# render, so the record holds them only there.
+## @description  Emits the topology record entries of a traced render, or outputs nothing when the
+##               render is untraced.
+## @return       Writes the lines of the record to stdout and exits 0.
+pxg_trace_lines() {
+  [ "$PXG_TRACE" = 1 ] || return 0
+  cat <<EOF
+PX_TRACE=1
+PX_TRACE_STORE=$PXG_TRACE_STORE
+PX_TRACE_STORE_SITE=$PXG_TRACE_SITE
+PX_TRACE_UI=$PX_TRACE_UI
+PX_TRACE_STATEMENT_TEXT=$PX_TRACE_STATEMENT_TEXT
+PX_TRACE_AGENT_VERSION=$PXG_TRACE_AGENT
+EOF
+}
+
 ## @description  Generates the topology record for a standalone Distributed Pherf tier deployment,
 ##               recording the run metadata, the Pherf image version set, and the tier parameters.
 ## @return       Writes the complete topology.env text to stdout and exits 0.
@@ -815,7 +1147,7 @@ EOF
 ##               service and archived with the run bundle.
 ## @return       Writes the complete topology.env text to stdout and exits 0.
 pxg_topology_text() {
-  local groups="" yarn_lines="" tier_lines
+  local groups="" yarn_lines="" tier_lines trace_lines keys=""
   if [ "$PX_PHERF_TARGET" = external ]; then
     pxg_topology_external_text
     return 0
@@ -838,6 +1170,13 @@ PX_GROUP_YARN_MEM_MIB=$PXG_MEM_YARN
   if [ -n "$tier_lines" ]; then
     tier_lines="$tier_lines$PX_NL"
     groups="${groups:+$groups }pherf"
+  fi
+  # An untraced render omits the trace lines and the sizing of the trace server, so its record
+  # stays the same as before tracing existed.
+  trace_lines="$(pxg_trace_lines)"
+  if [ -n "$trace_lines" ]; then
+    trace_lines="$trace_lines$PX_NL"
+    keys=TRACESERVER
   fi
   cat <<EOF
 $PXG_MARKER
@@ -862,7 +1201,7 @@ $PXG_MARKER
 # digest of sizing.tsv, the sizing record.
 PX_CLUSTER_ID=$PX_CLUSTER_ID
 PX_RUN_CLASS=$PX_RUN_CLASS
-PX_SIZING_OVERRIDES=$(px_sizing_overrides)
+PX_SIZING_OVERRIDES=$(px_sizing_overrides ${keys:+"$keys"})
 PX_SIZING_DIGEST=$PXG_SIZING_DIGEST
 PX_IMAGE_TAG=$PX_IMAGE_TAG
 PX_BIND_HOST=$PXG_BIND_HOST
@@ -881,7 +1220,7 @@ PX_HDFS_REPLICATION=$PXG_REPLICATION
 PX_HDFS_REPLICATION_REQUESTED=$PX_HDFS_REPLICATION
 PX_HBASE_BLOCKCACHE_SIZE=$PX_HBASE_BLOCKCACHE_SIZE
 PX_HBASE_MEMSTORE_SIZE=$PX_HBASE_MEMSTORE_SIZE
-${yarn_lines}${tier_lines}PX_GROUPS=$groups
+${trace_lines}${yarn_lines}${tier_lines}PX_GROUPS=$groups
 PX_TOPOLOGY_SERVICE_COUNT=$PXG_SERVICES
 PX_TOPOLOGY_MEM_MIB=$PXG_MEM_TOTAL
 PX_TOPOLOGY_MEM_EAGER_MIB=$PXG_MEM_EAGER
@@ -907,7 +1246,7 @@ pxg_sizing_text() {
     host=${PX_SIZING_BASELINE:-none} && px_tsv_row host "${host%% *}"
     for role in $PXG_RENDERED; do
       key="$(pxg_role "$role" key)"
-      var="PX_${key}_MEM_MIB" && mem=${!var}
+      mem="$(pxg_mem_of "$role")"
       heap=- direct=-
       if [ "$(pxg_role_group "$role")" != pherf ]; then
         var="PX_${key}_HEAP_MIB" && heap=${!var}
@@ -924,6 +1263,13 @@ pxg_sizing_text() {
       px_tsv_row hbase_memstore_size "$PX_HBASE_MEMSTORE_SIZE"
       [ "$PX_YARN" != 1 ] || px_tsv_row yarn "$PX_NM_RESOURCE_MIB" "$PX_NM_VCORES" \
         "$PX_YARN_MIN_ALLOC_MIB" "$PX_YARN_MAX_ALLOC_MIB" "$PX_MR_AM_MIB" "$PX_MR_TASK_MIB"
+      # The trace row names the traced JVMs and the store kind, so each placement of the store has
+      # its own digest. It holds no version, as the rest of the sizing record holds none.
+      if [ "$PXG_TRACE_TIER" = 1 ]; then
+        px_tsv_row trace on servers+fleet "$PXG_TRACE_STORE"
+      elif [ "$PXG_TRACE" = 1 ]; then
+        px_tsv_row trace on servers "$PXG_TRACE_STORE"
+      fi
     fi
   } | LC_ALL=C sort
 }

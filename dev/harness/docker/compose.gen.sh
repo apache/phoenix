@@ -28,7 +28,8 @@
 #   4. Centralized port allocation: ports.generated.env defines every port number as the family
 #      base plus a fixed step multiplied by the zero-based instance index. The backend and every
 #      service read their ports from this file, and compose.yaml publishes those ports only on
-#      127.0.0.1.
+#      127.0.0.1. The one exception is the UI port of the trace server under PX_TRACE_UI=0. That
+#      port stays in the port map but inside its container.
 #   5. Atomic output under $PX_OUT: writes under $PX_OUT (default $PX_OUT/deploy/<cluster>) via a
 #      sibling staging directory so a failure leaves any existing deployment intact.
 #
@@ -42,6 +43,11 @@
 # ZooKeeper service. When PX_PHERF_TARGET=external, the rendered deployment contains the tier
 # alone, and the agents read the target ZooKeeper quorum only from PX_PHERF_ZOOKEEPER; no
 # other source supplies a quorum.
+#
+# A traced render (PX_TRACE=1 on an image with the trace layer) adds the trace server as the eager
+# singleton traceserver-0. The deployment publishes its ingest port, and its UI port only when
+# PX_TRACE_UI=1. The container limits of the traced JVMs include the memory of the trace agent, so
+# the memory totals and the host preflight count it.
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=SCRIPTDIR/../lib/common.sh
@@ -93,6 +99,7 @@ PXG_YAML=""
 PXG_VOLUMES=""
 PXG_PORTS=""
 PXG_PUBLISHED=""
+PXG_UNPUBLISHED=""
 PXG_STATE_HOST=""
 PXG_HEARTBEAT=""
 
@@ -141,9 +148,20 @@ pxg_y() {
   PXG_YAML="$PXG_YAML$1$PX_NL"
 }
 
-# Debug ports are emitted into the port map only when PX_JVM_DEBUG=1.
-## @description  Appends the port assignments for a service instance (role, index) to the port map
-##               and records the resulting port list in PXG_PUBLISHED.
+# The UI of the trace server has no authentication. With PX_TRACE_UI=0 it binds the loopback
+# address inside its container, so the deployment does not publish its port. The port stays in the
+# port map, because the probes and the tools inside the container read it there.
+## @description  Tests whether the deployment publishes a port family (role, family) on the host.
+## @return       Exits 0 when the deployment publishes the family, or 1 when it does not.
+pxg_publishes() {
+  [ "$1 $2" = "traceserver http" ] || return 0
+  [ "$PX_TRACE_UI" = 1 ]
+}
+
+# Debug ports are emitted into the port map only when PX_JVM_DEBUG=1. A port that stays inside its
+# container goes into PXG_UNPUBLISHED by its variable name.
+## @description  Appends the ports of a service instance (role, index) to the port map. Records
+##               each published port in PXG_PUBLISHED and each other name in PXG_UNPUBLISHED.
 ## @return       Exits 0.
 pxg_render_ports() {
   local role=$1 index=$2 suffix="" family base step var port
@@ -155,7 +173,11 @@ pxg_render_ports() {
     var="$(sb_port_var "$role" "${family%%:*}" "$suffix")"
     port=$((${base%%:*} + step * index))
     PXG_PORTS="$PXG_PORTS$var=$port$PX_NL"
-    PXG_PUBLISHED="$PXG_PUBLISHED $port"
+    if pxg_publishes "$role" "${family%%:*}"; then
+      PXG_PUBLISHED="$PXG_PUBLISHED $port"
+    else
+      PXG_UNPUBLISHED="$PXG_UNPUBLISHED $var"
+    fi
   done
 }
 
@@ -164,10 +186,10 @@ pxg_render_ports() {
 ## @return       Exits 0.
 pxg_render_service() {
   local role=$1 index=$2 key service mem heap direct jdk group
-  local prefix=$PX_LABEL_PREFIX var volume port opts
+  local prefix=$PX_LABEL_PREFIX var volume port opts line store=""
   key="$(pxg_role "$role" key)"
   service="$role-$index"
-  var="PX_${key}_MEM_MIB" && mem=${!var}
+  mem="$(pxg_mem_of "$role")"
   var="PX_${key}_HEAP_MIB" && heap=${!var}
   var="PX_${key}_DIRECT_MIB" && direct=${!var}
   var="PX_${key}_JDK" && jdk=${!var}
@@ -227,6 +249,11 @@ pxg_render_service() {
     pxg_y "      PX_MONITOR_STALE_S: \"$((3 * PX_MONITOR_INTERVAL_S))\""
   fi
   pxg_y "      PX_ROLE: \"$role\""
+  while IFS= read -r line; do
+    [ -z "$line" ] || pxg_y "      ${line%%=*}: \"${line#*=}\""
+  done <<EOF
+$(pxg_trace_env "$role")
+EOF
   # The one-shot setup service also defines a healthcheck so that it remains unready until the
   # bootstrap probe succeeds, ensuring the cluster readiness barrier waits for completion while any
   # probe failure surfaces as a non-zero exit status.
@@ -236,8 +263,9 @@ pxg_render_service() {
   pxg_y "      timeout: 15s"
   pxg_y "      retries: 3"
   pxg_y "      start_period: 900s"
-  # Every port assigned in the port map is published only on the host loopback address and mapped
-  # to the same port number inside the container.
+  # The deployment publishes each port of the port map on the host loopback address, with the same
+  # number inside the container. The UI port of the trace server under PX_TRACE_UI=0 is the one
+  # exception.
   pxg_render_ports "$role" "$index"
   if [ -n "$PXG_PUBLISHED" ]; then
     pxg_y "    ports:"
@@ -245,7 +273,11 @@ pxg_render_service() {
       pxg_y "      - \"$PXG_PUBLISH_HOST:$port:$port\""
     done
   fi
-  if [ -n "$volume" ] || [ -n "$PXG_OVERLAY_HOST" ]; then
+  # Only the trace server mounts the store directory, so no other role sees the store material.
+  if [ "$role" = traceserver ]; then
+    store=$PXG_TRACE_STORE_CONF
+  fi
+  if [ -n "$volume" ] || [ -n "$PXG_OVERLAY_HOST" ] || [ -n "$store" ]; then
     pxg_y "    volumes:"
   fi
   if [ -n "$volume" ]; then
@@ -256,6 +288,9 @@ pxg_render_service() {
   fi
   if [ -n "$PXG_OVERLAY_HOST" ]; then
     pxg_y "      - \"$PXG_OVERLAY_HOST:$PXG_OVERLAY_MOUNT:ro\""
+  fi
+  if [ -n "$store" ]; then
+    pxg_y "      - \"$store:$PXG_TRACE_STORE_MOUNT:ro\""
   fi
   # Each persistent volume is declared only once, by the service instance that owns it.
   if [ "$volume" = "$service-data" ]; then
@@ -271,8 +306,8 @@ pxg_render_service() {
 ##               index), appends its service table row, and records its memory allocation.
 ## @return       Exits 0.
 pxg_render_tier_service() {
-  local role=$1 index=$2 service="$1-$2" prefix=$PX_LABEL_PREFIX var mem verb=agent port line
-  var="PX_$(pxg_role "$role" key)_MEM_MIB" && mem=${!var}
+  local role=$1 index=$2 service="$1-$2" prefix=$PX_LABEL_PREFIX mem verb=agent port line
+  mem="$(pxg_mem_of "$role")"
   [ "$role" != pherf-controller ] || verb=controller
   pxg_y "  $service:"
   pxg_y "    image: \"$PX_PHERF_IMAGE_TAG\""
@@ -319,6 +354,12 @@ EOF
     PXG_VOLUMES="$PXG_VOLUMES    labels:$PX_NL"
     PXG_VOLUMES="$PXG_VOLUMES      $prefix.cluster: \"$PX_CLUSTER_ID\"$PX_NL"
   fi
+  # A traced pherf agent has no other mount. The memory file system holds the ratio file and the
+  # client configuration, so a restart of the container clears both.
+  if [ "$role" = pherf-agent ] && [ "$PXG_TRACE_TIER" = 1 ]; then
+    pxg_y "    tmpfs:"
+    pxg_y "      - $PXG_PHERF_TRACE_RUN:size=${PXG_PHERF_TRACE_SIZE_MIB}m,mode=1777"
+  fi
   pxg_tier_row "$role" "$index"
 }
 
@@ -328,7 +369,8 @@ EOF
 ## @return       Populates the render accumulators and exits 0.
 pxg_build() {
   local role count index group
-  PXG_YAML="" PXG_VOLUMES="" PXG_PORTS="" PXG_TSV="" PXG_YARN_ROLES="" PXG_PHERF_ROLES=""
+  PXG_YAML="" PXG_VOLUMES="" PXG_PORTS="" PXG_UNPUBLISHED="" PXG_TSV="" PXG_YARN_ROLES=""
+  PXG_PHERF_ROLES=""
   PXG_SERVICES=0 PXG_MEM_TOTAL=0 PXG_MEM_EAGER=0 PXG_MEM_YARN=0 PXG_MEM_PHERF=0
   for role in $PXG_RENDERED; do
     count="$(pxg_role_count "$role")"
@@ -371,8 +413,17 @@ pxg_ports_text() {
   printf '%s\n' "$PXG_MARKER"
   printf '%s\n' "# The port map, stage 8 of the configuration loader. A port is the base of"
   printf '%s\n' "# its family plus a fixed step times the zero-based instance index. The"
-  printf '%s\n' "# deployment publishes every port of this file on $PXG_PUBLISH_HOST of the host,"
-  printf '%s\n' "# with the same number inside the container, and no other port."
+  # The header changes only when a port stays inside its container, so every other port map keeps
+  # the same bytes.
+  if [ -z "$PXG_UNPUBLISHED" ]; then
+    printf '%s\n' "# deployment publishes every port of this file on $PXG_PUBLISH_HOST of the host,"
+    printf '%s\n' "# with the same number inside the container, and no other port."
+  else
+    printf '%s\n' "# deployment publishes every port of this file on $PXG_PUBLISH_HOST of the host,"
+    printf '%s\n' "# with the same number inside the container, except the ports named below,"
+    printf '%s\n' "# and no other port. PX_TRACE_UI=0 keeps these ports inside the container:"
+    printf '%s\n' "#$PXG_UNPUBLISHED"
+  fi
   printf '%s' "$PXG_PORTS"
 }
 

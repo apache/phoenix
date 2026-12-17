@@ -28,14 +28,23 @@
 #   4. A failed rendering pass writes no destination files: every output file is staged in a
 #      temporary directory first and moved into place only after all templates render cleanly.
 #
-# Configuration overlays are applied through --overlay DIR, which renders every DIR/*.tmpl
-# template after the base template set under the same validation rules. When an overlay targets a
-# Hadoop XML configuration file (NAME.xml), its rendered output merges into the base file of the
-# same name: each <property> element either replaces the base property with a matching <name> or is
-# inserted before </configuration>, leaving other base properties intact. Any non-XML overlay
-# output replaces the base file of the same name, and an overlay with no matching base file adds a
-# new file. Plug-in configuration overlays (see docs/PLUGINS.md, section "conf-overlay") merge
-# through this flag, and the container entrypoint passes PX_CONF_OVERLAY_DIR whenever it is set.
+# Configuration overlays are applied through --overlay DIR, which renders every DIR/*.tmpl template
+# after the base template set under the same validation rules. The flag is repeatable. The overlay
+# directories apply in the order of the command line, so a later directory wins over an earlier one
+# for each property name. When an overlay targets a Hadoop XML configuration file (NAME.xml), its
+# rendered output merges into the base file of the same name. Each <property> element replaces the
+# base property with a matching <name>, or the renderer inserts it before </configuration>. Other
+# base properties stay. Any non-XML overlay output replaces the base file of the same name, and an
+# overlay with no matching base file adds a new file. Plug-in configuration overlays (see
+# docs/PLUGINS.md, section "conf-overlay") merge through this flag, and the container entrypoint
+# passes PX_CONF_OVERLAY_DIR last whenever it is set.
+#
+# A file from outside the image joins the configuration through --include PATH. After every
+# overlay, the renderer adds one XInclude element for PATH before </configuration> of the rendered
+# file with the same base name. The renderer never reads PATH. Hadoop parses the included file in
+# place when it loads the configuration, so its properties override every earlier property that is
+# not final. A missing file fails that parse, so the configuration fails closed. The flag is
+# repeatable.
 
 IMG_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=SCRIPTDIR/lib/image.sh
@@ -44,9 +53,10 @@ IMG_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 set -euo pipefail
 
 RENDER_OUT=""
-RENDER_OVERLAY=""
+RENDER_OVERLAY_DIRS=()
 RENDER_TEMPLATES=()
 RENDER_OVERLAYS=()
+RENDER_INCLUDES=()
 RENDER_TMP=""
 # These globals hold the expanded text produced by render_line or the diagnostic reason if the
 # line was rejected.
@@ -56,11 +66,15 @@ RENDER_ERR=""
 # it consistently across every Bash release since 3.2.
 RENDER_OPEN="\${"
 
+# The grammar of an include path. The path goes into an XML attribute, so it holds no quote, no
+# ampersand and no angle bracket.
+RENDER_INCLUDE_RE='^/[A-Za-z0-9._/-]+\.xml$'
+
 ## @description  Prints the command-line usage and help documentation for the renderer.
 ## @return       Writes the help text to standard output and exits with status 0.
 usage() {
   cat <<'EOF'
-Usage: render.sh -o DIR [--overlay DIR] TEMPLATE...
+Usage: render.sh -o DIR [--overlay DIR]... [--include PATH]... TEMPLATE...
 
 Renders each TEMPLATE (a NAME.tmpl file) into DIR/NAME. A placeholder is
 ${PX_NAME}; an unset or empty variable, a placeholder outside the PX_*
@@ -69,9 +83,14 @@ is written.
 
 Options:
   -o, --output DIR   the directory that receives the rendered files
-  --overlay DIR      render DIR/*.tmpl last; a NAME.xml merges its properties
-                     into the base file, another file of the same name
-                     replaces the base file
+  --overlay DIR      render DIR/*.tmpl after the templates. A NAME.xml merges
+                     its properties into the base file, and another file of
+                     the same name replaces the base file. Repeat the option
+                     to apply more directories in order
+  --include PATH     after the overlays, add an XInclude element for the
+                     absolute PATH of a NAME.xml file to the rendered NAME.xml.
+                     The renderer never reads PATH. Repeat the option to
+                     include more files
   -h, --help         show this text
 
 Exit codes: 0 rendered, 1 a file could not be written, 2 usage, an unset
@@ -148,24 +167,49 @@ render_merge() {
   local base=$1 overlay=$2 status=0
   # Each property block spans from the line opening <property> to the line closing </property>, so
   # both single-line and multi-line property definitions are captured.
+  # Text inside an XML comment is not a property. The merge tests a copy of each line without its
+  # comment text, and an open comment continues on the next lines. The name check of the entry
+  # point reads names with the same rule, so a name that the check ignores never replaces a
+  # property. The merged overlay blocks keep no comment text, so the output never holds a part of
+  # an overlay comment.
   awk '
     function block_name(text) {
       if (match(text, /<name>[^<]*<\/name>/)) return substr(text, RSTART + 6, RLENGTH - 13)
       return ""
     }
-    { line = $0 }
-    !inb && index(line, "<property>") { inb = 1; text = "" }
+    function strip(text,    out, at) {
+      out = ""
+      while (text != "") {
+        if (incom) {
+          at = index(text, "-->")
+          if (!at) return out
+          text = substr(text, at + 3)
+          incom = 0
+        } else {
+          at = index(text, "<!--")
+          if (!at) return out text
+          out = out substr(text, 1, at - 1)
+          text = substr(text, at + 4)
+          incom = 1
+        }
+      }
+      return out
+    }
+    FNR == 1 { incom = 0 }
+    { line = $0; probe = strip(line) }
+    !inb && index(probe, "<property>") { inb = 1; text = ""; names = "" }
     inb {
-      text = text line "\n"
-      if (!index(line, "</property>")) next
+      text = text (FILENAME == ARGV[1] ? probe : line) "\n"
+      names = names probe "\n"
+      if (!index(probe, "</property>")) next
       inb = 0
-      name = block_name(text)
+      name = block_name(names)
       if (FILENAME == ARGV[1]) { over[++n] = text; mine[name] = 1; next }
       if (!(name in mine)) printf "%s", text
       next
     }
     FILENAME == ARGV[1] { next }
-    index(line, "</configuration>") { for (i = 1; i <= n; i++) printf "%s", over[i]; done = 1 }
+    index(probe, "</configuration>") { for (i = 1; i <= n; i++) printf "%s", over[i]; done = 1 }
     { print line }
     END { if (!done) exit 2 }
   ' "$overlay" "$base" >"$base.merged" || status=$?
@@ -176,6 +220,31 @@ render_merge() {
     return "$IMG_EXIT_USAGE"
   fi
   mv -f "$base.merged" "$base" || return "$IMG_EXIT_FAIL"
+}
+
+## @description  Adds an XInclude element for a path (base, path) to the rendered XML file base,
+##               directly before the last </configuration> line.
+## @return       Returns 0 on success, 1 if writing fails, or 2 if the base lacks </configuration>.
+render_include() {
+  local base=$1 status=0
+  awk -v line="  <xi:include xmlns:xi=\"http://www.w3.org/2001/XInclude\" href=\"$2\"/>" '
+    { text[NR] = $0 }
+    index($0, "</configuration>") { last = NR }
+    END {
+      if (!last) exit 2
+      for (i = 1; i <= NR; i++) {
+        if (i == last) print line
+        print text[i]
+      }
+    }
+  ' "$base" >"$base.included" || status=$?
+  if [ "$status" != 0 ]; then
+    rm -f "$base.included"
+    [ "$status" = 2 ] || return "$IMG_EXIT_FAIL"
+    img_error "${base##*/} holds no </configuration>, so the include $2 cannot join it"
+    return "$IMG_EXIT_USAGE"
+  fi
+  mv -f "$base.included" "$base" || return "$IMG_EXIT_FAIL"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -191,7 +260,14 @@ while [ "$#" -gt 0 ]; do
     ;;
   --overlay)
     [ "$#" -ge 2 ] || img_die "$IMG_EXIT_USAGE" "$1 needs a directory"
-    RENDER_OVERLAY=$2
+    RENDER_OVERLAY_DIRS+=("$2")
+    shift
+    ;;
+  --include)
+    [ "$#" -ge 2 ] || img_die "$IMG_EXIT_USAGE" "$1 needs a path"
+    [[ $2 =~ $RENDER_INCLUDE_RE ]] || img_die "$IMG_EXIT_USAGE" "$1 needs the absolute path of" \
+      "a NAME.xml file, with letters, digits and . _ / - only"
+    RENDER_INCLUDES+=("$2")
     shift
     ;;
   -*) img_die "$IMG_EXIT_USAGE" "unknown option: $1" ;;
@@ -201,15 +277,14 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$RENDER_OUT" ] || img_die "$IMG_EXIT_USAGE" "name the output directory with -o"
-if [ -n "$RENDER_OVERLAY" ]; then
-  [ -d "$RENDER_OVERLAY" ] ||
-    img_die "$IMG_EXIT_USAGE" "the overlay directory $RENDER_OVERLAY does not exist"
-  for overlay in "$RENDER_OVERLAY"/*.tmpl; do
+for dir in ${RENDER_OVERLAY_DIRS[@]+"${RENDER_OVERLAY_DIRS[@]}"}; do
+  [ -d "$dir" ] || img_die "$IMG_EXIT_USAGE" "the overlay directory $dir does not exist"
+  for overlay in "$dir"/*.tmpl; do
     if [ -f "$overlay" ]; then
       RENDER_OVERLAYS+=("$overlay")
     fi
   done
-fi
+done
 [ "${#RENDER_TEMPLATES[@]}" -gt 0 ] || img_die "$IMG_EXIT_USAGE" "name one template or more"
 for template in "${RENDER_TEMPLATES[@]}" ${RENDER_OVERLAYS[@]+"${RENDER_OVERLAYS[@]}"}; do
   case "$template" in
@@ -227,7 +302,8 @@ RENDER_TMP="$(mktemp -d "${TMPDIR:-/tmp}/px-render.XXXXXX")" ||
 
 # Render all base templates first, then render each overlay template into an isolated staging
 # subdirectory before merging, replacing, or adding its output in the temporary directory so that
-# an overlay failure also leaves the destination directory untouched.
+# an overlay failure also leaves the destination directory untouched. The overlays apply one at a
+# time in the order of their directories, so two directories can hold the same file name.
 for template in "${RENDER_TEMPLATES[@]}"; do
   name=${template##*/}
   name=${name%.tmpl}
@@ -250,6 +326,12 @@ for template in ${RENDER_OVERLAYS[@]+"${RENDER_OVERLAYS[@]}"}; do
     img_die "$IMG_EXIT_FAIL" "cannot place the overlay output $name"
 done
 rm -rf "$RENDER_TMP/.overlay"
+for include in ${RENDER_INCLUDES[@]+"${RENDER_INCLUDES[@]}"}; do
+  name=${include##*/}
+  [ -f "$RENDER_TMP/$name" ] ||
+    img_die "$IMG_EXIT_USAGE" "the include $include has no rendered $name to join"
+  render_include "$RENDER_TMP/$name" "$include" || exit $?
+done
 
 mkdir -p "$RENDER_OUT" || img_die "$IMG_EXIT_FAIL" "cannot make $RENDER_OUT"
 for rendered in "$RENDER_TMP"/*; do

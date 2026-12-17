@@ -44,6 +44,9 @@
 #   hooks        Controls diagnostics and lifecycle hooks through PX_JVM_DEBUG, PX_JVM_OPTS_EXTRA,
 #                PX_CONF_OVERLAY_DIR, PX_BOOTSTRAP_SETUP_DIR, PX_MONITOR_HEARTBEATS,
 #                PX_MONITOR_STALE_S, PX_TIMEOUT_READY, PX_POLL_INTERVAL_S, and PX_VERBOSE.
+#   tracing      Configures the trace server, the server agents and the client statement text
+#                through PX_TRACE, PX_TRACE_UI, PX_TRACE_STORE, and PX_TRACE_STATEMENT_TEXT, which
+#                only a traced deployment sets.
 # The image scripts themselves derive and export the PX_RENDER_* variables, which hold synthesized
 # values that configuration templates require but no single raw input provides, such as the clamped
 # replication factor.
@@ -76,7 +79,7 @@ IMG_EXIT_NO_OBJECT=6
 # value of the container role label, and its uppercase form forms the role segment of PX_PORT_*
 # environment variable names.
 IMG_ROLES="zookeeper namenode secondarynamenode datanode resourcemanager nodemanager"
-IMG_ROLES="$IMG_ROLES jobhistory hbase-master regionserver client tooling setup"
+IMG_ROLES="$IMG_ROLES jobhistory hbase-master regionserver traceserver client tooling setup"
 
 # The maximum instance count allowed for any scaled role. This bound is determined by the allocated
 # debug port ranges and enforced across both orchestration backends.
@@ -105,6 +108,29 @@ IMG_RE_PX_NAME='^PX_[A-Z0-9_]+$'
 # losing state across a command substitution subshell.
 IMG_REASON=""
 IMG_BODY=""
+
+# The store check of the trace server runs this command. The entry point fills it with the init
+# command of the trace server before the start gate runs, and the check never prints it.
+IMG_TRACE_CHECK=()
+
+# The longest time, in seconds, that one attempt of the store check can run. The check also stops
+# an attempt at the gate deadline, so a store that does not answer never holds the gate.
+IMG_TRACE_CHECK_MAX_S=120
+
+# The read only mount of the store directory in the trace server container. The site files of the
+# operator name their key files under this path. IMG_TRACE_STORE_DIR names another directory for
+# the self test.
+IMG_TRACE_STORE_MOUNT=/var/lib/px/trace-store
+
+# The log line that the trace server writes when it starts to serve. The ready probe requires it.
+IMG_TRACE_READY_MARKER="The trace server started with the server id"
+
+# The trace server keys that the harness owns, without the prefix phoenix.traceserver. The name
+# check refuses them in an overlay, and the configuration fragment of the role marks them final.
+IMG_TRACE_OWNED="ingest.authentication ingest.bind.address http.bind.address"
+IMG_TRACE_OWNED="$IMG_TRACE_OWNED http.authentication http.ssl.enabled security.allow-insecure"
+IMG_TRACE_OWNED="$IMG_TRACE_OWNED security.require-secure-listeners retention.days server.id"
+IMG_TRACE_OWNED="$IMG_TRACE_OWNED server.service.names jdbc.url"
 
 # ---------------------------------------------------------------------------
 # Structured logging and diagnostic message emission produce role-prefixed output.
@@ -429,6 +455,7 @@ img_role_templates() {
   namenode | secondarynamenode | datanode) list=$hadoop ;;
   resourcemanager | nodemanager | jobhistory) list="$hadoop $yarn" ;;
   hbase-master | regionserver) list=$hbase ;;
+  traceserver) list="$hbase phoenix-client.properties" ;;
   client | tooling | setup)
     list="$hbase log4j.properties phoenix-client.properties"
     if img_is_true "${PX_YARN:-0}"; then
@@ -506,6 +533,9 @@ img_derive_for() {
     img_count PX_RS_COUNT >/dev/null || return "$IMG_EXIT_USAGE"
     img_derive_replication "$name" || return $?
     img_render_ports regionserver "$role" "$index" rpc http || return "$IMG_EXIT_USAGE"
+    if [ "$role" = traceserver ]; then
+      img_derive_trace || return $?
+    fi
     ;;
   yarn-site.xml | mapred-site.xml)
     img_render_ports nodemanager "$role" "$index" localizer rpc http shuffle ||
@@ -525,6 +555,32 @@ img_derive_for() {
     ;;
   esac
   return 0
+}
+
+# The configuration fragment of the trace server holds plain placeholders, because render.sh has no
+# conditionals. This function derives their values from the trace settings of the deployment. The
+# store URL is the converted PX_TRACE_STORE_URL, or else the client URL of the cluster under test.
+# The generator converts each escaped colon already, and this function converts any that remains,
+# so the rendered file never holds a backslash.
+## @description  Exports the PX_RENDER_TRACE_* variables that the trace server fragment uses.
+## @return       Returns exit code 0, or returns exit code 2 when PX_TRACE_UI is not 0 or 1, or
+##               when the port map holds no valid ZooKeeper client port.
+img_derive_trace() {
+  local port
+  case "${PX_TRACE_UI:-0}" in
+  1) export PX_RENDER_TRACE_UI_BIND=0.0.0.0 ;;
+  0) export PX_RENDER_TRACE_UI_BIND=127.0.0.1 ;;
+  *)
+    img_error "PX_TRACE_UI=${PX_TRACE_UI:-} is not 0 or 1"
+    return "$IMG_EXIT_USAGE"
+    ;;
+  esac
+  if [ -n "${PX_TRACE_STORE_URL:-}" ]; then
+    export PX_RENDER_TRACE_JDBC_URL="${PX_TRACE_STORE_URL//\\:/=}"
+  else
+    port="$(img_port zookeeper client)" || return "$IMG_EXIT_USAGE"
+    export PX_RENDER_TRACE_JDBC_URL="jdbc:phoenix:zookeeper-0:$port:/hbase"
+  fi
 }
 
 # Allocates four fifths of the YARN container memory budget to the Java heap so that off-heap JVM
@@ -553,6 +609,188 @@ img_marker() {
     return "$IMG_EXIT_USAGE"
   fi
   printf '%s\n' "$PX_CONF_DIR/.px-ready"
+}
+
+# ---------------------------------------------------------------------------
+# Trace server configuration rules and the settings of the server agents.
+# ---------------------------------------------------------------------------
+
+# The harness owns the listener posture, the store URL and the identity of the trace server. The
+# trace server also refuses to start when ingest has no authentication and a TLS, token or subject
+# key of ingest is set. One name check covers both sets of keys.
+## @description  Tests whether a trace server key (name without the prefix phoenix.traceserver.) is
+##               a key that a file from outside the harness must not set.
+## @return       Returns exit code 0 when the key is refused, or exit code 1 otherwise.
+img_trace_key_refused() {
+  local key
+  case "$1" in
+  ingest.ssl.* | ingest.tokens.file | ingest.tokens.reload.interval.ms | ingest.allowed.subjects)
+    return 0
+    ;;
+  esac
+  for key in $IMG_TRACE_OWNED; do
+    [ "$1" = "$key" ] && return 0
+  done
+  return 1
+}
+
+## @description  Prints the store directory of the trace server: the store mount, or the directory
+##               that IMG_TRACE_STORE_DIR names.
+## @return       Writes the path to stdout and returns exit code 0.
+img_trace_store_dir() { printf '%s\n' "${IMG_TRACE_STORE_DIR:-$IMG_TRACE_STORE_MOUNT}"; }
+
+# The operator files of the store directory may set every key outside the trace server check,
+# except the registry key. The bare form of the store URL takes its registry from that key, so the
+# refusal keeps the bare form a ZooKeeper form.
+## @description  Lists the property names of a store site file (path) that a store file must not
+##               set.
+## @return       Writes one name per line to stdout and returns exit code 0.
+img_trace_store_refused() {
+  local name
+  while IFS= read -r name; do
+    case "$name" in
+    hbase.client.registry.impl) printf '%s\n' "$name" ;;
+    phoenix.traceserver.*)
+      if img_trace_key_refused "${name#phoenix.traceserver.}"; then
+        printf '%s\n' "$name"
+      fi
+      ;;
+    esac
+  done <<EOF
+$(img_xml_names "$1")
+EOF
+  return 0
+}
+
+# The message names the key and the file, and never a value, because a store file holds secrets.
+## @description  Refuses each store site file (path...) that names a key that it must not set.
+## @return       Returns exit code 0 when no file names such a key, or reports each hit on stderr
+##               and returns exit code 2.
+img_trace_store_names() {
+  local file name status=0
+  for file in "$@"; do
+    [ -f "$file" ] || continue
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      img_error "$file names $name, which the harness owns or a store file must not set"
+      status=$IMG_EXIT_USAGE
+    done <<EOF
+$(img_trace_store_refused "$file")
+EOF
+  done
+  return "$status"
+}
+
+# The check reads only the <name> elements, outside XML comments, and its message names the key
+# and the file. It never reads or prints a value, because an operator file can hold secrets.
+# A hit is a key that the harness owns or that the trace server refuses.
+## @description  Refuses each file (path...) that names a refused trace server key.
+## @return       Returns exit code 0 when no file names such a key, or reports each hit on stderr
+##               and returns exit code 2.
+img_trace_names() {
+  local file name status=0
+  for file in "$@"; do
+    [ -f "$file" ] || continue
+    while IFS= read -r name; do
+      case "$name" in
+      phoenix.traceserver.*) ;;
+      *) continue ;;
+      esac
+      if img_trace_key_refused "${name#phoenix.traceserver.}"; then
+        img_error "$file names $name, which the harness owns or the trace server refuses"
+        status=$IMG_EXIT_USAGE
+      fi
+    done <<EOF
+$(img_xml_names "$file")
+EOF
+  done
+  return "$status"
+}
+
+# Whitespace inside a name never counts, because Hadoop trims each property name. Text inside an
+# XML comment is not a property, so the function removes every comment first.
+## @description  Lists the <name> elements of an XML configuration file (path).
+## @return       Writes one name per line to stdout and returns exit code 0.
+img_xml_names() {
+  tr -d ' \t\r\n' <"$1" | awk '
+    { text = text $0 }
+    END {
+      while ((open = index(text, "<!--")) > 0) {
+        rest = substr(text, open + 4)
+        stop = index(rest, "-->")
+        text = substr(text, 1, open - 1) (stop > 0 ? substr(rest, stop + 3) : "")
+      }
+      while (match(text, /<name>[^<]*<\/name>/)) {
+        print substr(text, RSTART + 6, RLENGTH - 13)
+        text = substr(text, RSTART + RLENGTH)
+      }
+    }'
+}
+
+# The agent settings apply only to the HBase Master and the RegionServers of a traced deployment.
+# bin/hbase loads the agent for every command when HBASE_OTEL_TRACING_ENABLED is true, so the other
+# roles that use the HBase launch scripts get no agent. A server samples with parentbased_always_off
+# and thus only joins the traces that a client starts. Another role, or a deployment without
+# PX_TRACE=1, gets no line.
+## @description  Lists the agent settings of an HBase server instance (role, index).
+## @return       Writes one NAME=VALUE line per setting and returns exit code 0, or returns exit
+##               code 2 when PX_TOOLS_DIR is unset or the port map holds no valid ingest port.
+img_trace_agent_env() {
+  local role=$1 index=$2 service port
+  case "$role" in
+  hbase-master) service='hbase-master' ;;
+  regionserver) service='hbase-regionserver' ;;
+  *) return 0 ;;
+  esac
+  [ "${PX_TRACE:-0}" = 1 ] || return 0
+  if [ -z "${PX_TOOLS_DIR:-}" ]; then
+    img_error "PX_TOOLS_DIR is unset: the image defines it"
+    return "$IMG_EXIT_USAGE"
+  fi
+  port="$(img_port traceserver ingest)" || return "$IMG_EXIT_USAGE"
+  printf '%s\n' HBASE_OTEL_TRACING_ENABLED=true \
+    "OPENTELEMETRY_JAVAAGENT_PATH=$PX_TOOLS_DIR/trace/opentelemetry-javaagent.jar" \
+    OTEL_TRACES_SAMPLER=parentbased_always_off OTEL_TRACES_EXPORTER=otlp \
+    OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf \
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://traceserver-0:$port/v1/traces" \
+    OTEL_INSTRUMENTATION_COMMON_DEFAULT_ENABLED=false \
+    OTEL_INSTRUMENTATION_OPENTELEMETRY_API_ENABLED=true \
+    OTEL_INSTRUMENTATION_EXECUTORS_ENABLED=true OTEL_BSP_MAX_QUEUE_SIZE=65536 \
+    OTEL_BSP_SCHEDULE_DELAY=1000 "OTEL_SERVICE_NAME=$service" \
+    "OTEL_RESOURCE_ATTRIBUTES=service.instance.id=$role-$index"
+}
+
+# The entry point of an HBase server applies the agent settings before it starts the daemon, and
+# bin/hbase reads them from the environment. The settings file in the log directory holds only the
+# recorded subset. The cluster check reads this file, so it checks the settings that the daemon got.
+## @description  Exports the agent settings of an instance (role, index, log directory) and writes
+##               their recorded subset to trace-agent.env in the log directory.
+## @return       Returns 0, 1 when the settings file cannot be written, or 2 with no settings.
+img_trace_agent_apply() {
+  local settings line
+  settings="$(img_trace_agent_env "$1" "$2")" || return "$IMG_EXIT_USAGE"
+  [ -n "$settings" ] || return 0
+  while IFS= read -r line; do
+    export "${line?}"
+  done <<EOF
+$settings
+EOF
+  if ! img_trace_agent_record "$settings" >"$3/trace-agent.env"; then
+    img_error "cannot write $3/trace-agent.env"
+    return "$IMG_EXIT_FAIL"
+  fi
+  img_info "the $1 daemon loads the trace agent of $OPENTELEMETRY_JAVAAGENT_PATH"
+}
+
+# The cluster check of a traced run reads this subset of the agent settings from the log directory
+# of each HBase server.
+## @description  Selects the recorded subset from agent settings (NAME=VALUE lines).
+## @return       Writes the sampler, executors, agent path and service name lines to stdout and
+##               returns exit code 0.
+img_trace_agent_record() {
+  local re='^(OTEL_TRACES_SAMPLER|OTEL_INSTRUMENTATION_EXECUTORS_ENABLED'
+  re="$re|OPENTELEMETRY_JAVAAGENT_PATH|OTEL_SERVICE_NAME)="
+  printf '%s\n' "$1" | grep -E "$re" || true
 }
 
 # ---------------------------------------------------------------------------
@@ -686,6 +924,64 @@ img_check_master() {
   IMG_REASON="the master is initialized and $IMG_REASON"
 }
 
+# Ingest of the trace server has no health endpoint, so the live probe reads the socket table of
+# the kernel. IMG_PROC_NET names another directory for the self test, and /proc/net is the default.
+## @description  Checks that a port (role, port name) of this instance is in the LISTEN state.
+## @return       Sets IMG_REASON and returns exit code 0 when the port listens, exit code 1 when it
+##               does not, or exit code 2 when the port map holds no valid port.
+img_check_listen() {
+  local net=${IMG_PROC_NET:-/proc/net} port hex file
+  local -a files=()
+  port="$(img_port "$1" "$2" "${PX_INSTANCE_INDEX:-0}")" || {
+    IMG_REASON="the port map holds no $2 port for $1"
+    return "$IMG_EXIT_USAGE"
+  }
+  hex="$(printf '%04X' "$port")"
+  # A kernel without IPv6 has no tcp6 table, so the probe reads each table that exists. The JVM
+  # prefers IPv4, and its listener is then in the tcp table alone.
+  for file in "$net/tcp" "$net/tcp6"; do
+    if [ -r "$file" ]; then
+      files+=("$file")
+    fi
+  done
+  if [ "${#files[@]}" -eq 0 ]; then
+    IMG_REASON="$1 has no socket table in $net"
+    return "$IMG_EXIT_FAIL"
+  fi
+  # The local address is the second field, in the form <address>:<port in hex>. The state 0A is
+  # the LISTEN state of the kernel.
+  if awk -v p=":$hex" '
+    $4 == "0A" && substr($2, length($2) - length(p) + 1) == p { found = 1 }
+    END { exit !found }' "${files[@]}"; then
+    IMG_REASON="$1 listens on its $2 port $port"
+    return 0
+  fi
+  IMG_REASON="$1 does not listen on its $2 port $port"
+  return "$IMG_EXIT_FAIL"
+}
+
+# The UI starts before the trace server completes its start. Thus the ready probe also requires the
+# log line of a completed start. The search covers the rotated logs too.
+## @description  Checks that the log of the trace server holds the ready marker.
+## @return       Sets IMG_REASON and returns exit code 0 when the marker is present, exit code 1
+##               when it is absent, or exit code 2 when PX_LOG_DIR is unset.
+img_check_trace_log() {
+  local log file
+  if [ -z "${PX_LOG_DIR:-}" ]; then
+    IMG_REASON="PX_LOG_DIR is unset"
+    return "$IMG_EXIT_USAGE"
+  fi
+  log="$PX_LOG_DIR/traceserver-0.log"
+  for file in "$log" "$log".[1-9]; do
+    if [ -f "$file" ] && grep -qF "$IMG_TRACE_READY_MARKER" "$file" 2>/dev/null; then
+      IMG_REASON="the trace server answers and has started"
+      return 0
+    fi
+  done
+  IMG_REASON="the trace server answers, but its log has no start line"
+  return "$IMG_EXIT_FAIL"
+}
+
 # Verifies cluster-wide HDFS readiness for the bootstrap probe by confirming that the NameNode has
 # exited safe mode and that all configured DataNodes are registered and live.
 ## @description  Checks whether HDFS has left safe mode with all configured DataNodes live.
@@ -792,6 +1088,13 @@ img_check() {
       { [ "$mode" = live ] ||
         img_body_has tag.clusterId "the RegionServer has not joined the cluster"; } ||
       status=$?
+    ;;
+  traceserver)
+    if [ "$mode" = live ]; then
+      img_check_listen traceserver ingest || status=$?
+    else
+      img_fetch traceserver 0 /api/me && img_check_trace_log || status=$?
+    fi
     ;;
   client | tooling | setup)
     if ! marker="$(img_marker)"; then
@@ -906,9 +1209,51 @@ img_check_monitors() {
   return "$status"
 }
 
+# The store check runs the init command of the trace server, which creates the trace tables when
+# they do not exist. img_wait_for tests the gate deadline only between two attempts, so each attempt
+# runs under timeout. Its bound is the time left before the deadline, and at most
+# IMG_TRACE_CHECK_MAX_S. A timed out attempt is a failed attempt. The KILL signal follows the TERM
+# signal after 5 s, so a JVM that ignores TERM also stops.
+## @description  Runs one attempt of the trace store check (gate deadline in SECONDS).
+## @return       Sets IMG_REASON and returns exit code 0 when the store is ready, exit code 1 when
+##               the attempt fails or times out, or exit code 2 when the check cannot run.
+img_check_trace_store() {
+  local deadline=${1:-} bound status=0
+  if [ "${#IMG_TRACE_CHECK[@]}" -eq 0 ]; then
+    IMG_REASON="the trace store check has no command"
+    return "$IMG_EXIT_USAGE"
+  fi
+  if ! command -v timeout >/dev/null 2>&1; then
+    IMG_REASON="the image has no timeout command to bound the trace store check"
+    return "$IMG_EXIT_USAGE"
+  fi
+  bound=$IMG_TRACE_CHECK_MAX_S
+  if [[ $deadline =~ $IMG_RE_INT ]] && [ $((deadline - SECONDS)) -lt "$bound" ]; then
+    bound=$((deadline - SECONDS))
+  fi
+  [ "$bound" -ge 1 ] || bound=1
+  timeout -k 5 "$bound" "${IMG_TRACE_CHECK[@]}" >&2 || status=$?
+  case "$status" in
+  0) IMG_REASON="the trace store is ready" ;;
+  124 | 137)
+    IMG_REASON="the trace store check timed out after $bound s"
+    return "$IMG_EXIT_FAIL"
+    ;;
+  125 | 126 | 127)
+    IMG_REASON="the trace store check cannot run (exit $status)"
+    return "$IMG_EXIT_USAGE"
+    ;;
+  *)
+    IMG_REASON="the trace store check failed with exit $status"
+    return "$IMG_EXIT_FAIL"
+    ;;
+  esac
+}
+
 # Performs a single non-blocking readiness check against a named wait target: zookeeper, namenode,
-# namenode-format, hdfs, hbase-master, regionservers, resourcemanager, yarn, or monitors.
-## @description  Evaluates readiness once for a named wait subject.
+# namenode-format, hdfs, hbase-master, regionservers, resourcemanager, yarn, monitors, or
+# trace-store. The optional deadline, in SECONDS, bounds the trace store check.
+## @description  Evaluates readiness once for a named wait subject (subject, optional deadline).
 ## @return       Sets IMG_REASON and returns exit code 0 when ready, exit code 1 when not ready, or
 ##               exit code 2 for an unknown subject or invalid environment configuration.
 img_check_subject() {
@@ -921,6 +1266,7 @@ img_check_subject() {
   regionservers) img_check_regionservers ;;
   yarn) img_check_yarn ;;
   monitors) img_check_monitors ;;
+  trace-store) img_check_trace_store "${2:-}" ;;
   *)
     IMG_REASON="unknown wait subject $1"
     return "$IMG_EXIT_USAGE"
@@ -942,7 +1288,7 @@ img_wait_for() {
   fi
   while :; do
     status=0
-    img_check_subject "$subject" || status=$?
+    img_check_subject "$subject" "$deadline" || status=$?
     case "$status" in
     0) return 0 ;;
     "$IMG_EXIT_USAGE") return "$IMG_EXIT_USAGE" ;;

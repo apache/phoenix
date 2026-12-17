@@ -19,14 +19,16 @@
 # common preflight library in lib/preflight.sh. Before running either phase, it rejects any HBase
 # release that falls outside the version range supported by the active profile.
 #
-# During the fast phase, the script delegates target cluster checks to the Kubernetes backend
-# preflight entrypoint, sb_preflight of k8s, which verifies kubectl and its version, the API server
-# and its version, client authorization rights, the absence of any other harness deployment on the
-# target, the StorageClass, and the pull secret. The script emits those rows unchanged. When
-# bin/px-k3d created the cluster for the active context, the fast phase also emits the k3d rows
-# from px-k3d check covering k3d and its version. Any k3d context whose cluster was not created by
-# px-k3d is refused because every node in such a cluster reports the full memory of the container
-# engine, meaning only the px-k3d budget can hold the deployment within the available host memory.
+# During the fast phase, the script delegates target cluster checks to sb_preflight of the
+# Kubernetes backend. The backend checks kubectl and its version, the API server and its version,
+# and the client rights. It also checks that no other harness deployment is on the target, and it
+# checks the StorageClass and the pull secret. For a traced render with the site flag, it also
+# checks the store Secret. The script emits those rows unchanged. Before it asks the backend, it
+# refuses a store switch that does not apply to the target. When bin/px-k3d created the cluster for
+# the active context, the fast phase also emits the k3d rows from px-k3d check covering k3d and its
+# version. Any k3d context whose cluster px-k3d did not create is refused. Every node in such a
+# cluster reports the full memory of the container engine. Thus only the px-k3d budget can hold the
+# deployment within the available host memory.
 #
 # During the memory phase, the script sums the resource requests of every workload in the rendered
 # deployment, including on-demand groups, directly from requests.tsv in the rendered output so that
@@ -175,6 +177,36 @@ pfk_phase_fast() {
   done <<EOF
 $PFK_K3D_ROWS
 EOF
+}
+
+# The store Secret has one source on each target: the harness or the operator.
+# The fast phase refuses a switch on the wrong target before it asks the backend.
+# The harness encodes the store files on the host, so it needs base64. No message holds a value.
+## @description  Applies the target rules of the store switches, and checks base64 on the host.
+## @return       Writes at most one check row to stdout and exits 0, or exits 2 when a switch does
+##               not apply to the target.
+pfk_trace_store() {
+  local record file="$PF_DEPLOY/topology.env" found
+  record="$(sb_record_path px-k3d scope "${PX_K8S_CONTEXT:-}" 2>/dev/null)" || record=""
+  if [ -z "$record" ] || [ ! -f "$record" ]; then
+    [ -z "${PX_TRACE_STORE_CONF:-}" ] || px_die "$PX_EXIT_USAGE" \
+      "$(px_setting_label PX_TRACE_STORE_CONF) applies only on a px-k3d cluster: on another" \
+      "cluster the operator imports the store Secret and names it with PX_K8S_TRACE_SECRET"
+    return 0
+  fi
+  [ -z "${PX_K8S_TRACE_SECRET:-}" ] || px_die "$PX_EXIT_USAGE" \
+    "$(px_setting_label PX_K8S_TRACE_SECRET) applies only on a cluster that px-k3d did not" \
+    "create: on a px-k3d cluster the harness makes the store Secret from PX_TRACE_STORE_CONF"
+  [ -f "$file" ] && grep -qx 'PX_TRACE=1' "$file" && grep -qx 'PX_TRACE_STORE_SITE=1' "$file" ||
+    return 0
+  # Using type -P searches only PATH directories and never resolves to a shell function.
+  found="$(type -P base64 2>/dev/null)" || found=""
+  if [ -n "$found" ]; then
+    pf_check host_base64 ok "$found encodes the store Secret of the px-k3d cluster"
+  else
+    pf_check host_base64 fail "no base64 on the PATH: the harness needs it to make the store" \
+      "Secret of the px-k3d cluster"
+  fi
 }
 
 # Parses a quota row detail string formatted as "H hard, U used, quota ..." into two whitespace-
@@ -340,7 +372,9 @@ if [ -d "$PF_DEPLOY" ]; then
 fi
 
 if pf_phase_wanted fast; then
+  pfk_trace_store
   pfk_phase_fast
+  pf_trace_skip
 fi
 if pf_phase_wanted memory; then
   pfk_phase_memory

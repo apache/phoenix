@@ -417,6 +417,116 @@ px_int_setting() {
   printf '%s\n' "$((10#$value))"
 }
 
+# The grammar of the baseline ratio of the phoenix sampler. The sampler refuses a value outside
+# [0, 1], and the agent then starts without tracing, so the harness checks the ratio itself.
+PX_TRACE_RATIO_RE='^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$'
+
+# The list API of the trace server accepts a limit from 1 to 500 only, so PX_TRACE_KEEP has the
+# same range.
+## @description  Tests whether a value (value) is a valid PX_TRACE_KEEP.
+## @return       Returns 0 for a whole number from 1 to 500, or 1 otherwise.
+px_trace_keep_valid() {
+  [[ $1 =~ $PX_RE_INT ]] && [ "${#1}" -le 9 ] && [ "$((10#$1))" -ge 1 ] &&
+    [ "$((10#$1))" -le 500 ]
+}
+
+# The check refuses a bad trace setting before any JVM starts.
+## @description  Checks the run options of the trace collector: PX_TRACE_RATIO, PX_TRACE_KEEP,
+##               PX_TRACE_DRAIN_S and PX_TRACE_EXPORT_MIB.
+## @return       Returns 0 when each value is valid, or exits 2 at the first bad value.
+px_trace_run_check() {
+  local ratio=${PX_TRACE_RATIO:-0.01} keep=${PX_TRACE_KEEP:-50}
+  [[ $ratio =~ $PX_TRACE_RATIO_RE ]] ||
+    px_die "$PX_EXIT_USAGE" "$(px_setting_label PX_TRACE_RATIO) needs a ratio from 0 to 1 with" \
+      "at most six decimals, got '$ratio'"
+  px_trace_keep_valid "$keep" ||
+    px_die "$PX_EXIT_USAGE" "$(px_setting_label PX_TRACE_KEEP) needs a whole number from 1 to" \
+      "500, got '$keep'"
+  px_int_setting PX_TRACE_DRAIN_S 30 1 >/dev/null
+  px_int_setting PX_TRACE_EXPORT_MIB 256 1 >/dev/null
+}
+
+# The store URL follows the Phoenix rules for hosts and ports. An escaped colon separates a host
+# from its own port. The operator writes that form. The harness keeps the converted form, with =
+# in place of each escaped colon, as the Phoenix client does before it parses a URL. Thus no
+# generated file holds a backslash. The mode operator admits only the escaped colon. The mode any
+# also admits =, because a child process cannot tell the origin of a value. No message holds the
+# value.
+## @description  Checks a store URL (value, mode operator or any) and converts each escaped colon.
+## @return       Writes the converted URL to stdout and exits 0, or exits 2 for a value outside the
+##               grammar or the field rules.
+px_trace_store_url() {
+  local value=$1 mode=$2 label sep host='[A-Za-z0-9._-]+' port='[0-9]{1,5}' list rpc zk url
+  local body kind=bare hosts tail ports="" entry first
+  label="$(px_setting_label PX_TRACE_STORE_URL)"
+  sep='\\:'
+  if [ "$mode" = any ]; then
+    sep='(\\:|=)'
+  elif [[ $value == *=* ]]; then
+    px_die "$PX_EXIT_USAGE" "$label holds '=': write an escaped colon (\\:) between each host" \
+      "and its port"
+  fi
+  list="$host($sep$port)?(,$host($sep$port)?)*"
+  rpc='^jdbc:phoenix\+(rpc|master):'"$list(:$port)?"'$'
+  zk='^jdbc:phoenix(\+zk)?:'"$list(:$port)?"'(:/[A-Za-z0-9._/-]*)?$'
+  if ! [[ $value =~ $rpc ]] && ! [[ $value =~ $zk ]]; then
+    entry='(^|[^\\]):[0-9]{1,5},'
+    if [[ $value =~ $entry ]]; then
+      px_die "$PX_EXIT_USAGE" "$label gives the port of a host with a plain colon: write an" \
+        "escaped colon (\\:) between each host and its port, and put the value in single quotes" \
+        "on the command line or write it in an env file"
+    fi
+    px_die "$PX_EXIT_USAGE" "$label is not a Phoenix store URL. The recommended form is" \
+      "jdbc:phoenix+rpc:HOST\\:PORT,HOST\\:PORT, and docs/backends.md gives the other forms"
+  fi
+  url=${value//\\:/=}
+  body=${url#jdbc:phoenix}
+  case "$body" in
+  +*)
+    kind=${body%%:*}
+    kind=${kind#+}
+    ;;
+  esac
+  body=${body#*:}
+  hosts=${body%%:*}
+  tail=${body#"$hosts"}
+  tail=${tail#:}
+  case "$tail" in
+  [0-9]*) ports=${tail%%:*} ;;
+  esac
+  # The RPC registry has no default port, so each host of the +rpc form needs a port.
+  for entry in ${hosts//,/ }; do
+    case "$entry" in
+    *=*) ports="$ports ${entry#*=}" ;;
+    *)
+      [ "$kind" != rpc ] || [ -n "$tail" ] ||
+        px_die "$PX_EXIT_USAGE" "$label has a host without a port: the +rpc form needs a port" \
+          "for each host or a port field after the host list"
+      ;;
+    esac
+  done
+  for entry in $ports; do
+    if [ "$((10#$entry))" -lt 1 ] || [ "$((10#$entry))" -gt 65535 ]; then
+      px_die "$PX_EXIT_USAGE" "$label has a port outside 1 to 65535"
+    fi
+  done
+  # Phoenix reads the host list none as the connectionless mode. The thick driver gives a bare URL
+  # to the thin client when its first host starts with thin.
+  first=${hosts%%[=,]*}
+  if [ "${hosts%%,*}" = "$hosts" ] &&
+    [ "$(printf '%s' "$first" | tr '[:upper:]' '[:lower:]')" = none ]; then
+    px_die "$PX_EXIT_USAGE" "$label names the host list none, which Phoenix reads as the" \
+      "connectionless mode, so no store is reached"
+  fi
+  case "$kind:$first" in
+  bare:thin*)
+    px_die "$PX_EXIT_USAGE" "$label names a first host that starts with thin, and the thick" \
+      "driver leaves that URL to the thin client: use jdbc:phoenix+rpc:HOST\\:PORT"
+    ;;
+  esac
+  printf '%s\n' "$url"
+}
+
 # Installed as the ERR trap handler by px_trap_enable; this callback only reports the failure
 # without terminating the shell.
 ## @description  Reports the exit status, source line number, and command string of a failed
@@ -1982,6 +2092,7 @@ PX_NM_DIRECT_MIB PX_JHS_MEM_MIB PX_JHS_HEAP_MIB PX_JHS_DIRECT_MIB PX_MASTER_MEM_
 PX_MASTER_HEAP_MIB PX_MASTER_DIRECT_MIB PX_RS_MEM_MIB PX_RS_HEAP_MIB PX_RS_DIRECT_MIB
 PX_CLIENT_MEM_MIB PX_CLIENT_HEAP_MIB PX_CLIENT_DIRECT_MIB PX_TOOLING_MEM_MIB PX_TOOLING_HEAP_MIB
 PX_TOOLING_DIRECT_MIB PX_SETUP_MEM_MIB PX_SETUP_HEAP_MIB PX_SETUP_DIRECT_MIB
+PX_TRACESERVER_MEM_MIB PX_TRACESERVER_HEAP_MIB PX_TRACESERVER_DIRECT_MIB
 PX_PHERF_CONTROLLER_MEM_MIB PX_PHERF_AGENT_MEM_MIB PX_NM_RESOURCE_MIB PX_YARN_MAX_ALLOC_MIB
 PX_MR_TASK_MIB"
 PX_SIZING_HOST_NAMES=${PX_SIZING_HOST_NAMES//"$PX_NL"/ }
@@ -2047,8 +2158,10 @@ EOF
 
 # Checks the counts, the switches, the fractions, and the JDKs against the run class file. Checks
 # each host value against PX_SIZING_BASELINE, because the run class file sets no memory value.
+# A role that renders only on request passes its key as an argument. Its values then count only in
+# a render that holds the role.
 ## @description  Lists every sizing name whose value departs from the run class file or from the
-##               selected host file.
+##               selected host file. Each argument is the key of an extra role.
 ## @return       Writes the space-separated variable names to stdout and exits 0.
 px_sizing_overrides() {
   local file table="" key name value names=$PX_SIZING_NAMES out="" baseline=""
@@ -2062,7 +2175,7 @@ px_sizing_overrides() {
         gsub(/^["\047]|["\047]$/, "", v); print k "\t" v }' "$file")"
   fi
   [ -z "${PX_SIZING_BASELINE:-}" ] || baseline=" ${PX_SIZING_BASELINE#* } "
-  for key in $PX_SIZING_KEYS PHERF_CONTROLLER PHERF_AGENT; do
+  for key in $PX_SIZING_KEYS PHERF_CONTROLLER PHERF_AGENT "$@"; do
     names="$names PX_${key}_MEM_MIB PX_${key}_HEAP_MIB PX_${key}_DIRECT_MIB PX_${key}_JDK"
   done
   for name in $names; do
@@ -2583,6 +2696,100 @@ px_maven_run() {
     tail -n 40 "$log" >&2 || true
     px_die "$PX_EXIT_FAIL" "the build failed with status $status, see $log"
     ;;
+  esac
+}
+
+# A tree has the trace server only when its sources and its root pom declare the parts. A module
+# directory that holds only the build output of another tree does not count.
+## @description  Names the trace server parts that a source tree (its root directory) lacks.
+## @return       Writes the missing parts on one line to stdout, empty when the tree has all of
+##               them. Exits 0.
+px_trace_tree_missing() {
+  local tree=$1 module missing=""
+  for module in phoenix-tracing-sampler phoenix-trace-server; do
+    if [ ! -f "$tree/$module/pom.xml" ]; then
+      missing="$missing $module/pom.xml"
+    elif ! grep -qE "^[[:space:]]*<module>$module</module>" "$tree/pom.xml" 2>/dev/null; then
+      missing="$missing <module>$module</module>"
+    fi
+  done
+  [ -f "$tree/phoenix-assembly/pom.xml" ] || missing="$missing phoenix-assembly/pom.xml"
+  module=phoenix-assembly/src/build/package-to-tar-trace.xml
+  [ -f "$tree/$module" ] || missing="$missing $module"
+  printf '%s\n' "${missing# }"
+}
+
+## @description  Names the staging record of an image (tag) under the output root.
+## @return       Writes the record path to stdout and exits 0, or returns the status of
+##               px_out_root when the output root is refused.
+px_image_stage_record() {
+  local root
+  root="$(px_out_root)" || return $?
+  printf '%s/images/%s.staged.tsv\n' "$root" "$(px_image_stage_name "$1")"
+}
+
+# An absent staging record and an absent row both give an empty value, because neither proves
+# anything about the image.
+## @description  Gives the value of one row (key) of the staging record of an image (tag).
+## @return       Writes the value to stdout, empty when the record or the row is absent. Exits 0.
+px_image_stage_value() {
+  local record
+  record="$(px_image_stage_record "$1" 2>/dev/null)" || return 0
+  [ -f "$record" ] || return 0
+  px_tsv_get "$2" "$(cat "$record")" || true
+}
+
+# A traced cluster with the tier of the harness target needs the trace agent in the pherf image too.
+# The agent version of the pherf image must equal the version of the harness image. Thus one agent
+# version runs in every JVM of a run.
+## @description  Tells whether the pherf image (PX_PHERF_IMAGE_TAG) holds the trace agent of a
+##               version (version) of the harness image.
+## @return       Exits 0 for a match, or exits 1 for no agent or another version.
+px_trace_pherf_ok() {
+  local value
+  [ -n "${PX_PHERF_IMAGE_TAG:-}" ] || return 1
+  value="$(px_image_stage_value "$PX_PHERF_IMAGE_TAG" trace_agent)"
+  [ -n "$value" ] && [ "$value" != none ] && [ "$value" = "$1" ]
+}
+
+# A skipped PX_TRACE=1 has a reason code of one word. The code is tree when the build found no
+# trace server in the tree. The code is pherf-image when the image has a trace agent but the pherf
+# image of the tier does not hold the same version. The code is image for an image without a staged
+# trace agent. An image without a staging record also gives image, because an absent record proves
+# nothing about the tree.
+## @description  Gives the reason code of a skipped PX_TRACE=1 from the staging record of an
+##               image (tag).
+## @return       Writes tree, pherf-image or image to stdout and exits 0.
+px_trace_skip_code() {
+  local agent
+  if [ "$(px_image_stage_value "$1" trace_skip)" = tree ]; then
+    printf 'tree\n'
+    return 0
+  fi
+  agent="$(px_image_stage_value "$1" trace_agent)"
+  case "$agent" in
+  '' | none) ;;
+  *)
+    if px_is_true "${PX_PHERF:-0}" && [ "${PX_PHERF_TARGET:-harness}" = harness ] &&
+      ! px_trace_pherf_ok "$agent"; then
+      printf 'pherf-image\n'
+      return 0
+    fi
+    ;;
+  esac
+  printf 'image\n'
+}
+
+# The cluster record keeps the reason code, and each report shows its text. An unknown code shows
+# as itself, so a report never hides a reason.
+## @description  Gives the text of the reason code (code) of a skipped PX_TRACE=1.
+## @return       Writes the text to stdout and exits 0.
+px_trace_skip_text() {
+  case "$1" in
+  tree) printf '%s\n' "the tree has no trace server modules" ;;
+  image) printf '%s\n' "the image has no staged trace agent" ;;
+  pherf-image) printf '%s\n' "the pherf image has no staged trace agent of the same version" ;;
+  *) printf '%s\n' "$1" ;;
   esac
 }
 

@@ -115,7 +115,8 @@ pf_deploy_dir() {
 }
 
 # Invokes sb_preflight at most once against the recorded cluster scope (falling back to a dry-run
-# scope when no active scope is recorded) and caches the output rows in PF_SB_ROWS.
+# scope when no active scope is recorded) and caches the output rows in PF_SB_ROWS. The backend
+# also gets the resolved deployment directory, because a scope that is not up yet records none.
 ## @description  Executes the substrate backend preflight once and caches its check rows.
 ## @return       Exits 0 on success, 2 or 1 if no backend binds or no scope can be named, or 2 on
 ##               an invalid backend preflight invocation.
@@ -136,7 +137,8 @@ pf_backend() {
   if [ "$status" != 0 ]; then
     px_die "$status" "cannot name a scope for cluster ${PX_CLUSTER_ID:-default} to ask the backend"
   fi
-  PF_SB_ROWS="$(sb_preflight "$scope")" || PF_SB_STATUS=$?
+  PF_SB_ROWS="$(PX_DEPLOYMENT_DIR=${PF_DEPLOY:-${PX_DEPLOYMENT_DIR:-}} sb_preflight "$scope")" ||
+    PF_SB_STATUS=$?
   if [ "$PF_SB_STATUS" = "$PX_EXIT_USAGE" ]; then
     px_die "$PX_EXIT_USAGE" "the backend preflight refused its arguments"
   fi
@@ -264,6 +266,20 @@ pf_phase_wanted() {
 ##               bytes defaulting to 0) by subtracting the host headroom and allowance.
 ## @return       Writes the available budget in bytes to stdout and exits 0.
 pf_budget() { printf '%s\n' "$((${1:-0} - PF_HEADROOM_BYTES - ${2:-0}))"; }
+
+# px-cluster records a skipped PX_TRACE=1 in render.env of the deployment. The warn row makes the
+# skip visible in preflight.tsv, and so in every bundle of the cluster.
+## @description  Emits the trace warn row when render.env of the deployment holds the skip pair of
+##               PX_TRACE=1.
+## @return       Writes at most one check row to stdout and exits 0.
+pf_trace_skip() {
+  local file="$PF_DEPLOY/render.env" code
+  [ -f "$file" ] || return 0
+  grep -qx "PX_TRACE='1'" "$file" || return 0
+  code="$(sed -n "s/^PX_TRACE_SKIP='\(.*\)'\$/\1/p" "$file" | tail -n 1)"
+  [ -n "$code" ] || return 0
+  pf_check trace warn "PX_TRACE=1 skipped: $(px_trace_skip_text "$code")"
+}
 
 ## @description  Terminates the preflight with the first recorded refusal exit code, or 1 if any
 ##               required capacity figure could not be measured, or 0 when all checks pass.

@@ -470,6 +470,25 @@ sb_port_var() {
     "${3:+_$3}"
 }
 
+# With PX_TRACE_UI=0 the trace server UI binds the loopback address inside its container. The trace
+# collector reads it from inside the container, and no host endpoint exists on either backend.
+## @description  Refuses an endpoint of the trace server UI that the deployment keeps inside its
+##               container.
+## @param        deploy_dir: The deployment directory of the scope, or empty.
+## @param        role: The role name.
+## @param        port_name: The logical port name.
+## @return       Exits 0 when the endpoint is allowed, or 6 with a message that names PX_TRACE_UI.
+sb_trace_ui_refuse() {
+  local topo=${1:-}/topology.env value=""
+  [ "${2:-}" = traceserver ] && [ "${3:-}" = http ] && [ -n "${1:-}" ] && [ -f "$topo" ] ||
+    return 0
+  value="$(awk 'index($0, "PX_TRACE_UI=") == 1 { v = substr($0, 13) } END { print v }' "$topo")"
+  [ "$value" = 0 ] || return 0
+  px_error "the trace server UI stays inside its container, because the cluster has" \
+    "PX_TRACE_UI=0. Deploy with PX_TRACE_UI=1 to reach it from the host."
+  return "$SB_EXIT_NO_OBJECT"
+}
+
 # ---------------------------------------------------------------------------
 # Planned actions
 # ---------------------------------------------------------------------------

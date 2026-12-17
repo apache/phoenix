@@ -27,7 +27,7 @@ Three additional documents specify the interfaces layered above the contract. `d
 
 ## HOWTOs
 
-Task-oriented guides are indexed at [docs/howto/README.md](docs/howto/README.md), which links common workflows to the right guide and covers shared environment setup and lifecycle conventions. Start with [Smoke test a fix or feature](docs/howto/smoke-test-a-change.md), which builds the container image, brings up the default three-node cluster, runs the smoke and functional suites against a candidate change, and tears the cluster down. Experimental methodology and harness tooling are covered in [Plan a trustworthy measurement](docs/howto/measurement-protocol.md) and [Harness tools and result bundles](docs/howto/harness-tools-and-bundles.md).
+Task-oriented guides are indexed at [docs/howto/README.md](docs/howto/README.md), which links common workflows to the right guide and covers shared environment setup and lifecycle conventions. Start with [Smoke test a fix or feature](docs/howto/smoke-test-a-change.md), which builds the container image, brings up the default three-node cluster, runs the smoke and functional suites against a candidate change, and tears the cluster down. Experimental methodology and harness tooling are covered in [Plan a trustworthy measurement](docs/howto/measurement-protocol.md) and [Harness tools and result bundles](docs/howto/harness-tools-and-bundles.md). To follow single requests across the client and the servers, see [Trace a workload](docs/howto/trace-a-workload.md).
 
 ## Prerequisites
 
@@ -376,6 +376,23 @@ Every command exits with status 0, and no k3d cluster remains after the final co
 
 Without `--label`, `px-cluster down` deletes only the harness namespace and leaves the k3d cluster running for later runs. See "Kubernetes backend" in `docs/backends.md` for resource mapping, target files for external clusters, and image promotion.
 
+### Tracing
+
+`PX_TRACE=1` at `px-cluster up` deploys the Phoenix trace server as the `traceserver` role and loads the OpenTelemetry agent into the HBase Master and every RegionServer. A run then samples its client JVMs with `--collect trace` at the ratio `PX_TRACE_RATIO` (default 0.01), and the trace collector exports the slowest and the failed traces into the bundle. The trace server and its sampler come from PHOENIX-8071, so a traced image needs a tree with the `phoenix-tracing-sampler` and `phoenix-trace-server` modules, such as the integration branch that carries PHOENIX-8070 and PHOENIX-8071. A typical session looks like this:
+
+```sh
+px-cluster build -e PX_TRACE=1
+px-cluster up --class validation --config dev/harness/docker/env/host-24g.env -e PX_TRACE=1
+RUN="$(px-run pherf --collect trace -e PX_TRACE_RATIO=0.05 -- --scenario S.xml --schema S.sql)"
+px-report "$RUN"
+px-cluster endpoint traceserver 0 http
+px-cluster down
+```
+
+The trace store is the cluster under test by default. `PX_TRACE_STORE_URL` names an external store instead, and the `+rpc` form is the default and recommended form. Keep the escaped colon between each host and its port with single quotes, as in `-e 'PX_TRACE_STORE_URL=jdbc:phoenix+rpc:rs1\:16020,rs2\:16021'`, or write the setting in an env file. `PX_TRACE_STORE_CONF` names the host directory of the site files of a secured store. Spans hold the SQL text of each statement by default, so the bundles of a traced cluster hold SQL text too. Set `PX_TRACE_STATEMENT_TEXT=0` when you trace real queries. `PX_TRACE_UI=0` keeps the trace server UI inside its container.
+
+A traced request on a tree or an image without the trace parts skips cleanly. The build warns `PX_TRACE=1 skipped: the tree has no trace server modules` and gives an image without the trace layer, and `px-cluster up` then warns `PX_TRACE=1 skipped: ..., so cluster <id> is untraced` and deploys an untraced cluster. The `trace` collector of a run on that cluster gives `SKIP` with the reason. On a cluster with the Distributed Pherf fleet, the Pherf image must stage the same trace agent, and the Pherf agents then trace as the service `pherf-agent`. Traced timing is never authoritative: each measurement run on a traced cluster carries the `trace` contamination tag. [Trace a workload](docs/howto/trace-a-workload.md) covers the ratio, the checks of the collector, the critical path, the UI, and the external and secured stores.
+
 ## Commands
 
 | Command | Purpose |
@@ -425,7 +442,7 @@ When a command fails, its final stderr line includes the numeric exit code, such
 
 **Output conventions.** Standard output is formatted as TSV, with one exception: the inventory subcommands of `px-cluster` (`status`, `ready`, `scale`, `restart`, `group`, and `up`) format their output as an aligned table beneath a header row. Every stream of checks or verdicts ends with a `result STATUS CODE OBJECT` summary row reporting the outcome in the stream's status vocabulary (`ok|warn|fail|skip` or the verdict severity scale), the numeric exit code, and the target object. This applies to `px-report`, `px-bundle validate`, `px-bundle analyze`, `px-suite`, `px-cluster matrix`, `px-cluster up -n`, `px-collect stop`, `px-tool quiet-host`, and `px-k3d check`. A `BUNDLE` operand accepts a directory path or a run id resolved under `$PX_OUT/runs` (or under `$PX_OUT/collect` first for `px-collect`); the resolved path must lie under `PX_OUT` (else exit 2) and must already exist (else exit 6), because missing bundles are never created automatically. Without a bundle operand, `px-report`, `px-bundle validate`, `px-bundle metrics`, and `px-bundle verdicts` default to the newest completed bundle (the latest run id containing `manifest.json`, breaking ties within the same second by the newer manifest).
 
-**Collectors.** `px-collect` is the entry point for all six telemetry collectors: `profile`, `jfr`, `hiccup`, `host`, `container`, and `jmx`. During a test run, `px-run` invokes `px-collect start` on its result bundle for the collectors in `PX_COLLECTORS` (`none`, `all`, or a comma-separated list) immediately before `run`, and invokes `px-collect stop` immediately after `run` finishes. By default, the measurement run class starts all six collectors while the validation class starts none; `px-run DRIVER --collect LIST` selects collectors and `--targets LIST` selects their target roles, while driver HDR histograms stay enabled in both classes. When run manually, `px-collect start` attaches to the cluster's active collection or opens a new directory at `$PX_OUT/collect/<run-id>`, and `px-collect stop` stops the collectors, copies their output files into the bundle, and removes the collected files from each target instance. At teardown, the periodic samplers also write aggregate statistics to `metrics/aggregate.tsv`: mean and peak `cpu_pct` and peak `mem_bytes` per container under `container@<role>-<index>`, and peak host load under `collector@host`. Every collector writes only inside its assigned bundle, and a collector failure records an `ADVISORY` verdict instead of failing the run. See "The collectors" in `docs/bundle-format.md` for the output file layout.
+**Collectors.** `px-collect` is the entry point for all seven telemetry collectors: `profile`, `jfr`, `hiccup`, `host`, `container`, `jmx`, and `trace`. `all` names the first six, and `trace` runs only when a run names it. During a test run, `px-run` invokes `px-collect start` on its result bundle for the collectors in `PX_COLLECTORS` (`none`, `all`, or a comma-separated list) immediately before `run`, and invokes `px-collect stop` immediately after `run` finishes. By default, the measurement run class starts the six collectors of `all` while the validation class starts none. `px-run DRIVER --collect LIST` selects collectors and `--targets LIST` selects their target roles, while driver HDR histograms stay enabled in both classes. When run manually, `px-collect start` attaches to the cluster's active collection or opens a new directory at `$PX_OUT/collect/<run-id>`, and `px-collect stop` stops the collectors, copies their output files into the bundle, and removes the collected files from each target instance. At teardown, the periodic samplers also write aggregate statistics to `metrics/aggregate.tsv`: mean and peak `cpu_pct` and peak `mem_bytes` per container under `container@<role>-<index>`, and peak host load under `collector@host`. Every collector writes only inside its assigned bundle, and a collector failure records an `ADVISORY` verdict instead of failing the run. See "The collectors" in `docs/bundle-format.md` for the output file layout.
 
 ## Policy
 
@@ -674,8 +691,9 @@ Supporting roles use a 512 MiB heap on the small host (1 GiB for the NameNode) a
 | NodeManager (`PX_YARN=1`) | 1 | 512 / 2560, 1536 schedulable | 1024 / 4608, 3072 schedulable |
 | Pherf controller (`PX_PHERF=1`) | 1 | container 1024 | container 1024 |
 | Pherf agent (`PX_PHERF=1`) | 2 | container 1536 | container 2048 |
+| Trace server (`PX_TRACE=1`) | 1 | 512 / 1024 | 1536 / 2048 |
 
-Supporting roles total 7424 MiB on the small host and 10240 MiB on the large host, which brings the default topology to 15616 MiB and 33536 MiB of total container limits. No Secondary NameNode is rendered by default (`PX_SNN=0`). All 48 GiB numbers assume a container engine reporting 48001 MiB, which remains an estimate until measured on that host. Run the harness directly on the large host (connecting over SSH to build and run locally, then copying result bundles back) rather than pointing a local harness run at a remote container engine; see [Running on the large host](docs/howto/harness-tools-and-bundles.md#running-on-the-large-host).
+Supporting roles total 7424 MiB on the small host and 10240 MiB on the large host, which brings the default topology to 15616 MiB and 33536 MiB of total container limits. No Secondary NameNode is rendered by default (`PX_SNN=0`). All 48 GiB numbers assume a container engine reporting 48001 MiB, which remains an estimate until measured on that host. With `PX_TRACE=1` the trace server renders as well, and the trace agent adds `PX_TRACE_AGENT_MIB` (96 MiB) to the container limit of the Master, of each RegionServer, and of the client. Run the harness directly on the large host (connecting over SSH to build and run locally, then copying result bundles back) rather than pointing a local harness run at a remote container engine; see [Running on the large host](docs/howto/harness-tools-and-bundles.md#running-on-the-large-host).
 
 To change single values, use `-e`, or pass your own file before the host file. When several `--config` files are passed, an earlier file takes precedence over a later one, and `-e` takes precedence over all of them. Two common shapes need only `-e` settings:
 
@@ -692,6 +710,7 @@ The totals below are the summed container limits from offline renders, and each 
 |---|---|---|---|
 | host-24g, default | 15616 | 4289 | 1985 |
 | host-24g + `PX_SNN=1` | 17152 | 2753 | 449 |
+| host-24g + `PX_TRACE=1` | 17120 | 2785 | 481 |
 | host-24g + `PX_PHERF=1` (2 agents) or `PX_YARN=1` | 19712 | 193 | over |
 | host-24g + `PX_PHERF=1` + `PX_PHERF_AGENT_COUNT=1` | 18176 | 1729 | over |
 | host-24g + `PX_PHERF=1`, 3 agents (measurement) | 21248 | over | over |
@@ -700,6 +719,7 @@ The totals below are the summed container limits from offline renders, and each 
 | host-24g + `PX_RS_COUNT=N`, N = 1 / 3 / 5 | 11520 / 15616 / 19712 | 8385 / 4289 / 193 | 6081 / 1985 / over |
 | host-48g (estimate) | 33536 | 10369 | 8065 |
 | host-48g + `PX_SNN=1` | 35072 | 8833 | 6529 |
+| host-48g + `PX_TRACE=1` | 36064 | 7841 | 5537 |
 | host-48g + `PX_PHERF=1` | 38656 | 5249 | 2945 |
 | host-48g + `PX_PHERF=1`, 3 agents (measurement) | 40704 | 3201 | 897 |
 | host-48g + `PX_YARN=1` | 41216 | 2689 | 385 |
@@ -708,7 +728,7 @@ The totals below are the summed container limits from offline renders, and each 
 | host-48g + `PX_RS_COUNT=5` | 46336 | over | over |
 | host-48g + `PX_RS_COUNT=5` + `PX_RS_MEM_MIB=5120 PX_RS_HEAP_MIB=3584 PX_RS_DIRECT_MIB=512` | 39936 | 3969 | 1665 |
 
-On the small host, the fleet tier and the YARN tier each fit only on Compose, one at a time. On px-k3d, either tier needs `host-48g.env`. The YARN group (ResourceManager, one NodeManager, and JobHistory) is rendered only when `-e PX_YARN=1` is passed at bring-up, and its containers stay stopped until started (`px-cluster group start yarn` or a suite test with `requires: yarn`). Running a `requires: yarn` test against a cluster rendered without YARN fails instead of re-rendering the cluster (see [YARN on demand](docs/howto/harness-tools-and-bundles.md#yarn-on-demand)). The validation run class allows one or two Pherf agents (rendering rejects `PX_PHERF_AGENT_COUNT=3` under validation with exit code 2). A topology of three agents is a measurement class configuration and fits only on the large host. The header comments of `docker/env/host-24g.env` and `docker/env/host-48g.env` also list these totals.
+On the small host, the fleet tier and the YARN tier each fit only on Compose, one at a time. On px-k3d, either tier needs `host-48g.env`. The YARN group (ResourceManager, one NodeManager, and JobHistory) is rendered only when `-e PX_YARN=1` is passed at bring-up, and its containers stay stopped until started (`px-cluster group start yarn` or a suite test with `requires: yarn`). Running a `requires: yarn` test against a cluster rendered without YARN fails instead of re-rendering the cluster (see [YARN on demand](docs/howto/harness-tools-and-bundles.md#yarn-on-demand)). The validation run class allows one or two Pherf agents (rendering rejects `PX_PHERF_AGENT_COUNT=3` under validation with exit code 2). A topology of three agents is a measurement class configuration and fits only on the large host. A traced cluster with `PX_SNN=1` on the small host does not fit on px-k3d. The header comments of `docker/env/host-24g.env` and `docker/env/host-48g.env` also list these totals.
 
 ## Verdict severity
 

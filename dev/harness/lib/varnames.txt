@@ -176,6 +176,8 @@ PX_RS_MEM_MIB PX_RS_HEAP_MIB PX_RS_DIRECT_MIB PX_RS_JDK PX_RS_JVM_OPTS
 PX_CLIENT_MEM_MIB PX_CLIENT_HEAP_MIB PX_CLIENT_DIRECT_MIB PX_CLIENT_JDK PX_CLIENT_JVM_OPTS
 PX_TOOLING_MEM_MIB PX_TOOLING_HEAP_MIB PX_TOOLING_DIRECT_MIB PX_TOOLING_JDK PX_TOOLING_JVM_OPTS
 PX_SETUP_MEM_MIB PX_SETUP_HEAP_MIB PX_SETUP_DIRECT_MIB PX_SETUP_JDK PX_SETUP_JVM_OPTS
+PX_TRACESERVER_MEM_MIB PX_TRACESERVER_HEAP_MIB PX_TRACESERVER_DIRECT_MIB PX_TRACESERVER_JDK
+PX_TRACESERVER_JVM_OPTS
 
 # --- The topology record (topology.env) --------------------------------------
 # The generator writes these. Every service reads the file as environment,
@@ -243,6 +245,25 @@ PX_PHERF_AGENT_COUNT     # the agents of the tier, 1 to 9; 1 to 2 in the validat
 PX_PHERF_CONTROLLER_MEM_MIB # the container limit of the controller
 PX_PHERF_AGENT_MEM_MIB   # the container limit of each agent
 
+# --- Tracing ----------------------------------------------------------------
+# The cluster switches take effect at px-cluster up, and the run options in
+# px-run and px-suite. A traced render writes the topology names to
+# topology.env, and px-cluster writes PX_TRACE_SKIP to the cluster record.
+PX_TRACE                 # 1 deploys the trace server and loads the agent in the HBase servers
+PX_TRACE_UI              # 1 publishes the trace server UI on the host, 0 keeps it in its container
+PX_TRACE_STATEMENT_TEXT  # 1 puts the SQL text of each statement in spans and bundles
+PX_TRACE_AGENT_MIB       # the memory that the agent adds to the limit of each traced JVM
+PX_TRACE_STORE_URL       # the Phoenix JDBC URL of an external trace store, only from the operator
+PX_TRACE_STORE_CONF      # the host directory of the store site files, only from the operator
+PX_TRACE_RATIO           # run option: the baseline sampling ratio of the client JVMs
+PX_TRACE_KEEP            # run option: the number of slowest and of failed traces to export
+PX_TRACE_DRAIN_S         # run option: the bound of the drain at collector stop, seconds
+PX_TRACE_EXPORT_MIB      # run option: the byte budget of the exported spans
+PX_TRACE_SKIP            # cluster record: why px-cluster up gave an untraced cluster for PX_TRACE=1
+PX_TRACE_STORE           # topology: cluster or external, the place of the trace tables
+PX_TRACE_STORE_SITE      # topology: 1 when operator site files configure the store connection
+PX_TRACE_AGENT_VERSION   # topology: the version of the staged trace agent
+
 # --- The Kubernetes backend (lib/backend/k8s.sh, k8s/) ----------------------
 PX_KUBECTL_BIN  private  # the kubectl binary of the Kubernetes backend, set in env/local.env
 PX_K8S_CONTEXT           # the kubeconfig context of the target cluster, no default
@@ -254,6 +275,7 @@ PX_K8S_CLUSTER_DOMAIN    # the DNS domain of the cluster, default cluster.local
 PX_K8S_TARGET            # the target file of a cluster, outside the repository: stage 2a
 PX_K8S_REGISTRY          # the registry of a remote cluster: images by digest, the push target
 PX_K8S_PULL_SECRET       # the pull secret that the operator prepared in the namespace
+PX_K8S_TRACE_SECRET      # the store Secret that the operator imported, on a cluster other than k3d
 PX_K8S_NODE_SELECTOR     # key=value[,key=value]: the nodeSelector of every pod
 PX_K8S_TOLERATIONS       # key[=value]:Effect[,...]: the tolerations of every pod
 PX_K8S_DEDICATED_NODES   # 1 declares dedicated nodes, so time verdicts can be authoritative

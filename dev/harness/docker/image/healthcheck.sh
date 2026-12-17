@@ -22,9 +22,12 @@
 # The probe operates in two modes:
 #   - ready: verifies that the instance is able to perform its role. In particular, the HBase
 #     Master is considered ready only when it is the active master, every configured RegionServer
-#     has checked in, and master initialization has completed.
+#     has checked in, and master initialization has completed. The trace server is ready only when
+#     its UI answers /api/me and its log holds the line of a completed start.
 #   - live: verifies only that the process responds on its management port. Liveness probes use
-#     this mode so that a busy instance is not evicted for slow request processing.
+#     this mode so that a busy instance is not evicted for slow request processing. The ingest
+#     of the trace server has no health endpoint. Its live probe finds the ingest port in the
+#     LISTEN state in the socket table of the kernel.
 #
 # Each invocation issues a single request with a bounded wait and never retries internally. The
 # deployment configures the probe interval, retry budget, and start period with deliberately large

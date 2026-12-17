@@ -164,6 +164,7 @@ T_SHIM_LOG=""
 T_SHIM_STATE=""
 T_SWEEP_STATE=""
 T_SWEEP_JVM=""
+T_A5_JVM=""
 T_SWEEP_OUT=""
 T_DEPLOY=""
 T_A2=""
@@ -182,6 +183,11 @@ T_ENVD=""
 T_HOST=()
 T_ZK_PORT=""
 T_ZK_PID=""
+T_FREE_PORTS=()
+T_FREE_PORTS_SET=()
+T_FREE_PORTS_KEY=""
+T_FREE_PORTS_SEEN=" "
+T_FREE_PORTS_NEXT=47000
 T_H3=""
 T_H3_BIN=""
 T_H3_RUN=""
@@ -1203,7 +1209,18 @@ start)
 logs)
   fake_id=${!#}
   # A log file of the state directory replaces the fixed lines for one id.
+  # The lines of logs-<id>.old.txt are one hour old, so a read with --since
+  # of less than an hour leaves them out.
   if [ -f "$fake_state/logs-$fake_id.txt" ]; then
+    fake_since=""
+    while [ "$#" -gt 1 ]; do
+      [ "$1" != --since ] || fake_since=${2%s}
+      shift
+    done
+    if [ -f "$fake_state/logs-$fake_id.old.txt" ] &&
+      { [ -z "$fake_since" ] || [ "$fake_since" -ge 3600 ]; }; then
+      cat "$fake_state/logs-$fake_id.old.txt"
+    fi
     cat "$fake_state/logs-$fake_id.txt"
     exit 0
   fi
@@ -1345,12 +1362,17 @@ compose)
       ;;
     *' --no-start '*) cp "$fake_state/provision.txt" "$fake_inv" ;;
     *)
+      # The up-unready file lists the services that start and never become healthy.
       for fake_arg in "$@"; do
         case "$fake_arg" in
         -*) ;;
         *)
           fake_add "$fake_arg"
-          fake_rewrite service "$fake_arg" running 'Up 1 second (healthy)'
+          if grep -qxF -- "$fake_arg" "$fake_state/up-unready" 2>/dev/null; then
+            fake_rewrite service "$fake_arg" running 'Up 1 second (unhealthy)'
+          else
+            fake_rewrite service "$fake_arg" running 'Up 1 second (healthy)'
+          fi
           ;;
         esac
       done
@@ -1412,9 +1434,12 @@ compose)
     fi
     # The work directory of a driver, /tmp/px/<run-id> in client 0, lives in
     # the state directory, so an exec writes nothing to the /tmp of the host.
+    # The tools of the pherf image, /opt/pherf, live in the opt-pherf directory
+    # of the state directory.
     fake_args=()
     for fake_arg in "$@"; do
-      fake_args+=("${fake_arg//\/tmp\/px\//$fake_state/remote/}")
+      fake_arg=${fake_arg//\/tmp\/px\//$fake_state/remote/}
+      fake_args+=("${fake_arg//\/opt\/pherf\//$fake_state/opt-pherf/}")
     done
     exec "${fake_args[@]}"
     ;;
@@ -1422,7 +1447,9 @@ compose)
     # The remote work directory /tmp/px of client 0 lives in the state
     # directory, as for an exec, so a copy into it and out of it moves the
     # real files. Any other remote path holds no file: a copy into it does
-    # nothing, and a copy out of it gives copy-out.txt.
+    # nothing, and a copy out of it gives copy-out.txt. A copy out of a file
+    # gives copy-out-<service>-<name> or copy-out-<name> instead when that
+    # file exists, and it fails when the flag file copy-out-fails-<name> exists.
     fake_target=${!#}
     fake_source=${*: -2:1}
     case "$fake_target" in
@@ -1441,7 +1468,15 @@ compose)
         cp -R "$fake_path" "$fake_target"
         ;;
       *)
-        if [ -f "$fake_state/copy-out.txt" ]; then
+        fake_name=${fake_source##*/}
+        fake_service=${fake_source%%:*}
+        if [ -e "$fake_state/copy-out-fails-$fake_name" ]; then
+          exit 1
+        elif [ -f "$fake_state/copy-out-$fake_service-$fake_name" ]; then
+          cp "$fake_state/copy-out-$fake_service-$fake_name" "$fake_target"
+        elif [ -f "$fake_state/copy-out-$fake_name" ]; then
+          cp "$fake_state/copy-out-$fake_name" "$fake_target"
+        elif [ -f "$fake_state/copy-out.txt" ]; then
           cp "$fake_state/copy-out.txt" "$fake_target"
         else
           printf 'fake copy\n' >"$fake_target"
@@ -1671,6 +1706,11 @@ SHIM_EOF
 # the port of k8s-forward-port or at 40000 and a counter, records its pid in
 # PX_FAKE_FORWARD_PIDS, and on TERM appends "ended pod/<pod>" to
 # k8s-forward.log.
+# k8s-labelled-secrets.txt holds name|cluster for each Secret that an apply
+# labelled.
+# An apply of "-f -" keeps its standard input in k8s-stdin.<n>, and n counts
+# up from 1. With stdin-dry-run-fails the client dry run of a stream fails,
+# and with stdin-apply-fails its apply fails.
 fk_all="$*"
 fk_all=${fk_all//$'\n'/\\n}
 if [ -n "${PX_FAKE_DOCKER_LOG:-}" ]; then
@@ -1899,6 +1939,20 @@ fk_docs() {
     END { flush() }' "$1"
 }
 
+## @description  Drops the labelled Secrets of a cluster (cluster) from the Secrets of the target.
+## @return       Exit 0.
+fk_secret_drop() {
+  local name clu
+  touch "$st/k8s-labelled-secrets.txt" "$st/k8s-secrets.txt"
+  while IFS='|' read -r name clu; do
+    [ -n "$name" ] && [ "$clu" = "$1" ] || continue
+    grep -vx "$name" "$st/k8s-secrets.txt" >"$st/k8s-secrets.new.$$" || true
+    mv -f "$st/k8s-secrets.new.$$" "$st/k8s-secrets.txt"
+  done <"$st/k8s-labelled-secrets.txt"
+  awk -F '|' -v c="$1" '$2 != c' "$st/k8s-labelled-secrets.txt" >"$st/k8s-labelled.new.$$"
+  mv -f "$st/k8s-labelled.new.$$" "$st/k8s-labelled-secrets.txt"
+}
+
 ## @description  Moves the pods to the next state, and sets the flag of k8s-next-flag, after the
 ##               listings that k8s-next-after names, and makes a warm pod ready.
 ## @return       Exit 0.
@@ -1948,7 +2002,7 @@ fk_node_match() {
 fk_verb=${1:-}
 shift || true
 fk_sel="" fk_out="" fk_dry=0 fk_file="" fk_prev=0 fk_pos=() fk_field_sel="" fk_replicas=""
-fk_ignore=0
+fk_ignore=0 fk_stdin=0
 if [ "$fk_verb" = port-forward ]; then
   fk_addr=localhost fk_pod="" fk_remote=""
   while [ $# -gt 0 ]; do
@@ -1996,6 +2050,13 @@ if [ "$fk_verb" != exec ] && [ "$fk_verb" != cp ]; then
     shift
   done
 fi
+if [ "$fk_verb" = apply ] && [ "$fk_file" = - ]; then
+  fk_seq=$(($(cat "$st/k8s-stdin-seq" 2>/dev/null || echo 0) + 1))
+  printf '%s\n' "$fk_seq" >"$st/k8s-stdin-seq"
+  fk_file="$st/k8s-stdin.$fk_seq"
+  cat >"$fk_file"
+  fk_stdin=1
+fi
 case "$fk_verb" in
 version)
   printf '{\n  "clientVersion": {\n    "gitVersion": "%s"\n  },\n' \
@@ -2017,6 +2078,10 @@ apply)
   }
   fk_base=${fk_file##*/}
   if [ "$fk_dry" = 1 ]; then
+    if [ "$fk_stdin" = 1 ] && [ -e "$st/stdin-dry-run-fails" ]; then
+      printf 'error: error validating "STDIN": the fixture refuses it\n' >&2
+      exit 1
+    fi
     if grep -qx "$fk_base" "$st/dry-run-fails" 2>/dev/null; then
       printf 'error: error validating "%s": the fixture refuses it\n' "$fk_file" >&2
       exit 1
@@ -2030,12 +2095,13 @@ apply)
     printf '%s configured (dry run)\n' "$fk_base"
     exit 0
   fi
-  if grep -qx "$fk_base" "$st/apply-fails" 2>/dev/null; then
+  if grep -qx "$fk_base" "$st/apply-fails" 2>/dev/null ||
+    { [ "$fk_stdin" = 1 ] && [ -e "$st/stdin-apply-fails" ]; }; then
     printf 'error: the fixture refuses %s\n' "$fk_file" >&2
     exit 1
   fi
   mkdir -p "$st/k8s-applied"
-  cp "$fk_file" "$st/k8s-applied/$fk_base"
+  [ "$fk_stdin" = 1 ] || cp "$fk_file" "$st/k8s-applied/$fk_base"
   rm -f "$st"/tpl.*
   fk_n=0
   while IFS= read -r fk_doc; do
@@ -2072,6 +2138,14 @@ apply)
       if ! fk_field "$fk_name" 1 >/dev/null; then
         fk_pod_line "$fk_name" "${fk_name%-0}" 0 "" "" "$fk_image" "$fk_lim" "" >>"$pods"
       fi
+      ;;
+    Secret)
+      touch "$st/k8s-secrets.txt" "$st/k8s-labelled-secrets.txt"
+      grep -qx "$fk_name" "$st/k8s-secrets.txt" ||
+        printf '%s\n' "$fk_name" >>"$st/k8s-secrets.txt"
+      grep -v "^$fk_name|" "$st/k8s-labelled-secrets.txt" >"$st/k8s-labelled.new.$$" || true
+      [ -z "$fk_clu" ] || printf '%s|%s\n' "$fk_name" "$fk_clu" >>"$st/k8s-labelled.new.$$"
+      mv -f "$st/k8s-labelled.new.$$" "$st/k8s-labelled-secrets.txt"
       ;;
     esac
     printf '%s/%s configured\n' "$(printf '%s' "$fk_kind" | tr '[:upper:]' '[:lower:]')" \
@@ -2187,6 +2261,12 @@ get)
     case ",${fk_pos[0]:-}," in
     *,pvc,*) sed 's|^|persistentvolumeclaim/|' "$pvc" ;;
     esac
+    case ",${fk_pos[0]:-}," in
+    *,secrets,*)
+      awk -F '|' -v c="${fk_sel##*=}" '$2 == c { print "secret/" $1 }' \
+        "$st/k8s-labelled-secrets.txt" 2>/dev/null || true
+      ;;
+    esac
     ;;
   esac
   ;;
@@ -2219,12 +2299,17 @@ delete)
     : >"$sts"
     : >"$pvc"
     : >"$deploys"
+    fk_secret_drop "$cluster"
     ;;
   pvc)
     : >"$pvc"
     ;;
   configmaps,services)
     : >"$st/k8s-configmaps.txt"
+    ;;
+  configmaps,services,secrets)
+    : >"$st/k8s-configmaps.txt"
+    fk_secret_drop "${fk_sel##*=}"
     ;;
   statefulsets | statefulsets,deployments)
     for fk_name in $(cut -d'|' -f1 "$sts"); do
@@ -2841,7 +2926,15 @@ A2_EOF
 # writes no module jar. With -pl it also writes the class path of
 # phoenix-core-client, which names an old bson jar of a local repository and
 # a jar with a similar name. With PX_FAKE_MVN_NO_BSON set, the class path names
-# no bson jar. Without -pl it writes the product that the case names.
+# no bson jar. Without -pl it writes the product that the case names. The
+# trace server module writes its runnable jar. The assembly writes the trace
+# tarball and the -bin tarball in the layout of the real assembly.
+# PX_FAKE_MVN_TRACE lists the faults of the tarballs. extra adds a file to the
+# trace layer, nospi drops the registration of the sampler, and binlib puts
+# lib/trace into the -bin tarball. nonotice drops NOTICE, outside adds a file
+# outside lib/trace, twoagents adds a second agent, and twice lists NOTICE two
+# times. nobin removes the -bin tarball, and badbin writes one that is not an
+# archive.
 [ -z "${PX_FAKE_MVN_LOG:-}" ] || printf 'JAVA_HOME=%s %s\n' "${JAVA_HOME:-}" "$*" \
   >>"$PX_FAKE_MVN_LOG"
 printf '[INFO] fake build\n'
@@ -2860,6 +2953,68 @@ for module in ${list//,/ }; do
   case "$module" in
   phoenix-server) jar="phoenix-server-hbase-$profile-5.4.0-SNAPSHOT.jar" ;;
   */phoenix-client-embedded) jar="phoenix-client-embedded-hbase-$profile-5.4.0-SNAPSHOT.jar" ;;
+  phoenix-trace-server) jar="phoenix-trace-server-5.4.0-SNAPSHOT-runnable.jar" ;;
+  phoenix-assembly)
+    top="phoenix-hbase-$profile-5.4.0-SNAPSHOT-bin" work="$tree/$module/target/work"
+    bin="$tree/$module/target/phoenix-hbase-$profile-5.4.0-SNAPSHOT-bin.tar.gz" faults=" "
+    faults="$faults${PX_FAKE_MVN_TRACE:-} "
+    rm -rf "$work"
+    mkdir -p "$work/trace/$top/lib/trace" "$work/bin/$top/bin"
+    for jar in LICENSE NOTICE hbase-env-tracing.sh.example opentelemetry-javaagent-2.30.0.jar; do
+      printf 'fake %s\n' "$jar" >"$work/trace/$top/lib/trace/$jar"
+    done
+    jar=META-INF/services/io.opentelemetry.sdk.autoconfigure.spi.traces
+    jar="$jar.ConfigurableSamplerProvider"
+    case "$faults" in
+    *" nospi "*) jar=META-INF/MANIFEST.MF ;;
+    esac
+    printf 'PK fake sampler %s\n' "$jar" \
+      >"$work/trace/$top/lib/trace/phoenix-tracing-sampler-5.4.0-SNAPSHOT.jar"
+    case "$faults" in
+    *" extra "*) printf 'fake extra\n' >"$work/trace/$top/lib/trace/README" ;;
+    esac
+    case "$faults" in
+    *" nonotice "*) rm -f "$work/trace/$top/lib/trace/NOTICE" ;;
+    esac
+    case "$faults" in
+    *" twoagents "*)
+      printf 'fake agent\n' >"$work/trace/$top/lib/trace/opentelemetry-javaagent-2.31.0.jar"
+      ;;
+    esac
+    printf 'fake launcher\n' >"$work/bin/$top/bin/hbase"
+    case "$faults" in
+    *" binlib "*)
+      mkdir -p "$work/bin/$top/lib/trace"
+      printf 'fake agent\n' >"$work/bin/$top/lib/trace/opentelemetry-javaagent-2.30.0.jar"
+      ;;
+    esac
+    # The real trace tarball lists its files and no directory. The faults outside and twice
+    # change only the file list. Tar stores a name two times when the list holds it two times.
+    (
+      cd "$work/trace" || exit 1
+      set -- "$top"/lib/trace/*
+      case "$faults" in
+      *" outside "*)
+        mkdir -p "$top/conf" && printf 'fake\n' >"$top/conf/x" && set -- "$@" "$top/conf/x"
+        ;;
+      esac
+      case "$faults" in
+      *" twice "*) set -- "$@" "$top/lib/trace/NOTICE" ;;
+      esac
+      COPYFILE_DISABLE=1 tar -czf "../../phoenix-hbase-$profile-5.4.0-SNAPSHOT-trace.tar.gz" "$@"
+    )
+    # The fake never cleans target/, so the fault nobin removes the -bin tarball of an earlier
+    # build.
+    case "$faults" in
+    *" nobin "*) rm -f "$bin" ;;
+    *" badbin "*) printf 'not an archive\n' >"$bin" ;;
+    *)
+      (cd "$work/bin" && COPYFILE_DISABLE=1 tar -czf "../../${bin##*/}" "$top")
+      ;;
+    esac
+    rm -rf "$work"
+    continue
+    ;;
   *) jar="${module##*/}-5.4.0-SNAPSHOT.jar" ;;
   esac
   mkdir -p "$tree/$module/target"
@@ -3247,9 +3402,70 @@ EOF
 ## @description  Executes a command with the deployment-layer tool fakes and fake container runtime.
 ## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
 t_a2() {
+  t_free_ports "$@"
   t_with_shim "PATH=$T_A2_BIN:$T_SHIM_DIR:$PATH" "PX_FAKE_STATE_DIR=$T_A2_STATE" \
     "PX_FAKE_CURL_DIR=$T_A2_CURL_DIR" "PX_FAKE_CURL_LOG=$T_A2_CURL_LOG" \
-    "PX_FAKE_MVN_LOG=$T_A2_MVN_LOG" "PX_OUT=$T_A2_OUT" PX_POLL_INTERVAL_S=0.2 "$@"
+    "PX_FAKE_MVN_LOG=$T_A2_MVN_LOG" "PX_OUT=$T_A2_OUT" PX_POLL_INTERVAL_S=0.2 \
+    ${T_FREE_PORTS[@]+"${T_FREE_PORTS[@]}"} "$@"
+}
+
+# The preflight of up probes the real loopback ports of the host. Another process, such as a live
+# harness cluster, can hold a port of the default port map. Before each command, the fixture reads
+# the port maps of the rendered deployments. It moves each busy port of those maps to a free port
+# through the environment, because the environment takes precedence over the port map. A moved
+# port stays moved for the rest of the run, so a later scale or render of the same cluster sees no
+# drift from its record. On a quiet host no port moves, so every case runs unchanged. A render alone
+# probes no port, so it gets no move, and the cases that check the rendered ports keep the default
+# values. The cases of the port probe hold a port themselves. Their deployments sit outside the
+# deployment directories, so a command on such a deployment also gets no move. The fixture reads a
+# port map again only when it changes.
+## @description  Tests whether a loopback TCP port (port) accepts a connection.
+## @return       Exit 0 when the port is busy, or 1 when it is free.
+t_port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+## @description  Moves each busy port of the rendered port maps to a free port for a command (args).
+## @return       Sets T_FREE_PORTS to NAME=PORT assignments, empty when no port moves. Exit 0.
+t_free_ports() {
+  local arg prev="" maps line name port
+  T_FREE_PORTS=()
+  for arg in "$@"; do
+    case "$arg" in
+    render | "$T_GEN") return 0 ;;
+    esac
+    if [ "$prev" = --deployment ]; then
+      case "$arg" in
+      "$T_A2_OUT"/deploy/*) ;;
+      *) return 0 ;;
+      esac
+    fi
+    prev=$arg
+  done
+  maps="$(cat "$T_A2_OUT"/deploy/*/ports.generated.env 2>/dev/null)"
+  if [ "$maps" != "$T_FREE_PORTS_KEY" ]; then
+    T_FREE_PORTS_KEY=$maps
+    while IFS= read -r line; do
+      case "$line" in
+      PX_PORT_*=*) ;;
+      *) continue ;;
+      esac
+      name=${line%%=*}
+      port=${line#*=}
+      case "$T_FREE_PORTS_SEEN" in
+      *" $line "* | *" $name=moved "*) continue ;;
+      esac
+      T_FREE_PORTS_SEEN="$T_FREE_PORTS_SEEN$line "
+      t_port_busy "$port" || continue
+      T_FREE_PORTS_SEEN="$T_FREE_PORTS_SEEN$name=moved "
+      while t_port_busy "$T_FREE_PORTS_NEXT"; do
+        T_FREE_PORTS_NEXT=$((T_FREE_PORTS_NEXT + 1))
+      done
+      T_FREE_PORTS_SET+=("$name=$T_FREE_PORTS_NEXT")
+      T_FREE_PORTS_NEXT=$((T_FREE_PORTS_NEXT + 1))
+    done <<EOF
+$maps
+EOF
+  fi
+  T_FREE_PORTS=(${T_FREE_PORTS_SET[@]+"${T_FREE_PORTS_SET[@]}"})
 }
 
 ## @description  Executes the deployment generator in the fixture environment of the deployment
@@ -5845,12 +6061,13 @@ t_group_a2_image() {
   local dir="$T_A2_OUT/deploy/m" out="$T_A2/render" bad="" wild="" https="" service role text line
   local d='$' props='([aA]ddress|bind-host|hostname|quorum|defaultFS|rootdir)'
   local hosts='0\.0\.0\.0|(zookeeper|namenode|secondarynamenode|datanode|resourcemanager'
-  hosts="$hosts|nodemanager|jobhistory|hbase-master|regionserver|client|tooling|setup)-[0-9]"
+  hosts="$hosts|nodemanager|jobhistory|hbase-master|regionserver|client|tooling|setup"
+  hosts="$hosts|traceserver)-[0-9]"
   printf '# the image\n'
   t_equals one_image_all_roles "$T_IMG/Dockerfile" \
     "$(find "$T_IMG" -name 'Dockerfile*' 2>/dev/null)"
   for role in zookeeper namenode secondarynamenode datanode resourcemanager nodemanager \
-    jobhistory hbase-master regionserver client tooling setup; do
+    jobhistory hbase-master regionserver client tooling setup traceserver; do
     grep -qE "^  ([a-z-]+ \| )*$role( \| [a-z-]+)*\)" "$T_IMG/entrypoint.sh" ||
       bad="$bad $role"
   done
@@ -6493,11 +6710,14 @@ t_group_a2_dist() {
     "$T_STATUS $(t_flag 'only HTTPS addresses are fetched' "$T_STDERR")"
   t_empty fetch_refuses_non_https_before_a_request "$(cat "$T_A2_CURL_LOG")"
   # The scan must locate the agent channel in docker/pherf so the next check tests real output.
-  # Neither a loopback probe nor that agent channel is an external download.
+  # A loopback probe, that agent channel and the span export to the trace server ingest are not
+  # external downloads. The XInclude namespace name of the render is a name, not an address.
   text="$(grep -rn 'http://' "$PX_HOME/scripts" "$PX_HOME/$PX_DEPLOY_SUBDIR" 2>/dev/null)"
   t_contains fetch_http_scan_reads_the_tree "pherf/compose.yaml:" "$text"
   bad="$(printf '%s\n' "$text" | grep -v ':[[:space:]]*#' | grep -v 'www.apache.org/licenses' |
-    grep -vE "http://(127\\.0\\.0\\.1|\\\$host|controller:|pherf-controller-0:)")"
+    grep -v 'xmlns:xi=\\"http://www.w3.org/2001/XInclude\\"' |
+    grep -vE "http://(127\\.0\\.0\\.1|\\\$host|controller:|pherf-controller-0:)" |
+    grep -vE 'http://traceserver-0:\$[a-z0-9_{}]+/v1/traces')"
   t_empty fetch_no_http_download_target "$bad"
   t_curl_body 'https://www.apache.org/dyn/closer.lua?path=x/bar-1.tar.gz&asjson=1' \
     '{"preferred": "https://dlcdn.apache.org/"}'
@@ -6983,7 +7203,7 @@ t_d6_first_runtime_run() {
     f { print; if ($0 !~ /\\$/) exit }' "$1"
 }
 
-# shellcheck disable=SC2016 # The patterns hold the literal ${NAME} text of the files.
+# shellcheck disable=SC2016,SC1003 # The patterns hold the literal text of the files.
 ## @description  Verifies the Distributed Pherf container image: its Dockerfile, standalone Compose
 ##               deployment, health probe, and --image pherf staging workflow.
 ## @return       Records the Distributed Pherf image assertions. Exit 0.
@@ -7018,8 +7238,9 @@ $(printf '%s\n' "$text" | grep -v '@sha256:')"
   text="$(cat "$df" 2>/dev/null)"
   bad=""
   for line in 'USER ${PX_UID}:${PX_GID}' 'PX_UID must not be 0: the image runs as non-root' \
-    'ENTRYPOINT ["/usr/bin/tini", "--", "/opt/pherf/bin/pherf-distributed.sh"]' \
-    'CMD ["controller", "start"]' 'COPY healthcheck.sh /opt/pherf/' \
+    'ENTRYPOINT ["/usr/bin/tini", "--", "/opt/pherf/px-trace-agent-conf", "start", \' \
+    '  "/opt/pherf/bin/pherf-distributed.sh"]' \
+    'CMD ["controller", "start"]' 'COPY healthcheck.sh px-trace-agent-conf /opt/pherf/' \
     'install -y --no-install-recommends curl procps tini' \
     'COPY module/bin/ /opt/pherf/bin/' 'COPY module/conf/ /opt/pherf/conf/' \
     'PHERF_RUN_DIR=/var/lib/pherf/run'; do
@@ -8823,6 +9044,26 @@ t_a5_state_reset() {
   t_seed_deployment "$PX_OUT"
 }
 
+# Each STOP case gets its own fake daemon JVM, so no earlier case can leave the process gone or
+# paused. The process uses the fake JVM script of the sweep fixtures.
+## @description  Starts a fake daemon JVM for one STOP case and names it in the jvm-pid file of
+##               the fake cluster.
+## @return       Sets T_A5_JVM to the PID of the fake JVM. Exit 0.
+t_a5_jvm_start() {
+  "$T_BASH" "$T_WORK/fake-jvm.sh" "$$" </dev/null >/dev/null 2>&1 &
+  T_A5_JVM=$!
+  printf '%s\n' "$T_A5_JVM" >"$T_A5_STATE/jvm-pid"
+}
+
+## @description  Stops the fake daemon JVM of a STOP case, also when the case left it paused.
+## @return       Exit 0.
+t_a5_jvm_stop() {
+  [ -n "$T_A5_JVM" ] || return 0
+  kill -s KILL "$T_A5_JVM" 2>/dev/null || true
+  wait "$T_A5_JVM" 2>/dev/null || true
+  T_A5_JVM=""
+}
+
 ## @description  Executes a command against the fake cluster using the fake bootstrap probe and
 ##               the fake JDK of client 0.
 ## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
@@ -9894,6 +10135,94 @@ t_group_a5_checks() {
   t_equals cluster_log_counts_no_line_of_a_recovery_window \
     "|PASS 0 yes|FAIL 1 yes yes|FAIL 1 yes yes" "$got"
   rm -f "$T_A5_STATE/logs-c0ffee00a502.txt" "$T_A5_STATE/window.txt"
+  # On a traced cluster, cluster.trace reads the recorded agent settings and the daemon log of each
+  # HBase server. Each wrong setting names its server and its fault. An untraced cluster gives SKIP.
+  dir="$(t_check_bundle trace)"
+  t_cluster_checks "$dir"
+  got="$(t_detail_of "$dir" cluster.trace)"
+  bad=""
+  for copy in good missing sampler executors service javaagent; do
+    dir="$(t_check_bundle "trace-$copy")"
+    printf 'PX_TRACE=1\n' >>"$dir/cluster/topology.env"
+    rm -f "$T_A5_STATE"/copy-out-*trace-agent.env
+    {
+      [ "$copy" = sampler ] || printf 'OTEL_TRACES_SAMPLER=parentbased_always_off\n'
+      [ "$copy" = executors ] || printf 'OTEL_INSTRUMENTATION_EXECUTORS_ENABLED=true\n'
+      printf 'OPENTELEMETRY_JAVAAGENT_PATH=/opt/px-tools/trace/opentelemetry-javaagent.jar\n'
+      [ "$copy" = service ] || printf 'OTEL_SERVICE_NAME=hbase-regionserver\n'
+    } >"$T_A5_STATE/copy-out-trace-agent.env"
+    [ "$copy" != missing ] || : >"$T_A5_STATE/copy-out-fails-trace-agent.env"
+    if [ "$copy" = javaagent ]; then
+      rm -f "$T_A5_STATE/logs-c0ffee00a501.txt"
+    else
+      printf '%s %s\n' '2026-01-01 00:00:00,000 INFO [main] util.ServerCommandLine:' \
+        'vmInputArguments=[-javaagent:/opt/px-tools/trace/opentelemetry-javaagent.jar, -Xmx1g]' \
+        >"$T_A5_STATE/logs-c0ffee00a501.txt"
+    fi
+    t_cluster_checks "$dir"
+    bad="$bad|$(t_detail_of "$dir" cluster.trace)"
+    [ "$copy" != good ] || bad="$bad $(t_exists "$dir/logs/trace-agent/regionserver-0.env")"
+  done
+  rm -f "$T_A5_STATE"/copy-out-*trace-agent.env "$T_A5_STATE/logs-c0ffee00a501.txt"
+  t_equals cluster_trace_skips_an_untraced_cluster \
+    "SKIP the cluster is not traced, topology.env holds no PX_TRACE=1" "$got"
+  t_equals cluster_trace_names_each_fault "|PASS 1 HBase servers load\
+ /opt/px-tools/trace/opentelemetry-javaagent.jar with the sampler parentbased_always_off yes|FAIL\
+ the trace agent settings are wrong: regionserver/0:no-trace-agent.env|FAIL the trace agent\
+ settings are wrong: regionserver/0:sampler|FAIL the trace agent settings are wrong:\
+ regionserver/0:executors|FAIL the trace agent settings are wrong: regionserver/0:service-name|FAIL\
+ the trace agent settings are wrong: regionserver/0:no-javaagent-in-log" "$bad"
+  # A wrong agent path names its fault. An HBase Master passes with its own service name, and the
+  # service name of a RegionServer is a fault on a Master.
+  bad=""
+  for copy in agentpath master masterservice; do
+    dir="$(t_check_bundle "trace-$copy")"
+    printf 'PX_TRACE=1\n' >>"$dir/cluster/topology.env"
+    rm -f "$T_A5_STATE"/copy-out-*trace-agent.env
+    line=/opt/px-tools/trace/opentelemetry-javaagent.jar
+    [ "$copy" != agentpath ] || line=/opt/other/opentelemetry-javaagent.jar
+    for key in regionserver hbase-master; do
+      want=$key
+      [ "$key" = hbase-master ] || want=hbase-regionserver
+      [ "$copy" != masterservice ] || want=hbase-regionserver
+      printf '%s\n' OTEL_TRACES_SAMPLER=parentbased_always_off \
+        OTEL_INSTRUMENTATION_EXECUTORS_ENABLED=true "OPENTELEMETRY_JAVAAGENT_PATH=$line" \
+        "OTEL_SERVICE_NAME=$want" >"$T_A5_STATE/copy-out-$key-trace-agent.env"
+    done
+    if [ "$copy" != agentpath ]; then
+      printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|||\n' c0ffee00a503 hbase-master \
+        px-selftest-hbase-master-1 running 'Up 3 minutes (healthy)' phoenix-harness:selftest \
+        hbase-master 1 0 >>"$T_A5_STATE/instances.txt"
+    fi
+    for key in c0ffee00a501 c0ffee00a503; do
+      printf '%s %s\n' '2026-01-01 00:00:00,000 INFO [main] util.ServerCommandLine:' \
+        'vmInputArguments=[-javaagent:/opt/px-tools/trace/opentelemetry-javaagent.jar, -Xmx1g]' \
+        >"$T_A5_STATE/logs-$key.txt"
+    done
+    t_cluster_checks "$dir"
+    bad="$bad|$(t_detail_of "$dir" cluster.trace)"
+    awk -F '|' '$1 != "c0ffee00a503"' "$T_A5_STATE/instances.txt" >"$T_A5_STATE/no-master.txt"
+    mv -f "$T_A5_STATE/no-master.txt" "$T_A5_STATE/instances.txt"
+  done
+  rm -f "$T_A5_STATE"/copy-out-*trace-agent.env "$T_A5_STATE"/logs-c0ffee00a50[13].txt
+  t_equals cluster_trace_checks_the_agent_path_and_the_master "|FAIL the trace agent settings are\
+ wrong: regionserver/0:agent-path|PASS 2 HBase servers load\
+ /opt/px-tools/trace/opentelemetry-javaagent.jar with the sampler parentbased_always_off|FAIL the\
+ trace agent settings are wrong: hbase-master/0:service-name" "$bad"
+  # The trace server is a harness service, so cluster.log keeps its log in the bundle and does not
+  # count its lines.
+  dir="$(t_check_bundle tracelog)"
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|||\n' c0ffee00a503 traceserver px-selftest-traceserver-1 \
+    running 'Up 3 minutes (healthy)' phoenix-harness:selftest traceserver 1 0 \
+    >>"$T_A5_STATE/instances.txt"
+  printf '2026-01-01 00:00:00,000 ERROR [writer] store: the store refused a batch\n' \
+    >"$T_A5_STATE/logs-c0ffee00a503.txt"
+  t_cluster_checks "$dir"
+  t_equals cluster_log_keeps_and_skips_the_trace_server "PASS yes yes" "$(t_severity_of "$dir" \
+    cluster.log) $(t_flag 'trace server, kept and not counted: traceserver/0' "$(t_detail_of \
+    "$dir" cluster.log)") $(t_exists "$dir/logs/instance/traceserver-0.log")"
+  rm -f "$T_A5_STATE/logs-c0ffee00a503.txt"
+  t_a5_state_reset
   # Unified JVM logging pads tag brackets to the widest tag set seen so far, so a GC pause line
   # following a safepoint line carries a right-padded [gc       ] tag.
   t_a5_state_reset
@@ -10597,70 +10926,71 @@ A5_EOF
   # CONT fires at an anchor that the driver opens only when it sees the pause, and the driver
   # ends only when the JVM runs again.
   t_a5_state_reset
-  printf '%s\n' "$T_SWEEP_JVM" >"$T_A5_STATE/jvm-pid"
+  t_a5_jvm_start
   t_a5_run jvm-probe --disrupt '+1,signal,regionserver,0,STOP' \
     --disrupt 'phase:paused@probe,signal,regionserver,0,CONT' -- cont
   run="$(t_bundle)"
   t_equals stop_recovers_at_its_cont "0 ok ok yes run 2 yes" "$T_STATUS $(t_manifest "$run" \
     /disruptions/0/state) $(t_manifest "$run" /disruptions/1/state) $(t_flag T \
-    "$(cat "$T_A5_STATE/jvm-states" 2>/dev/null)") $(t_proc_state "$T_SWEEP_JVM") $(awk \
+    "$(cat "$T_A5_STATE/jvm-states" 2>/dev/null)") $(t_proc_state "$T_A5_JVM") $(awk \
     -F '\t' '$1 == "action" && $6 == "CONT" { c = $2 }
     $1 == "recover" && $5 == "ok" { n++; r[$2] = $4 }
     END { print n + 0, (c > 0 && r[1] >= c) ? "yes" : "no" }' "$run/run-record.tsv")"
-  kill -s CONT "$T_SWEEP_JVM" 2>/dev/null
+  t_a5_jvm_stop
   # Verify that a STOP disruption left unresumed by the schedule receives an automatic CONT from
   # px-run at the end of the run verb, recorded as a distinct action in the run record. The driver
   # ends while the JVM is still paused.
   t_a5_state_reset
-  printf '%s\n' "$T_SWEEP_JVM" >"$T_A5_STATE/jvm-pid"
+  t_a5_jvm_start
   t_a5_run jvm-probe --disrupt '+1,signal,regionserver,0,STOP' -- stop
   run="$(t_bundle)"
   t_equals unresumed_stop_is_resumed_at_the_end "0 yes run yes 1 1" "$T_STATUS $(t_flag T \
-    "$(cat "$T_A5_STATE/jvm-states" 2>/dev/null)") $(t_proc_state "$T_SWEEP_JVM") $(t_flag \
+    "$(cat "$T_A5_STATE/jvm-states" 2>/dev/null)") $(t_proc_state "$T_A5_JVM") $(t_flag \
     'px-run resumes it' "$T_STDERR") $(awk -F '\t' '$1 == "action" && $6 == "CONT" &&
     $7 == "ok" { c++ } $1 == "recover" && $2 == 1 && $5 == "ok" { r++ }
     END { print c + 0, r + 0 }' "$run/run-record.tsv")"
-  kill -s CONT "$T_SWEEP_JVM" 2>/dev/null
+  t_a5_jvm_stop
   # Verify that the pause window between a STOP and its CONT rejects any intervening disruption:
   # because a paused RegionServer cannot respond, a region read or recovery gate for another entry
   # would otherwise wait up to PX_TIMEOUT_READY (left at its default here) and delay the CONT. The
   # intervening entry injects nothing, and the CONT is delivered on schedule. Both entries fire at
   # the anchor of the pause in the order of the schedule, so the QUIT always comes in the window.
-  # The CONT must come within one minute. The readiness bound is ten times longer, so a CONT that
-  # waits on a read of the paused server fails the case. The clock can have a resolution of one
-  # second, so the CONT and the STOP can have the same stamp. The row order proves that the CONT
-  # comes after the STOP.
+  # The CONT reuses the baseline of the STOP, so no region read falls strictly inside the window.
+  # The check uses the order of the rows and the times of the reads, not a bound on the length of
+  # the window. Thus a loaded host does not change the result.
   t_a5_state_reset
   t_shim_log_reset
-  printf '%s\n' "$T_SWEEP_JVM" >"$T_A5_STATE/jvm-pid"
+  t_a5_jvm_start
   t_a5_run jvm-probe --disrupt '+1,signal,regionserver,0,STOP' \
     --disrupt 'phase:paused@probe,signal,client,0,QUIT' \
     --disrupt 'phase:paused@probe,signal,regionserver,0,CONT' -- cont
   run="$(t_bundle)"
   t_equals pause_window_allows_only_its_cont "ok fail ok run yes 0 yes" "$(t_manifest "$run" \
     /disruptions/0/state) $(t_manifest "$run" /disruptions/1/state) $(t_manifest "$run" \
-    /disruptions/2/state) $(t_proc_state "$T_SWEEP_JVM") $(t_flag \
+    /disruptions/2/state) $(t_proc_state "$T_A5_JVM") $(t_flag \
     'regionserver/0 is paused until its CONT' "$T_STDERR") $(awk -F '\t' '
-    $1 == "action" && $6 == "STOP" { s = $2; sn = NR } $1 == "action" && $6 == "QUIT" { q++ }
-    $1 == "action" && $6 == "CONT" { c = $2; cn = NR }
-    END { print q + 0, (s > 0 && cn > sn && c >= s && c - s < 60000) ? "yes" : "no" }' \
-    "$run/run-record.tsv")"
-  kill -s CONT "$T_SWEEP_JVM" 2>/dev/null
+    FILENAME == ARGV[1] && $1 == "action" && $6 == "STOP" { s = $2; ns = FNR }
+    FILENAME == ARGV[1] && $1 == "action" && $6 == "QUIT" { q++ }
+    FILENAME == ARGV[1] && $1 == "action" && $6 == "CONT" { c = $2; nc = FNR }
+    FILENAME == ARGV[2] && $1 > s && $1 < c { w++ }
+    END { print q + 0, (s > 0 && ns > 0 && nc > ns && c >= s && w == 0) ? "yes" : "no" }' \
+    "$run/run-record.tsv" "$T_A5_STATE/region-count.log")"
+  t_a5_jvm_stop
   # Verify that when a STOP state check fails after the kill signal is sent, the JVM may still be
   # paused; the disruption fails without running a recovery gate, and px-run still sends CONT at
   # the end of the run verb.
   t_a5_state_reset
-  printf '%s\n' "$T_SWEEP_JVM" >"$T_A5_STATE/jvm-pid"
+  t_a5_jvm_start
   t_ps_stop_fails "$T_A5_STATE"
   t_a5_run jvm-probe --disrupt '+1,signal,regionserver,0,STOP' -- stop
   run="$(t_bundle)"
   t_equals failed_stop_is_resumed_at_the_end "fail yes run yes 1 0" "$(t_manifest "$run" \
     /disruptions/0/state) $(t_flag T "$(cat "$T_A5_STATE/jvm-states" 2>/dev/null)")\
- $(t_proc_state "$T_SWEEP_JVM") $(t_flag 'px-run resumes it' "$T_STDERR") $(awk -F '\t' '
+ $(t_proc_state "$T_A5_JVM") $(t_flag 'px-run resumes it' "$T_STDERR") $(awk -F '\t' '
     $1 == "action" && $6 == "CONT" && $7 == "ok" { c++ } $1 == "recover" && $2 == 1 { r++ }
     END { print c + 0, r + 0 }' "$run/run-record.tsv")"
   t_ps_stop_fails "$T_A5_STATE" off
-  kill -s CONT "$T_SWEEP_JVM" 2>/dev/null
+  t_a5_jvm_stop
   # Confirm that px-region-count in the container image sums regionCount across all RegionServers
   # and fails if any server does not respond.
   t_curl_body "http://regionserver-0:16030$rs" '{"beans":[{"regionCount" : 5}]}'
@@ -11919,7 +12249,7 @@ t_group_a6_tools() {
       '$1 == "ps" && $0 !~ /^ps -a --filter label=/' "$T_SHIM_LOG")"
   t_empty collector_tools_call_no_other_contract_function "$(grep -ho 'sb_[a-z_]*' \
     "$PX_HOME/lib/collect.sh" | LC_ALL=C sort -u | grep -vx -e sb_exec -e sb_load \
-    -e sb_scope_require)"
+    -e sb_logs -e sb_scope_require)"
   # Profiling captures cpu and alloc together in a single session at a 7919 us interval on each
   # RegionServer without frame-filtering or stack-truncation options, ensuring zero frames are
   # skipped. Client 0 and tooling 0 have no target JVM and are recorded as skipped.
@@ -12030,7 +12360,7 @@ t_a6_front_door() {
   local dir copy got before line pid
   t_a6_state_reset
   t_a6 "$T_BASH" "$T_BIN/px-collect" list
-  t_equals collect_list_names_the_six "0 profile jfr hiccup host container jmx" \
+  t_equals collect_list_names_the_seven "0 profile jfr hiccup host container jmx trace" \
     "$T_STATUS $(printf '%s\n' "$T_STDOUT" | cut -f 1 | tr '\n' ' ' | sed 's/ $//')"
   before="$(t_a6_collections)"
   t_a6 "$T_BASH" "$T_BIN/px-collect" start --collect host,container --class validation -n
@@ -17431,7 +17761,7 @@ t_group_k2_target() {
   bad=""
   for key in PX_K8S_TARGET PX_K8S_CONTEXT PX_CLUSTER_ID PX_PROJECT_PREFIX PX_K8S_STORAGE_CLASS \
     PX_K8S_REGISTRY PX_K8S_PULL_SECRET PX_K8S_NODE_SELECTOR PX_K8S_TOLERATIONS \
-    PX_K8S_DEDICATED_NODES PX_K8S_MESH PX_K8S_MESH_CORE; do
+    PX_K8S_DEDICATED_NODES PX_K8S_MESH PX_K8S_MESH_CORE PX_K8S_TRACE_SECRET; do
     grep -q "^| \`$key\` |" "$PX_HOME/docs/backends.md" || bad="$bad $key"
   done
   t_empty backends_md_lists_every_target_key "$bad"
@@ -18597,11 +18927,89 @@ t_group_k2_runs() {
   rm -f "$PX_OUT/state/px-k3d/scope-k3d-px.tsv" "$T_K1_A5/k3d-clusters.txt"
 }
 
+# The corpus holds each line outside a shell comment of each file in scope. Each line has the form
+# path:line:text, with the path relative to the root.
+## @description  Prints the scan corpus of a harness root (root).
+## @return       Writes the lines to stdout. Exit 0.
+t_scan_code() {
+  local file
+  find "$1/bin" "$1/lib" "$1/scripts" "$1/k8s" "$1/docker" "$1/drivers" "$1/suites" \
+    "$1/plugins" -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r file; do
+    t_in_scope "$file" || continue
+    grep -nH -vE '^[[:space:]]*#' "$file" | sed "s|^$1/||" || true
+  done
+}
+
+# The JAAS flag of the trace server holds the word login. The exemption removes only the exact
+# property name before its = sign, so each other login on the line still counts.
+## @description  Prints the lines of a scan corpus (text) that name a login.
+## @return       Writes the lines to stdout. Exit 0.
+t_login_lines() {
+  printf '%s\n' "$1" | sed 's/java\.security\.auth\.login\.config=/=/g' |
+    grep -E '(^|[^[:alnum:]_-])login([^[:alnum:]_-]|$)' || true
+}
+
+# The security keys of a secured store. Only the operator site files of the store directory set
+# them, so no code or template of the harness names one.
+T_STORE_KEYS_RE='hbase\.myclient\.|phoenix\.traceserver\.kerberos\.|hbase\.client\.keytab\.'
+T_STORE_KEYS_RE="$T_STORE_KEYS_RE"'|hbase\.security\.authentication'
+T_STORE_KEYS_RE="$T_STORE_KEYS_RE"'|hadoop\.security\.authentication'
+T_STORE_KEYS_RE="$T_STORE_KEYS_RE"'|hbase\.rpc\.tls\.|hbase\.client\.netty\.tls\.'
+T_STORE_KEYS_RE="$T_STORE_KEYS_RE"'|hbase\.zookeeper\.property\.(client\.secure|ssl\.)'
+T_STORE_KEYS_RE="$T_STORE_KEYS_RE"'|hbase\.zookeeper\.property\.clientCnxnSocket'
+T_STORE_KEYS_RE="$T_STORE_KEYS_RE"'|hbase\.(master|regionserver)\.kerberos\.principal'
+
+## @description  Prints the lines of a scan corpus (text) that name a security key of the store.
+## @return       Writes the lines to stdout. Exit 0.
+t_store_key_lines() { printf '%s\n' "$1" | grep -E "$T_STORE_KEYS_RE" || true; }
+
+# The store Secret of k3d is the one Secret that the harness makes. One function renders it, a
+# traced render with the site flag and a px-k3d record gate it, and only the provision calls it.
+# The label delete of secrets runs only behind the same record test.
+# shellcheck disable=SC2016 # The awk program is an argument of xargs.
+## @description  Prints each violation of the store Secret rules in the scan corpus of a harness
+##               root (root).
+## @return       Writes one violation per line to stdout. Exit 0.
+t_secret_render_violations() {
+  local file
+  find "$1/bin" "$1/lib" "$1/scripts" "$1/k8s" "$1/docker" "$1/drivers" "$1/suites" \
+    "$1/plugins" -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r file; do
+    t_in_scope "$file" && printf '%s\n' "$file"
+  done | tr '\n' '\0' | xargs -0 awk -v n="$((${#1} + 2))" -v fn=px_k8s_trace_store_secret_k3d '
+    FNR == 1 { f = ""; prev = ""; p = substr(FILENAME, n) }
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    /^[a-z_][a-z_0-9]*\(\) \{/ {
+      f = $1; sub(/\(\).*/, "", f); s = 0
+      if (f == fn) { d++; dp = p }
+      prev = $0; next }
+    /^\}/ { f = ""; prev = $0; next }
+    f != "" { s++ }
+    f == fn && s == 1 && $0 !~ /^[[:space:]]*px_k8s_trace_site [^|]+ \|\| return 0$/ {
+      print p ":" FNR ": the first statement is no traced render test" }
+    f == fn && s == 2 && $0 !~ /^[[:space:]]*px_k8s_k3d_record \|\| return 0$/ {
+      print p ":" FNR ": the second statement is no px-k3d record test" }
+    /kind: Secret([^[:alnum:]_]|$)/ {
+      k++; if (f != fn) print p ":" FNR ": kind: Secret outside " fn }
+    /apply[^#]* -f -([^[:alnum:]_.\/-]|$)/ && f != fn {
+      print p ":" FNR ": apply with -f - outside " fn }
+    index($0, fn) {
+      c++; if (f != "sb_provision" || p != "lib/backend/k8s.sh")
+        print p ":" FNR ": a caller outside sb_provision of the backend" }
+    /delete[^#]*secrets?([^[:alnum:]_]|$)|,secrets?([^[:alnum:]_]|$)/ {
+      if (f != "px_k8s_delete_owned" || prev !~ /px_k8s_k3d_record/)
+        print p ":" FNR ": a delete of secrets without the px-k3d record test" }
+    { prev = $0 }
+    END {
+      if (k != 1) print "kind: Secret on " k + 0 " lines"
+      if (d != 1 || dp != "lib/backend/k8s.sh") print fn " is not one function of the backend"
+      if (c < 1) print fn " has no caller" }'
+}
+
 ## @description  Verifies the px-k3d token class, registry clients, and static rules for cluster
 ##               create, push, login, and secrets.
 ## @return       Records test assertions. Exit 0.
 t_group_k2_boundary() {
-  local root="$T_WORK/scan-k2" hits names=() code file
+  local root="$T_WORK/scan-k2" hits names=() code file line bad
   printf '# K2: the boundary of the local cluster manager and the registry\n'
   mkdir -p "$root/bin" "$root/lib/backend" "$root/scripts"
   cat >"$root/bin/px-k3d" <<'K2_EOF'
@@ -18669,12 +19077,7 @@ K2_EOF
   # Audit non-comment source lines across the repository: only bin/px-k3d may invoke cluster
   # creation, only sb_image_push may push images to a registry, and no code may perform a registry
   # login or create a Kubernetes secret.
-  code="$(find "$PX_HOME/bin" "$PX_HOME/lib" "$PX_HOME/scripts" "$PX_HOME/k8s" \
-    "$PX_HOME/docker" "$PX_HOME/drivers" "$PX_HOME/suites" "$PX_HOME/plugins" -type f \
-    2>/dev/null | LC_ALL=C sort | while IFS= read -r file; do
-      t_in_scope "$file" || continue
-      grep -nH -vE '^[[:space:]]*#' "$file" | sed "s|^$PX_HOME/||" || true
-    done)"
+  code="$(t_scan_code "$PX_HOME")"
   t_empty k8s_backend_holds_no_cluster_create "$(grep -n 'cluster create' \
     "$PX_HOME/lib/backend/k8s.sh")"
   t_equals only_px_k3d_names_cluster_create "bin/px-k3d" "$(printf '%s\n' "$code" |
@@ -18683,10 +19086,80 @@ K2_EOF
     grep -cE 'px_compose_(engine|call)[^|]* push ') $(awk '/^[a-z_]+\(\) \{/ { f = $1 }
     /px_compose_(engine|call)[^|]* push / { sub(/\(\)/, "", f); print f }' \
     "$PX_HOME/lib/backend/compose.sh")"
-  t_empty no_registry_login_in_the_tree "$(printf '%s\n' "$code" |
-    grep -E '(^|[^[:alnum:]_-])login([^[:alnum:]_-]|$)')"
+  t_empty no_registry_login_in_the_tree "$(t_login_lines "$code")"
+  # The JAAS flag of the trace server is the one exemption. A registry login still fails the scan,
+  # also on a line that holds the flag.
+  bad=""
+  for line in 'docker login registry.invalid' 'login' \
+    'docker login -Djava.security.auth.login.config=/s/jaas.conf' \
+    'x=-Djava.security.auth.login.config=/s/jaas.conf && login' \
+    'x=-Djava.security.auth.login.configuration=/s/jaas.conf'; do
+    [ -n "$(t_login_lines "$code$PX_NL$line")" ] || bad="$bad [$line] passes;"
+  done
+  [ -z "$(t_login_lines "$code$PX_NL"'x=("-Djava.security.auth.login.config=/s/jaas.conf")')" ] ||
+    bad="$bad the JAAS flag fails;"
+  t_empty registry_login_mutations_fail_the_scan "$bad"
+  # The security keys of a secured store come only from the operator site files. A template copy
+  # with one such key fails the scan.
+  t_empty store_security_keys_only_from_the_operator "$(t_store_key_lines "$code")"
+  bad=""
+  mkdir -p "$root/keys/docker/image/conf/traceserver"
+  file="$root/keys/docker/image/conf/traceserver/hbase-site.xml.tmpl"
+  for line in hbase.zookeeper.property.client.secure \
+    hbase.zookeeper.property.ssl.keyStore.location hbase.zookeeper.property.clientCnxnSocket \
+    hbase.regionserver.kerberos.principal hbase.master.kerberos.principal hbase.myclient.keytab \
+    phoenix.traceserver.kerberos.principal \
+    hbase.client.keytab.file hbase.security.authentication hadoop.security.authentication \
+    hbase.rpc.tls.enabled hbase.client.netty.tls.enabled; do
+    { sed '$d' "$PX_HOME/docker/image/conf/traceserver/hbase-site.xml.tmpl" &&
+      printf '<property><name>%s</name><value>x</value></property>\n</configuration>\n' "$line"
+    } >"$file"
+    [ -n "$(t_store_key_lines "$(t_scan_code "$root/keys")")" ] || bad="$bad $line passes;"
+  done
+  t_empty store_security_key_mutations_fail_the_scan "$bad"
   t_empty no_secret_creation_in_the_tree "$(printf '%s\n' "$code" |
     grep -E 'create secret|kubectl create|px_k8s_call [0-9-]+ create ')"
+  # The store Secret of k3d is the one Secret of the tree. Each mutation of a copy of the backend
+  # breaks one rule and fails the scan.
+  t_empty secret_rendering_only_in_the_k3d_path "$(t_secret_render_violations "$PX_HOME")"
+  bad=""
+  for line in file function site record moved caller othercaller apply delete gate; do
+    rm -rf "$root/sec" && mkdir -p "$root/sec/lib/backend" "$root/sec/scripts"
+    file="$root/sec/lib/backend/k8s.sh"
+    cp "$PX_HOME/lib/backend/k8s.sh" "$file"
+    case "$line" in
+    file) printf '#!/usr/bin/env bash\nprintf "kind: Secret\\n"\n' >"$root/sec/scripts/x.sh" ;;
+    function) printf 'px_k8s_x() {\n  printf "kind: Secret\\n"\n}\n' >>"$file" ;;
+    site)
+      sed '/^  px_k8s_trace_site "\${2:-}" || return 0$/d' "$PX_HOME/lib/backend/k8s.sh" >"$file"
+      ;;
+    record) sed '/^  px_k8s_k3d_record || return 0$/d' "$PX_HOME/lib/backend/k8s.sh" >"$file" ;;
+    moved)
+      awk '/^  px_k8s_trace_site "\$\{2:-\}" \|\| return 0$/ { h = $0; next }
+        h != "" { print; print h; h = ""; next } { print }' "$PX_HOME/lib/backend/k8s.sh" >"$file"
+      ;;
+    caller) printf 'px_k8s_x() {\n  px_k8s_trace_store_secret_k3d apply d 60\n}\n' >>"$file" ;;
+    othercaller)
+      printf 'sb_provision() {\n  px_k8s_trace_store_secret_k3d apply d 60\n}\n' \
+        >"$root/sec/lib/backend/compose.sh"
+      ;;
+    apply) printf 'px_k8s_x() {\n  px_k8s_call 60 apply -f - <d\n}\n' >>"$file" ;;
+    delete) printf 'px_k8s_x() {\n  px_k8s_call 60 delete secrets -l a=b\n}\n' >>"$file" ;;
+    gate)
+      sed 's/ && px_k8s_k3d_record; then$/; then/' "$PX_HOME/lib/backend/k8s.sh" >"$file"
+      ;;
+    esac
+    if cmp -s "$file" "$PX_HOME/lib/backend/k8s.sh" && [ "$line" != file ] &&
+      [ "$line" != othercaller ]; then
+      bad="$bad $line changes nothing;"
+    elif [ -z "$(t_secret_render_violations "$root/sec")" ]; then
+      bad="$bad $line passes;"
+    fi
+  done
+  rm -rf "$root/sec" && mkdir -p "$root/sec/lib/backend"
+  cp "$PX_HOME/lib/backend/k8s.sh" "$root/sec/lib/backend/k8s.sh"
+  [ -z "$(t_secret_render_violations "$root/sec")" ] || bad="$bad the copy fails;"
+  t_empty secret_rendering_mutations_fail_the_scan "$bad"
   t_empty k8s_contract_has_32_functions "$(t_backend_verbs "$PX_HOME/lib/backend/k8s.sh")\
 $(t_backend_verbs "$PX_HOME/lib/backend/compose.sh")$([ "$(sb_contract_functions | grep -c .)" \
     = 32 ] || echo count)"
@@ -19486,8 +19959,10 @@ t_group_host_sizing() {
   cp "$T_ENVD/host-24g.env" "$file"
   t_a2 "PX_LOCAL_ENV=$file" "$T_BASH" "$T_GEN" --class validation --cluster hlocal
   names="$(grep -oE '^PX_[A-Z0-9_]+' "$T_ENVD/host-24g.env" | sort | tr '\n' ' ')"
-  t_equals local_env_copy_is_host_none "0 none $names" "$T_STATUS $(awk -F '\t' \
-    '$1 == "host" { print $2 }' "$T_A2_OUT/deploy/hlocal/sizing.tsv" 2>/dev/null)\
+  # The trace server values count only in a traced render, so this render names none of them.
+  t_equals local_env_copy_is_host_none "0 none $(grep -oE '^PX_[A-Z0-9_]+' \
+    "$T_ENVD/host-24g.env" | grep -v '^PX_TRACESERVER_' | sort | tr '\n' ' ')" "$T_STATUS \
+$(awk -F '\t' '$1 == "host" { print $2 }' "$T_A2_OUT/deploy/hlocal/sizing.tsv" 2>/dev/null)\
  $(t_env_value "$T_A2_OUT/deploy/hlocal/topology.env" PX_SIZING_OVERRIDES | tr ' ' '\n' |
       sort | tr '\n' ' ')"
   T_HOST=("${keep[@]}")
@@ -20007,6 +20482,3756 @@ t_group_resources() {
 }
 
 # ---------------------------------------------------------------------------
+# Tracing switches, the trace decision and the traced sizing
+# ---------------------------------------------------------------------------
+
+# The trace cases use their own image tag, so a fixture record never touches the record of the
+# default image.
+T_TRACE_TAG=px-harness:trace-selftest
+
+# The arguments are the out root, the topology file of a base render, and the trace agent row. An
+# empty agent row writes no row.
+## @description  Writes the staging record of the trace image tag under an output root.
+## @return       Writes the record path to stdout. Exit 0.
+t_trace_record() {
+  local record rows
+  record="$1/images/$(px_image_stage_name "$T_TRACE_TAG").staged.tsv"
+  mkdir -p "${record%/*}"
+  rows="$(t_rows 2 image_tag "$T_TRACE_TAG" hbase_profile "$(t_env_value "$2" \
+    PX_PHOENIX_HBASE_PROFILE)" hbase_version "$(t_env_value "$2" PX_DIST_HBASE_VERSION)" \
+    hadoop_version "$(t_env_value "$2" PX_DIST_HADOOP_VERSION)" zookeeper_version 3.8.4 \
+    hbase_hadoop_version 3.3.6)"
+  [ -z "$3" ] || rows="$rows$PX_NL$(t_rows 2 trace_agent "$3")"
+  printf '%s\n' "$rows" >"$record"
+  printf '%s\n' "$record"
+}
+
+## @description  Prints the limit and the heap of one service from the service table of a render
+##               (deployment directory, service).
+## @return       Writes "limit heap" to stdout. Exit 0.
+t_trace_service() {
+  awk -F '\t' -v s="$2" '$1 == s { print $6 " " $7 }' "$1/services.tsv" 2>/dev/null
+}
+
+# A PX_TRACE=0 render must stay byte identical to a render on the harness before tracing. A traced
+# render needs a staging record with a trace agent version, and it changes the sizing digest.
+## @description  Verifies the trace switches, the trace decision from the staging record, the
+##               traced role and sizing rows, the topology lines and the agent memory.
+## @return       Records test assertions. Exit 0.
+t_group_trace_switch() {
+  local off on k8s record bad="" pair got base value want tag="-e PX_IMAGE_TAG=$T_TRACE_TAG"
+  printf '# Tracing: the switches, the trace decision and the traced sizing\n'
+  # With PX_TRACE=0 the generator reads no other trace switch, so even invalid values give the
+  # same render as the defaults on both backends.
+  t_gen --class validation --cluster tr-off
+  off="$T_WORK/trace-off" && rm -rf "$off" && cp -R "$T_A2_OUT/deploy/tr-off" "$off"
+  t_gen --class validation --cluster tr-off -e PX_TRACE=0 -e PX_TRACE_UI=7 \
+    -e PX_TRACE_STATEMENT_TEXT=yes -e PX_TRACE_AGENT_MIB=0 -e PX_TRACESERVER_MEM_MIB=
+  t_equals trace_off_reads_no_trace_switch "0 same" "$T_STATUS $(diff -r "$off" \
+    "$T_A2_OUT/deploy/tr-off" >/dev/null && printf same)"
+  t_mgen --class validation --cluster tr-off
+  rm -rf "$off-k8s" && cp -R "$T_K8S_OUT/deploy-k8s/tr-off" "$off-k8s"
+  t_mgen --class validation --cluster tr-off -e PX_TRACE=0 -e PX_TRACE_UI=7 \
+    -e PX_TRACE_AGENT_MIB=0
+  t_equals trace_off_reads_no_trace_switch_on_k8s "0 same" "$T_STATUS $(diff -r "$off-k8s" \
+    "$T_K8S_OUT/deploy-k8s/tr-off" >/dev/null && printf same)"
+  t_equals trace_off_render_names_no_trace "0 0" "$(grep -rli trace "$off" "$off-k8s" |
+    grep -c .) $(grep -c traceserver "$off/compose.yaml")"
+  t_gen --class validation --cluster tr-bad -e PX_TRACE=2
+  t_equals trace_switch_takes_zero_or_one "2 yes" "$T_STATUS $(t_flag "PX_TRACE='2' must be 0" \
+    "$T_STDERR")"
+
+  # An image without a staging record, with no trace agent row, or with the agent version none,
+  # gives an untraced render.
+  # That render equals the PX_TRACE=0 render of the same image, so the digest stays untraced.
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-skip $tag
+  base="$T_A2_OUT/deploy/tr-skip"
+  rm -rf "$off" && cp -R "$base" "$off"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-skip $tag -e PX_TRACE=1
+  t_equals trace_without_a_record_renders_untraced "0 same" "$T_STATUS $(diff -r "$off" \
+    "$base" >/dev/null && printf same)"
+  # An untraced decision still checks the trace request, so a bad switch value fails at once.
+  got=""
+  for value in PX_TRACE_UI=2 PX_TRACE_AGENT_MIB=0; do
+    # shellcheck disable=SC2086
+    t_gen --class validation --cluster tr-skip $tag -e PX_TRACE=1 -e "$value"
+    [ "$T_STATUS $(t_flag "${value%%=*}=" "$T_STDERR")" = "2 yes" ] ||
+      got="$got $value without a record gives $T_STATUS;"
+  done
+  # The record also gives the version set of the image, so the untraced render is made again.
+  record="$(t_trace_record "$T_A2_OUT" "$off/topology.env" none)"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-skip $tag
+  bad=""
+  [ "$T_STATUS" = 0 ] || bad="base render gives $T_STATUS;"
+  rm -rf "$off" && cp -R "$base" "$off"
+  for pair in none ""; do
+    t_trace_record "$T_A2_OUT" "$off/topology.env" "$pair" >/dev/null
+    # shellcheck disable=SC2086
+    t_gen --class validation --cluster tr-skip $tag -e PX_TRACE=1
+    [ "$T_STATUS $(diff -r "$off" "$base" >/dev/null && printf same)" = "0 same" ] ||
+      bad="$bad trace_agent [$pair] gives $T_STATUS or renders traced;"
+    for value in PX_TRACE_UI=2 PX_TRACE_AGENT_MIB=0; do
+      # shellcheck disable=SC2086
+      t_gen --class validation --cluster tr-skip $tag -e PX_TRACE=1 -e "$value"
+      [ "$T_STATUS $(t_flag "${value%%=*}=" "$T_STDERR")" = "2 yes" ] ||
+        got="$got $value with trace_agent [$pair] gives $T_STATUS;"
+    done
+  done
+  t_empty trace_agent_none_renders_untraced "$bad"
+  t_empty trace_switches_fail_on_an_untraced_decision "$got"
+
+  # A record with an agent version gives a traced render. The trace server role, the trace row of
+  # the sizing record and the topology lines appear, and the digest changes.
+  t_trace_record "$T_A2_OUT" "$off/topology.env" 2.11.0 >/dev/null
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-on $tag -e PX_TRACE=1
+  on="$T_A2_OUT/deploy/tr-on"
+  t_equals traced_render_adds_the_sizing_rows "0 role traceserver 1 1024 512 64 -|trace on \
+servers cluster" "$T_STATUS $(grep -E '^(role.traceserver|trace)' "$on/sizing.tsv" \
+    2>/dev/null | tr '\t' ' ' | paste -sd '|' -)"
+  bad="" got="$(t_env_value "$off/topology.env" PX_SIZING_DIGEST) $(t_env_value \
+    "$on/topology.env" PX_SIZING_DIGEST)"
+  [[ $got =~ ^([0-9a-f]{16})\ ([0-9a-f]{16})$ ]] && [ "${got% *}" != "${got#* }" ] ||
+    bad="the digests [$got] do not differ"
+  t_empty traced_render_changes_the_digest "$bad"
+  t_equals traced_topology_names_the_trace "1 cluster 0 1 1 2.11.0 0" "$(t_env_value \
+    "$on/topology.env" PX_TRACE PX_TRACE_STORE PX_TRACE_STORE_SITE PX_TRACE_UI \
+    PX_TRACE_STATEMENT_TEXT PX_TRACE_AGENT_VERSION) $(grep -c 'jdbc\|PX_TRACE_STORE_URL' \
+    "$on/topology.env")"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-on $tag -e PX_TRACE=1 -e PX_TRACE_UI=0 \
+    -e PX_TRACE_STATEMENT_TEXT=0
+  t_equals traced_topology_records_the_modes "0 0 0" "$T_STATUS $(t_env_value \
+    "$on/topology.env" PX_TRACE_UI PX_TRACE_STATEMENT_TEXT)"
+  t_equals traced_render_runs_the_trace_server "1 ingest http" "$(grep -c \
+    '^  traceserver-0:' "$on/compose.yaml" 2>/dev/null) $(sed -n \
+    's/^PX_PORT_TRACESERVER_\([A-Z]*\)=.*/\1/p' "$on/ports.generated.env" 2>/dev/null |
+    tr '[:upper:]' '[:lower:]' | paste -sd ' ' -)"
+
+  # The agent memory adds to the limits of the Master, each RegionServer and the client. The heaps
+  # and the untraced roles stay the same, and the memory totals count the trace server too.
+  got="$(for pair in hbase-master-0 regionserver-0 regionserver-2 client-0 tooling-0 \
+    zookeeper-0; do printf '%s %s|' "$(t_trace_service "$off" "$pair")" \
+    "$(t_trace_service "$on" "$pair")"; done)"
+  t_equals agent_memory_raises_only_the_traced_limits "1024 512 1120 512|2048 1280 2144 1280|\
+2048 1280 2144 1280|2048 1536 2144 1536|512 256 512 256|768 512 768 512|" "$got"
+  t_equals agent_memory_reaches_the_container_and_the_totals "2144m 1504 17120" "$(sed -n \
+    '/^  regionserver-0:/,/^  [a-z]/s/^    mem_limit: //p' "$on/compose.yaml" 2>/dev/null)\
+ $(($(t_env_value "$on/topology.env" PX_TOPOLOGY_MEM_MIB) - $(t_env_value "$off/topology.env" \
+    PX_TOPOLOGY_MEM_MIB))) $(t_env_value "$on/topology.env" PX_TOPOLOGY_MEM_MIB)"
+  t_equals agent_memory_reaches_the_compose_environment "1120 2144 2144 1024" "$(for pair in \
+    hbase-master-0 regionserver-0 client-0 traceserver-0; do t_compose_env_of "$on" "$pair" |
+      sed -n 's/^PX_MEM_MIB=//p'; done | paste -sd ' ' -)"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-on $tag -e PX_TRACE=1 -e PX_TRACE_AGENT_MIB=256
+  t_equals agent_memory_follows_its_switch "2304 1280 role regionserver 3 2304 1280 256 -" \
+    "$(t_trace_service "$on" regionserver-0) $(grep '^role.regionserver' "$on/sizing.tsv" |
+      tr '\t' ' ')"
+
+  # A trace request needs the sizing of the trace server, and the host sizing check names it.
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-on $tag -e PX_TRACE=1 -e PX_TRACESERVER_MEM_MIB=
+  t_equals traced_render_requires_the_trace_server_sizing "2 yes yes" "$T_STATUS $(t_flag \
+    'these values are unset: PX_TRACESERVER_MEM_MIB:' "$T_STDERR") $(t_flag 'pass --config' \
+    "$T_STDERR")"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-on $tag -e PX_TRACE=1 -e PX_TRACESERVER_HEAP_MIB=1024
+  t_equals trace_server_sizing_keeps_heap_below_the_limit "2 yes" "$T_STATUS $(t_flag \
+    'role traceserver' "$T_STDERR")"
+
+  # A trace request checks its switches, and it refuses the external target.
+  bad=""
+  for pair in PX_TRACE_UI=2 PX_TRACE_STATEMENT_TEXT=yes PX_TRACE_AGENT_MIB=0 \
+    PX_TRACE_AGENT_MIB=1g; do
+    # shellcheck disable=SC2086
+    t_gen --class validation --cluster tr-on $tag -e PX_TRACE=1 -e "$pair"
+    [ "$T_STATUS $(t_flag "${pair%%=*}=" "$T_STDERR")" = "2 yes" ] ||
+      bad="$bad $pair gives $T_STATUS;"
+  done
+  t_empty trace_switches_follow_their_grammars "$bad"
+  t_gen --class validation --cluster tr-ext -e PX_PHERF=1 -e PX_PHERF_TARGET=external \
+    -e PX_PHERF_ZOOKEEPER=zk1.tr.invalid:2181 -e PX_TRACE=1
+  t_equals trace_refuses_the_external_target "2 yes" "$T_STATUS $(t_flag \
+    'PX_TRACE=1 needs the harness target' "$T_STDERR")"
+  t_trace_record "$T_A2_OUT" "$off/topology.env" "bad\$version" >/dev/null
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-on $tag -e PX_TRACE=1
+  t_equals trace_agent_version_follows_the_grammar "2 yes" "$T_STATUS $(t_flag \
+    'holds the trace agent' "$T_STDERR")"
+
+  # The large host file sizes the trace server too, and the traced total matches its header. A
+  # trace server value from -e is a departure only when the role renders.
+  t_trace_record "$T_A2_OUT" "$off/topology.env" 2.11.0 >/dev/null
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-48g $tag --config "$PX_HOME/docker/env/host-48g.env" \
+    -e PX_TRACE=1
+  got="$T_STATUS $(t_env_value "$T_A2_OUT/deploy/tr-48g/topology.env" PX_TOPOLOGY_MEM_MIB)\
+ [$(t_env_value "$T_A2_OUT/deploy/tr-48g/topology.env" PX_SIZING_OVERRIDES)]\
+ $(t_trace_service "$T_A2_OUT/deploy/tr-48g" traceserver-0)"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-48g $tag --config "$PX_HOME/docker/env/host-48g.env" \
+    -e PX_TRACESERVER_MEM_MIB=3072
+  got="$got|$T_STATUS [$(t_env_value "$T_A2_OUT/deploy/tr-48g/topology.env" \
+    PX_SIZING_OVERRIDES)]"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-48g $tag --config "$PX_HOME/docker/env/host-48g.env" \
+    -e PX_TRACESERVER_MEM_MIB=3072 -e PX_TRACE=1
+  t_equals trace_server_departures_count_only_when_traced "0 36064 [] 2048 1536|0 []|0\
+ [PX_TRACESERVER_MEM_MIB]" "$got|$T_STATUS [$(t_env_value \
+    "$T_A2_OUT/deploy/tr-48g/topology.env" PX_SIZING_OVERRIDES)]"
+  rm -f "$record"
+
+  # On Kubernetes the role renders at its table position, and no other file changes its name.
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster tr-k8s $tag
+  k8s="$T_K8S_OUT/deploy-k8s/tr-k8s"
+  got="$(cd "$k8s" 2>/dev/null && find . -name '*.yaml' | LC_ALL=C sort)"
+  record="$(t_trace_record "$T_K8S_OUT" "$k8s/topology.env" 2.11.0)"
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster tr-k8s $tag -e PX_TRACE=1
+  t_equals traced_k8s_render_adds_the_trace_server "0 ./manifests/29-traceserver.yaml 2144 yes" \
+    "$T_STATUS $(diff <(printf '%s\n' "$got") <(cd "$k8s" 2>/dev/null && find . -name \
+      '*.yaml' | LC_ALL=C sort) | sed -n 's/^> //p' | paste -sd ' ' -) $(awk -F '\t' \
+      '$2 == "regionserver" { print $5 }' "$k8s/requests.tsv" 2>/dev/null) $(t_flag \
+      "$(printf 'role\ttraceserver\t1\t1024\t512\t64\t')" "$(cat "$k8s/sizing.tsv" \
+      2>/dev/null)")"
+  # Each pod limit, pod request, CPU value and memory environment follows the traced limit of the
+  # service table, and so does the request summary.
+  bad="" got=""
+  for pair in hbase-master regionserver client traceserver; do
+    value="$(awk -F '\t' -v s="$pair-0" '$1 == s { print $6 }' "$k8s/services.tsv" 2>/dev/null)"
+    got="${got:+$got }$value" value=${value:-0}
+    want="$(((value * 250 + 1023) / 1024))m"
+    want="${value}Mi ${value}Mi $want $want $value $value"
+    value="$(awk '/^ *requests:$/ { b = "r"; next } /^ *limits:$/ { b = "l"; next }
+      b && /^ *cpu:/ { c[b] = $2; next } b && /^ *memory:/ { m[b] = $2; next } { b = "" }
+      END { print m["l"], m["r"], c["l"], c["r"] }' "$(t_k8s_role_file "$k8s" "$pair")" \
+      2>/dev/null) $(t_k8s_env_of "$k8s" "$pair" 0 2>/dev/null | sed -n 's/^PX_MEM_MIB=//p') \
+$(awk -F '\t' -v r="$pair" '$2 == r || $2 == r "-0" { print $5 }' "$k8s/requests.tsv" 2>/dev/null)"
+    [ "$value" = "$want" ] || bad="$bad $pair [$value] wants [$want];"
+  done
+  t_equals traced_k8s_pods_follow_the_agent_memory "1120 2144 2144 1024|" "$got|$bad"
+  rm -f "$record"
+}
+
+# The build and stage cases change the tree fixture only for their own run. They stage their own
+# image tag and restore the build record of the default tree at the end.
+T_TRACE_BUILD_TAG=px-harness:trace-build-selftest
+
+## @description  Stages the trace build image tag (argument...) with the digest and distribution
+##               pins of the fixture archives.
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
+t_trace_stage() {
+  t_a2 "PX_IMAGE_BASE_JDK11_SHA256_ARM64=$(printf '1%.0s' $(seq 1 64))" \
+    "PX_IMAGE_BASE_JDK17_SHA256_ARM64=$(printf '7%.0s' $(seq 1 64))" \
+    "PX_IMAGE_BASE_JDK21_SHA256_ARM64=$(printf '2%.0s' $(seq 1 64))" \
+    "PX_DIST_HBASE_2_6_7_SHA512_ARM64=$(px_sha512 "$T_A2/dist-src/hbase-2.6.7.tar.gz")" \
+    "PX_DIST_HADOOP_3_4_3_SHA512_ARM64=$(px_sha512 "$T_A2/dist-src/hadoop-3.4.3.tar.gz")" \
+    "PX_IMAGE_TAG=$T_TRACE_BUILD_TAG" "$T_BASH" "$PX_HOME/scripts/stage-artifacts.sh" "$@"
+}
+
+# A tree has the trace server only when its sources declare the parts. Build output in target/
+# never counts. A missing part is a skip, so the build and the stage pass without the trace layer.
+## @description  Verifies the trace modules of the build and the trace rows of the build record. It
+##               also verifies the staging of the trace layer and its overlay check.
+## @return       Records test assertions. Exit 0.
+t_group_trace_build() {
+  local tree="$T_A2/tree" bp="$PX_HOME/scripts/build-phoenix.sh" jdk="$T_A2/jdk/17"
+  local ctx module text bad="" pctx path record="$T_A2_OUT/build/phoenix/build.tsv"
+  local trace=",phoenix-tracing-sampler,phoenix-trace-server,phoenix-assembly -am"
+  local pherf="$tree/phoenix-pherf-distributed" ptag=px-pherf:trace-build-selftest
+  local tarball=phoenix-hbase-2.6-5.4.0-SNAPSHOT-trace.tar.gz pair
+  local server=phoenix-trace-server-5.4.0-SNAPSHOT-runnable.jar
+  printf '# Tracing: the build and the staging of the trace layer\n'
+  ctx="$T_A2_OUT/images/$(px_image_stage_name "$T_TRACE_BUILD_TAG")"
+  pctx="$T_A2_OUT/images/$(px_image_stage_name "$ptag")"
+  cp -p "$tree/pom.xml" "$T_A2/trace-root-pom.xml"
+  mkdir -p "$T_A2_OUT/build/jhiccup"
+  [ -s "$T_A2_OUT/build/jhiccup/jHiccup.jar" ] ||
+    printf 'fake jHiccup\n' >"$T_A2_OUT/build/jhiccup/jHiccup.jar"
+  # Only target/ residue of another build sits in the module directories.
+  for module in phoenix-tracing-sampler phoenix-trace-server phoenix-assembly; do
+    mkdir -p "$tree/$module/target"
+  done
+  printf 'old\n' >"$tree/phoenix-tracing-sampler/target/phoenix-tracing-sampler-5.4.0-SNAPSHOT.jar"
+  printf 'old\n' >"$tree/phoenix-trace-server/target/$server"
+  printf 'old\n' >"$tree/phoenix-assembly/target/$tarball"
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -e PX_TRACE=1 -n
+  t_equals trace_residue_plans_no_trace_module "0 no yes" "$T_STATUS $(t_flag \
+    phoenix-tracing-sampler "$(printf '%s\n' "${T_STDOUT//\\/}" | grep "^plan${PX_TAB}maven")") \
+$(t_flag "trace_skip${PX_TAB}tree phoenix-tracing-sampler/pom.xml phoenix-trace-server/pom.xml \
+phoenix-assembly/pom.xml phoenix-assembly/src/build/package-to-tar-trace.xml" "$T_STDOUT")"
+  # The skip is a warning that names the missing parts, in the plan and in the build.
+  text="PX_TRACE=1 skipped: the tree has no trace server modules, the tree $tree lacks"
+  text="$text phoenix-tracing-sampler/pom.xml phoenix-trace-server/pom.xml"
+  t_contains trace_residue_plan_warns_with_the_missing_parts "$text" "$T_STDERR"
+  : >"$T_A2_MVN_LOG"
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -e PX_TRACE=1
+  t_equals trace_residue_builds_without_trace_rows "0 no 0 tree" "$T_STATUS $(t_flag \
+    phoenix-trace-server "$(cat "$T_A2_MVN_LOG")") $(grep -c \
+    '^trace_tarball\|^traceserver_jar' "$T_A2_OUT/build/phoenix/build.tsv") $(t_build_record \
+    trace_skip)"
+  t_contains trace_residue_build_warns_with_the_missing_parts "$text" "$T_STDERR"
+  # Staging without the trace artifact rows passes no trace argument and records no agent.
+  t_shim_log_reset
+  t_trace_stage -e PX_TRACE=1
+  text="$(cat "$T_SHIM_LOG")"
+  t_equals trace_skip_tree_stages_no_trace_layer "0 none tree no no no" "$T_STATUS $(t_tsv_values \
+    "$ctx.staged.tsv" trace_agent trace_skip) $(t_flag PX_STAGED_TRACE "$text") $(t_exists \
+    "$ctx/dist/$tarball") $(t_exists "$ctx/phoenix/$server")"
+  # The image of that tree renders PX_TRACE=1 as the PX_TRACE=0 cluster, with the same digest, and
+  # the render records the skip reason tree.
+  t_a2 "$T_BASH" "$T_BIN/px-cluster" --cluster tr-tree --class validation \
+    -e "PX_IMAGE_TAG=$T_TRACE_BUILD_TAG" render "${T_HOST[@]}"
+  rm -rf "$T_WORK/trace-tree-off" && cp -R "$T_A2_OUT/deploy/tr-tree" "$T_WORK/trace-tree-off"
+  t_a2 "$T_BASH" "$T_BIN/px-cluster" --cluster tr-tree --class validation \
+    -e "PX_IMAGE_TAG=$T_TRACE_BUILD_TAG" -e PX_TRACE=1 render "${T_HOST[@]}"
+  t_equals trace_skip_tree_renders_the_untraced_cluster "0 same yes yes" "$T_STATUS $(diff -r \
+    -x render.env "$T_WORK/trace-tree-off" "$T_A2_OUT/deploy/tr-tree" >/dev/null &&
+    printf same) $(t_flag "PX_TRACE_SKIP='tree'" "$(cat "$T_A2_OUT/deploy/tr-tree/render.env" \
+    2>/dev/null)") $(t_flag 'PX_TRACE=1 skipped: the tree has no trace server modules' \
+    "$T_STDERR")"
+  rm -rf "$T_WORK/trace-tree-off" "$T_A2_OUT/deploy/tr-tree"
+  t_trace_stage --stage-only -e PX_TRACE=0
+  t_equals trace_switch_off_records_the_switch "0 none switch" "$T_STATUS $(t_tsv_values \
+    "$ctx.staged.tsv" trace_agent trace_skip)"
+  t_a2 "$T_BASH" "$T_BIN/px-cluster" build --tree "$tree" -e PX_TRACE=1 -n
+  t_equals trace_cluster_build_plans_the_skip "0 yes" "$T_STATUS $(t_flag \
+    "trace_skip${PX_TAB}tree phoenix-tracing-sampler" "$T_STDOUT")"
+  t_contains trace_cluster_build_warns_with_the_missing_parts "PX_TRACE=1 skipped: the tree has\
+ no trace server modules, the tree lacks phoenix-tracing-sampler/pom.xml" "$T_STDERR"
+  t_a2 "$T_BASH" "$T_BIN/px-cluster" build --tree "$tree" -n
+  t_equals trace_cluster_build_off_plans_no_skip "0 no no" "$T_STATUS $(t_flag trace_skip \
+    "$T_STDOUT") $(t_flag 'PX_TRACE=1 skipped' "$T_STDERR")"
+
+  # Module poms alone are not enough, because the root pom must also list the modules.
+  for module in phoenix-tracing-sampler phoenix-trace-server phoenix-assembly; do
+    printf '<project/>\n' >"$tree/$module/pom.xml"
+  done
+  mkdir -p "$tree/phoenix-assembly/src/build"
+  printf '<assembly/>\n' >"$tree/phoenix-assembly/src/build/package-to-tar-trace.xml"
+  touch -t 202001010000 "$tree"/phoenix-tracing-sampler/pom.xml \
+    "$tree"/phoenix-trace-server/pom.xml "$tree"/phoenix-assembly/pom.xml \
+    "$tree/phoenix-assembly/src/build/package-to-tar-trace.xml"
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -e PX_TRACE=1 -n
+  t_equals trace_tree_needs_the_root_modules "0 no yes" "$T_STATUS $(t_flag "$trace" \
+    "${T_STDOUT//\\/}") $(t_flag "tree <module>phoenix-tracing-sampler</module> \
+<module>phoenix-trace-server</module>" "$T_STDOUT")"
+  awk '/^  <profiles>/ { print "  <modules>"; print "    <module>phoenix-tracing-sampler</module>"
+    print "    <module>phoenix-trace-server</module>"; print "  </modules>" } 1' \
+    "$T_A2/trace-root-pom.xml" >"$tree/pom.xml"
+  touch -t 202001010000 "$tree/pom.xml"
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -e PX_TRACE=1 -n
+  t_equals trace_tree_builds_the_trace_modules "0 yes no" "$T_STATUS $(t_flag "$trace" \
+    "${T_STDOUT//\\/}") $(t_flag trace_skip "$T_STDOUT")"
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -n
+  t_equals trace_switch_off_builds_no_trace_module "0 no" "$T_STATUS $(t_flag \
+    phoenix-trace-server "$T_STDOUT")"
+  t_a2 "$T_BASH" "$T_BIN/px-cluster" build --tree "$tree" -e PX_TRACE=1 -n
+  t_equals trace_cluster_build_plans_no_skip_on_a_full_tree "0 no no" "$T_STATUS $(t_flag \
+    trace_skip "$T_STDOUT") $(t_flag 'PX_TRACE=1 skipped' "$T_STDERR")"
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -e PX_TRACE=1
+  t_equals trace_tree_records_the_trace_artifacts "0 $tree/phoenix-assembly/target/$tarball \
+$tree/phoenix-trace-server/target/$server 0" "$T_STATUS $(t_build_record trace_tarball \
+    traceserver_jar) $(grep -c '^trace_skip' "$T_A2_OUT/build/phoenix/build.tsv")"
+
+  # Both trace artifacts join the freshness check, so a stale one stops the staging.
+  bad=""
+  for path in "$tree/phoenix-trace-server/target/$server" \
+    "$tree/phoenix-assembly/target/$tarball"; do
+    touch -t 201901010000 "$path"
+    t_trace_stage --stage-only -e PX_TRACE=1
+    touch "$path"
+    [ "$T_STATUS $(t_flag "freshness: the SNAPSHOT jar $path is older than" "$T_STDERR")" = \
+      "1 yes" ] || bad="$bad ${path##*/} gives $T_STATUS;"
+  done
+  t_empty trace_staging_checks_the_trace_freshness "$bad"
+  # A build record with only one trace artifact row stages no layer.
+  cp -p "$record" "$T_A2/trace-build.tsv"
+  grep -v "^traceserver_jar$PX_TAB" "$T_A2/trace-build.tsv" >"$record"
+  t_shim_log_reset
+  t_trace_stage -e PX_TRACE=1
+  cp -p "$T_A2/trace-build.tsv" "$record"
+  t_equals trace_one_artifact_row_stages_no_layer "0 none switch no no" "$T_STATUS \
+$(t_tsv_values "$ctx.staged.tsv" trace_agent trace_skip) $(t_flag PX_STAGED_TRACE \
+    "$(cat "$T_SHIM_LOG")") $(t_exists "$ctx/dist/$tarball")"
+  # A build without the switch writes neither trace rows nor a skip row, so a traced staging
+  # records the switch as the reason.
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree"
+  t_shim_log_reset
+  t_trace_stage -e PX_TRACE=1
+  t_equals trace_untraced_build_stages_as_switch "0 none switch no no no" "$T_STATUS \
+$(t_tsv_values "$ctx.staged.tsv" trace_agent trace_skip) $(t_flag PX_STAGED_TRACE \
+    "$(cat "$T_SHIM_LOG")") $(t_exists "$ctx/dist/$tarball") $(t_exists "$ctx/phoenix/$server")"
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -e PX_TRACE=1
+
+  # A traced staging checks the overlay, passes both trace arguments and records the agent.
+  t_shim_log_reset
+  t_trace_stage -e PX_TRACE=1
+  text="$(cat "$T_SHIM_LOG")"
+  t_equals trace_staging_records_the_agent "0 2.30.0 0 yes yes" "$T_STATUS $(t_tsv_values \
+    "$ctx.staged.tsv" trace_agent) $(grep -c '^trace_skip' "$ctx.staged.tsv" 2>/dev/null) \
+$(t_flag "--build-arg PX_STAGED_TRACE=dist/$tarball " "$text") $(t_flag \
+    "--build-arg PX_STAGED_TRACESERVER=phoenix/$server " "$text")"
+  t_shim_log_reset
+  t_trace_stage -e PX_TRACE=0
+  text="$(cat "$T_SHIM_LOG")"
+  t_equals trace_switch_off_stages_no_trace_layer "0 none switch no no" "$T_STATUS \
+$(t_tsv_values "$ctx.staged.tsv" trace_agent trace_skip) $(t_flag PX_STAGED_TRACE "$text") \
+$(t_exists "$ctx/dist/$tarball")"
+  # The pherf image gets the agent tarball but no trace server jar, and its record names the agent.
+  mkdir -p "$pherf/src/main/bin" "$pherf/src/main/conf"
+  printf '<project/>\n' >"$pherf/pom.xml"
+  printf '#!/usr/bin/env bash\necho fake\n' >"$pherf/src/main/bin/pherf-distributed.sh"
+  printf 'status = warn\n' >"$pherf/src/main/conf/log4j2.properties"
+  touch -t 202001010000 "$pherf/pom.xml" "$pherf/src/main/bin/pherf-distributed.sh" \
+    "$pherf/src/main/conf/log4j2.properties"
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree" -e PX_TRACE=1 -e PX_PHERF=1
+  t_a2 "PX_DIST_HBASE_2_6_7_SHA512_ARM64=$(px_sha512 "$T_A2/dist-src/hbase-2.6.7.tar.gz")" \
+    "PX_IMAGE_BASE_JRE17_SHA256_ARM64=sha256:$(printf 'e%.0s' $(seq 1 64))" \
+    "PX_PHERF_IMAGE_TAG=$ptag" "$T_BASH" "$PX_HOME/scripts/stage-artifacts.sh" --image pherf \
+    --stage-only -e PX_TRACE=1
+  t_equals trace_pherf_image_gets_the_agent_layer_only "0 2.30.0 yes no" "$T_STATUS $(t_tsv_values \
+    "$pctx.staged.tsv" trace_agent) $(t_exists "$pctx/dist/$tarball") $(t_exists \
+    "$pctx/phoenix/$server")"
+  # The overlay check refuses each fault of the tarballs, so the image is not built.
+  bad=""
+  for pair in "extra:overlay: dist/$tarball holds README, which is not part of the trace layer" \
+    "nospi:overlay: phoenix-tracing-sampler-5.4.0-SNAPSHOT.jar holds no META-INF/services/" \
+    "binlib:overlay: phoenix-hbase-2.6-5.4.0-SNAPSHOT-bin.tar.gz holds lib/trace" \
+    "nonotice:overlay: dist/$tarball holds no lib/trace/NOTICE" \
+    "outside:overlay: dist/$tarball holds phoenix-hbase-2.6-5.4.0-SNAPSHOT-bin/conf/x outside \
+lib/trace" \
+    "twoagents:overlay: dist/$tarball holds opentelemetry-javaagent-2.31.0.jar, which is not \
+part of the trace layer" \
+    "twice:overlay: dist/$tarball holds NOTICE more than once" \
+    "nobin:overlay: the build made no phoenix-hbase-2.6-5.4.0-SNAPSHOT-bin.tar.gz beside $tarball" \
+    "badbin:integrity: phoenix-hbase-2.6-5.4.0-SNAPSHOT-bin.tar.gz does not list as a gzip tar \
+archive"; do
+    t_a2 "PX_BUILD_JAVA_HOME=$jdk" "PX_FAKE_MVN_TRACE=${pair%%:*}" "$T_BASH" "$bp" \
+      --tree "$tree" -e PX_TRACE=1
+    t_trace_stage --stage-only -e PX_TRACE=1
+    [ "$T_STATUS $(t_flag "${pair#*:}" "$T_STDERR") $(t_exists "$ctx.staged.tsv")" = \
+      "1 yes no" ] || bad="$bad ${pair%%:*} gives $T_STATUS;"
+  done
+  t_empty trace_overlay_check_refuses_a_bad_tarball "$bad"
+
+  # The image unpacks the layer and links the versioned jars to fixed names.
+  text="$(cat "$PX_HOME/$PX_DEPLOY_SUBDIR/image/Dockerfile")"
+  bad=""
+  # shellcheck disable=SC2016 # The patterns hold the literal text of the Dockerfile.
+  for pair in 'ARG PX_STAGED_TRACE=' 'ARG PX_STAGED_TRACESERVER=' \
+    "-C \"\$trace\" --strip-components=3" 'trace=/out/px-tools/trace' \
+    'for link in opentelemetry-javaagent phoenix-tracing-sampler; do' \
+    'if [ "$#" != 1 ] || [ ! -s "$1" ]; then' 'ln -s "${1##*/}" "$trace/$link.jar"' \
+    "ln -s \"\${PX_STAGED_TRACESERVER##*/}\" \"\$trace/phoenix-trace-server.jar\"" \
+    'test -s "$trace/opentelemetry-javaagent.jar"' 'test -s "$trace/phoenix-tracing-sampler.jar"' \
+    'test -s "$trace/phoenix-trace-server.jar"' \
+    'needs PX_STAGED_TRACE and PX_STAGED_TRACESERVER'; do
+    case "$text" in
+    *"$pair"*) ;;
+    *) bad="$bad [$pair]" ;;
+    esac
+  done
+  t_empty trace_image_links_the_fixed_names "$bad"
+
+  for module in phoenix-tracing-sampler phoenix-trace-server phoenix-assembly \
+    phoenix-pherf-distributed; do
+    rm -rf "${tree:?}/$module"
+  done
+  cp -p "$T_A2/trace-root-pom.xml" "$tree/pom.xml"
+  rm -rf "$ctx" "$ctx.staged.tsv" "$pctx" "$pctx.staged.tsv" "$T_A2/trace-build.tsv"
+  t_a2 "PX_BUILD_JAVA_HOME=$jdk" "$T_BASH" "$bp" --tree "$tree"
+}
+
+# ---------------------------------------------------------------------------
+# Tracing: the image runtime of the trace server and of the agents
+# ---------------------------------------------------------------------------
+
+# The fixture holds a JDK whose java logs each call, and a trace layer. It also holds an HBase home
+# whose launcher writes its environment, and a Phoenix home with the jars of the classpath.
+## @description  Writes the launch fixture of the trace server under a root directory (root).
+## @return       Exit 0.
+t_trace_image_fixture() {
+  local root=$1 lib="$1/hbase/lib/client-facing-thirdparty" jar
+  rm -rf "${root:?}"
+  mkdir -p "$root/jdk/17/bin" "$root/tools/trace" "$root/hbase/bin" "$lib" \
+    "$root/phoenix/client" "$root/phoenix/server" "$root/java" "$root/conf" "$root/logs" \
+    "$root/data" "$root/net" "$root/curl-bin" "$root/empty" "$root/timeout-bin"
+  cat >"$root/jdk/17/bin/java" <<'A2_EOF'
+#!/usr/bin/env bash
+# A fixture JDK for the trace server. It writes its arguments one per line to
+# a file named after the subcommand, and it adds the subcommand to the call
+# log. The init subcommand passes, fails or hangs as the init file says.
+dir=${PX_FAKE_JAVA_DIR:?}
+sub="" prev=""
+for arg; do
+  [ "$prev" != org.apache.phoenix.traceserver.TraceServerMain ] || sub=$arg
+  prev=$arg
+done
+printf '%s\n' "$@" >"$dir/${sub:-none}.args"
+printf '%s\n' "${sub:-none}" >>"$dir/calls"
+if [ "$sub" = init ]; then
+  case "$(cat "$dir/init" 2>/dev/null)" in
+  fail) exit 1 ;;
+  hang) exec sleep 30 ;;
+  esac
+fi
+exit 0
+A2_EOF
+  cat >"$root/hbase/bin/hbase" <<'A2_EOF'
+#!/usr/bin/env bash
+# A fixture HBase launcher. It writes its environment to the log directory.
+env | LC_ALL=C sort >"$PX_LOG_DIR/hbase.env"
+A2_EOF
+  cat >"$root/curl-bin/curl" <<'A2_EOF'
+#!/usr/bin/env bash
+# A fixture curl that fails with the status that PX_FAKE_CURL_STATUS names.
+exit "${PX_FAKE_CURL_STATUS:-7}"
+A2_EOF
+  cat >"$root/agent-env.sh" <<'A2_EOF'
+#!/usr/bin/env bash
+# A fixture that prints the agent settings of an instance (role, index), a
+# separator line, and the recorded subset. Its first argument names the image
+# library.
+. "$1/lib/image.sh" || exit 2
+settings="$(img_trace_agent_env "$2" "$3")" || exit "$?"
+printf '%s\n--\n' "$settings"
+img_trace_agent_record "$settings"
+A2_EOF
+  cat >"$root/agent-apply.sh" <<'A2_EOF'
+#!/usr/bin/env bash
+# A fixture that applies the agent settings of an instance (role, index). Its
+# first argument names the image library, and its fourth argument names the
+# log directory. It then prints its environment.
+. "$1/lib/image.sh" || exit 2
+img_trace_agent_apply "$2" "$3" "$4" || exit "$?"
+env | LC_ALL=C sort
+A2_EOF
+  cat >"$root/owned-keys.sh" <<'A2_EOF'
+#!/usr/bin/env bash
+# A fixture that prints the trace server keys that the harness owns, one per
+# line. Its first argument names the image library.
+. "$1/lib/image.sh" || exit 2
+printf '%s\n' $IMG_TRACE_OWNED
+A2_EOF
+  cat >"$root/trace-check.sh" <<'A2_EOF'
+#!/usr/bin/env bash
+# A fixture that runs one trace store check with a trivial command. Its gate
+# deadline is the number of seconds from now that its second argument names.
+. "$1/lib/image.sh" || exit 2
+IMG_TRACE_CHECK=(true)
+status=0
+img_check_trace_store "$((SECONDS + $2))" || status=$?
+printf '%s\n' "$IMG_REASON"
+exit "$status"
+A2_EOF
+  cat >"$root/timeout-bin/timeout" <<'A2_EOF'
+#!/usr/bin/env bash
+# A fixture timeout. It logs its arguments, drops the kill option and the
+# bound, and runs the command.
+printf '%s\n' "$*" >>"${PX_FAKE_TIMEOUT_LOG:?}"
+shift 3
+exec "$@"
+A2_EOF
+  chmod +x "$root/jdk/17/bin/java" "$root/hbase/bin/hbase" "$root/curl-bin/curl" \
+    "$root/agent-env.sh" "$root/agent-apply.sh" "$root/owned-keys.sh" "$root/trace-check.sh" \
+    "$root/timeout-bin/timeout"
+  printf 'jar\n' >"$root/tools/trace/phoenix-trace-server-5.4.0-SNAPSHOT-runnable.jar"
+  ln -s phoenix-trace-server-5.4.0-SNAPSHOT-runnable.jar \
+    "$root/tools/trace/phoenix-trace-server.jar"
+  for jar in opentelemetry-javaagent.jar phoenix-tracing-sampler.jar; do
+    printf 'jar\n' >"$root/tools/trace/$jar"
+  done
+  # The library holds two OpenTelemetry jars and a jar that no pattern of the classpath names.
+  for jar in log4j-slf4j2-impl-2.25.3 log4j-core-2.25.3 log4j-api-2.25.3 log4j-1.2-api-2.25.3 \
+    jul-to-slf4j-1.7.36 jcl-over-slf4j-1.7.36 opentelemetry-api-1.49.0 \
+    opentelemetry-context-1.49.0 slf4j-api-1.7.36; do
+    printf 'jar\n' >"$lib/$jar.jar"
+  done
+  # The sources jar sorts first, so only the pattern of the launcher keeps it off the classpath.
+  for jar in bson-4.11.1 phoenix-client-embedded-hbase-2.6-5.4.0-SNAPSHOT-sources \
+    phoenix-client-embedded-hbase-2.6-5.4.0-SNAPSHOT; do
+    printf 'jar\n' >"$root/phoenix/client/$jar.jar"
+  done
+}
+
+## @description  Prints jar names (one per line on stdin) without their versions and suffixes.
+## @return       Writes one name per line to stdout. Exit 0.
+t_trace_stem() { sed -E 's/(-[0-9][0-9.]*(-[A-Za-z]+)*)?\.jar$//'; }
+
+## @description  Prints the flags of a java command (one per line on stdin) in the form that the
+##               parity case compares. That form is --name=value, and only the name of a -D flag.
+## @return       Writes one flag per line to stdout. Exit 0.
+t_trace_flag_names() {
+  awk '
+    function out(f) { if (f ~ /^-D/) sub(/=.*/, "", f); print f }
+    pending != "" {
+      if ($0 !~ /^-/) { out(pending "=" $0); pending = ""; next }
+      out(pending); pending = ""
+    }
+    /^--[a-z-]+$/ { pending = $0; next }
+    NF { out($0) }
+    END { if (pending != "") out(pending) }'
+}
+
+# The parity case reads the launch of the trace server from the Python launch scripts of a tree.
+# The flag lines omit the -cp and -Dpsql. flags. The jar lines follow the order of the classpath
+# after the configuration entries.
+## @description  Lists the reference launch of the trace server in a tree (tree root).
+## @return       Writes "flag FLAG" lines for the module flags and the literal flags of java_cmd,
+##               then "jar PATTERN" and "jars PATTERN" lines. Exit 0.
+t_trace_parity_ref() {
+  local ts="$1/bin/traceserver.py" pu="$1/bin/phoenix_utils.py" var line pattern kind
+  awk '/jvm_module_flags = "-/ { f = 1 }
+    f { line = $0; gsub(/jvm_module_flags = |["\\]/, "", line); print line }
+    f && /"$/ && !/= "-/ { exit }' "$pu" | tr ' ' '\n' | sed '/^$/d' | sed 's/^/flag /'
+  awk '/^def java_cmd/ { f = 1; next } f && /^(def |if )/ { f = 0 } f' "$ts" |
+    grep -oE "'-[-A-Za-z][^']*'" | tr -d "'" | grep -vE '^(-cp|-Dpsql\.)' | sed 's/^/flag /'
+  awk '/entries = \[/ { f = 1 } f { print } f && /\]/ { exit }' "$ts" |
+    grep -oE 'phoenix_utils\.[a-z0-9_]+' | sed 's/^phoenix_utils\.//' | while IFS= read -r var; do
+    case "$var" in hbase_conf_dir | hadoop_conf) continue ;; esac
+    grep -E "^ *$var *\+?=.*_PATTERN" "$pu" | while IFS= read -r line; do
+      kind=jar
+      case "$line" in *findFiles*) kind=jars ;; esac
+      for pattern in $(printf '%s\n' "$line" | grep -oE '[A-Z0-9_]+_PATTERN[0-9]*'); do
+        printf '%s %s\n' "$kind" "$(sed -n "s/^ *$pattern = \"\(.*\)\"$/\1/p" "$pu" | sed -n 1p)"
+      done
+    done | awk '!seen[$0]++'
+  done
+}
+
+# A "jar" line names the first match of its pattern, and a "jars" line names every match, as in
+# bin/phoenix_utils.py.
+## @description  Lists the fixture jars (fixture root) that the reference lines on stdin select.
+## @return       Writes one jar name per line in the order of the classpath. Exit 0.
+t_trace_parity_jars() {
+  local root=$1 kind pattern dir jar
+  while read -r kind pattern; do
+    case "$kind" in
+    jar | jars) ;;
+    *) continue ;;
+    esac
+    case "$pattern" in
+    phoenix-trace-server-*) dir="$root/tools/trace" ;;
+    phoenix-client-* | bson-*) dir="$root/phoenix/client" ;;
+    *) dir="$root/hbase/lib/client-facing-thirdparty" ;;
+    esac
+    for jar in "$dir"/$pattern; do
+      [ -f "$jar" ] || continue
+      printf '%s\n' "${jar##*/}"
+      [ "$kind" = jars ] || break
+    done
+  done
+}
+
+# The gate cases need a timeout command, because each init attempt runs under one. The launcher
+# cases read the arguments that the fixture java writes during the gate cases.
+## @description  Verifies the gate and the launcher of the trace server (root, render, env...).
+## @return       Records test assertions. Exit 0.
+t_trace_image_launch() {
+  local root=$1 on=$2 lib="$1/hbase/lib/client-facing-thirdparty" ts=() master mkey start got
+  local want line tree bad args cpath count main=org.apache.phoenix.traceserver.TraceServerMain
+  shift 2
+  ts=("$@")
+  # With the cluster store, the gate waits for the HBase Master first.
+  master="http://hbase-master-0:$(t_env_value "$on/ports.generated.env" \
+    PX_PORT_HBASE_MASTER_HTTP)/jmx?qry=Hadoop:service=HBase,name=Master,sub=Server"
+  mkey="${T_A2_CURL_DIR:?}/$(printf '%s' "$master" | LC_ALL=C tr -c 'A-Za-z0-9' '_')"
+  rm -f "$root/java/calls" "$mkey"
+  printf 'ok\n' >"$root/java/init"
+  t_in_service "$on" traceserver-0 "${ts[@]}" PX_TIMEOUT_READY=1 -- "$T_BASH" \
+    "$T_IMG/entrypoint.sh"
+  t_equals trace_gate_waits_for_the_master "4 yes no" "$T_STATUS $(t_flag \
+    'traceserver does not start: hbase-master' "$T_STDERR") $(t_exists "$root/java/calls")"
+  t_curl_body "$master" '{"beans":[{"tag.isActiveMaster" : "true", "numRegionServers" : 9,
+"masterFinishedInitializationTime" : 1}]}'
+  t_in_service "$on" traceserver-0 "${ts[@]}" PX_TIMEOUT_READY=5 -- "$T_BASH" \
+    "$T_IMG/entrypoint.sh"
+  t_equals trace_gate_runs_init_then_serve "0 init serve yes" "$T_STATUS $(paste -sd ' ' \
+    "$root/java/calls" 2>/dev/null) $(t_flag 'trace-store: the trace store is ready' \
+    "$T_STDERR")"
+  rm -f "$root/java/calls"
+  printf 'fail\n' >"$root/java/init"
+  t_in_service "$on" traceserver-0 "${ts[@]}" PX_TIMEOUT_READY=1 -- "$T_BASH" \
+    "$T_IMG/entrypoint.sh"
+  t_equals trace_gate_retries_a_failed_init "4 yes yes no" "$T_STATUS $(t_flag \
+    'the trace store check failed with exit 1' "$T_STDERR") $(t_flag init \
+    "$(cat "$root/java/calls" 2>/dev/null)") $(t_flag serve "$(cat "$root/java/calls" \
+    2>/dev/null)")"
+  # Each init attempt runs under the bound of the gate deadline, so a hung store never holds the
+  # gate. Without the bound, the hung init of the fixture holds the gate for 30 s.
+  rm -f "$root/java/calls"
+  printf 'hang\n' >"$root/java/init"
+  start=$SECONDS
+  t_in_service "$on" traceserver-0 "${ts[@]}" PX_TRACE_STORE=external PX_TIMEOUT_READY=2 -- \
+    "$T_BASH" "$T_IMG/entrypoint.sh"
+  t_equals trace_gate_bounds_each_init "4 yes no yes" "$T_STATUS $(t_flag \
+    'the trace store check timed out after' "$T_STDERR") $(t_flag serve "$(cat \
+    "$root/java/calls" 2>/dev/null)") $([ $((SECONDS - start)) -lt 20 ] && echo yes ||
+    echo no)"
+  # The external store needs no HBase Master.
+  rm -f "$root/java/calls" "$mkey"
+  printf 'ok\n' >"$root/java/init"
+  t_in_service "$on" traceserver-0 "${ts[@]}" PX_TRACE_STORE=external PX_TIMEOUT_READY=1 -- \
+    "$T_BASH" "$T_IMG/entrypoint.sh"
+  t_equals trace_gate_skips_the_master_for_an_external_store "0 init serve no" "$T_STATUS \
+$(paste -sd ' ' "$root/java/calls" 2>/dev/null) $(t_flag 'waiting for hbase-master' \
+    "$T_STDERR")"
+
+  # The launcher ends with the two otel flags, the main class and the subcommand. Only serve
+  # gets the shutdown hook flag, and no command gets a JDBC URL.
+  got="$(tail -n 6 "$root/java/init.args" 2>/dev/null | paste -sd ' ' -)|$(tail -n 4 \
+    "$root/java/serve.args" 2>/dev/null | paste -sd ' ' -)"
+  t_equals trace_launcher_ends_with_the_otel_flags "-Dotel.javaagent.enabled=false \
+-Dotel.sdk.disabled=true $main init --retention-days 1|-Dotel.javaagent.enabled=false \
+-Dotel.sdk.disabled=true $main serve" "$got"
+  t_equals trace_launcher_flags "no yes 0 yes yes yes" "$(t_flag \
+    -Dlog4j2.shutdownHookEnabled=false "$(cat "$root/java/init.args" 2>/dev/null)") $(t_flag \
+    -Dlog4j2.shutdownHookEnabled=false "$(cat "$root/java/serve.args" 2>/dev/null)") $(cat \
+    "$root/java/init.args" "$root/java/serve.args" 2>/dev/null | grep -ci jdbc) $(t_flag \
+    --add-exports=java.base/sun.net.dns=ALL-UNNAMED "$(cat "$root/java/serve.args" \
+    2>/dev/null)") $(t_flag "-Dlog4j2.configurationFile=file:$root/conf/log4j2.properties" \
+    "$(cat "$root/java/serve.args" 2>/dev/null)") $(t_flag "$(sed -n 1p "$root/conf/jvm.opts" \
+    2>/dev/null)" "$(sed -n 1p "$root/java/serve.args" 2>/dev/null)")"
+  want="$root/conf:$root/tools/trace/phoenix-trace-server.jar"
+  for line in log4j-slf4j2-impl-2.25.3 log4j-core-2.25.3 log4j-api-2.25.3 \
+    log4j-1.2-api-2.25.3 jul-to-slf4j-1.7.36 jcl-over-slf4j-1.7.36 opentelemetry-api-1.49.0 \
+    opentelemetry-context-1.49.0; do
+    want="$want:$lib/$line.jar"
+  done
+  want="$want:$root/phoenix/client/bson-4.11.1.jar"
+  want="$want:$root/phoenix/client/phoenix-client-embedded-hbase-2.6-5.4.0-SNAPSHOT.jar"
+  t_equals trace_launcher_classpath "$want" "$(sed -n '/^-cp$/{n;p;}' "$root/java/serve.args" \
+    2>/dev/null)"
+  # The fixed flags between jvm.opts and the main class follow bin/traceserver.py, and the flags
+  # of serve differ only by the shutdown hook flag.
+  cpath=$want
+  count="$(grep -c . "$root/conf/jvm.opts" 2>/dev/null)"
+  got=""
+  for line in init serve; do
+    got="$got|$(grep . "$root/conf/jvm.opts" 2>/dev/null | cmp -s - <(head -n "$count" \
+      "$root/java/$line.args" 2>/dev/null) && echo same) $(tail -n +"$((count + 1))" \
+      "$root/java/$line.args" 2>/dev/null | paste -sd ' ' -)"
+  done
+  want="--add-exports=java.base/sun.net.dns=ALL-UNNAMED"
+  want="$want --add-exports=java.base/sun.net.util=ALL-UNNAMED -cp $cpath"
+  want="$want -Dproc_phoenixtraceserver"
+  want="$want -Dlog4j2.configurationFile=file:$root/conf/log4j2.properties"
+  args="-Dotel.javaagent.enabled=false -Dotel.sdk.disabled=true $main"
+  t_equals trace_launcher_fixed_flags "|same $want $args init --retention-days 1|same $want \
+-Dlog4j2.shutdownHookEnabled=false $args serve" "$got"
+
+  # The parity case compares the launcher with bin/traceserver.py and bin/phoenix_utils.py of the
+  # tree. It compares flag names and the artifacts of the classpath without their versions. The
+  # -Dpsql. flags and the harness options of jvm.opts are the exceptions. An older tree has a
+  # bin/traceserver.py of another server, so the case also needs the main class of the launcher.
+  tree=${T_TRACE_PARITY_TREE:-$PX_TREE_ROOT}
+  if [ -z "$tree" ] || [ ! -f "$tree/bin/traceserver.py" ] ||
+    [ ! -f "$tree/bin/phoenix_utils.py" ]; then
+    t_skip trace_launcher_matches_traceserver_py "the tree has no bin/traceserver.py"
+  elif ! grep -qF "$main" "$tree/bin/traceserver.py"; then
+    t_skip trace_launcher_matches_traceserver_py "the bin/traceserver.py of the tree is older"
+  else
+    line="$(t_trace_parity_ref "$tree")"
+    want="$(printf '%s\n' "$line" | sed -n 's/^flag //p' | t_trace_flag_names |
+      LC_ALL=C sort -u)"
+    args="$(awk -v m="$main" '$0 == m { exit } { print }' "$root/java/serve.args" 2>/dev/null |
+      awk '$0 == "-cp" { skip = 1; next } skip { skip = 0; next } { print }')"
+    # The harness options are the jvm.opts flags that the reference does not name.
+    got="$(LC_ALL=C comm -23 <(t_trace_flag_names <"$root/conf/jvm.opts" | LC_ALL=C sort -u) \
+      <(printf '%s\n' "$want"))"
+    got="$(LC_ALL=C comm -3 <(printf '%s\n' "$want") <(printf '%s\n' "$args" |
+      t_trace_flag_names | LC_ALL=C sort -u | LC_ALL=C comm -23 - <(printf '%s\n' "$got")))"
+    bad="$(printf '%s\n' "$line" | t_trace_parity_jars "$root" | t_trace_stem | paste -sd ' ' -)"
+    want="$(sed -n '/^-cp$/{n;p;}' "$root/java/serve.args" 2>/dev/null | tr ':' '\n' | sed 1d |
+      sed 's|.*/||' | t_trace_stem | paste -sd ' ' -)"
+    t_equals trace_launcher_matches_traceserver_py "|$bad" "$got|$want"
+  fi
+
+  # The store flags follow the log4j flag and come before the serve flag, for init and for serve.
+  # Each flag needs its own file on the store mount, and the launcher never reads the file.
+  rm -rf "${root:?}/store-flags" && mkdir -p "$root/store-flags"
+  got=""
+  for line in none krb5.conf jaas.conf jaas-only; do
+    case "$line" in
+    none) ;;
+    jaas-only) rm -f "$root/store-flags/krb5.conf" ;;
+    *) printf 'canary-%s\n' "$line" >"$root/store-flags/$line" ;;
+    esac
+    rm -f "$root/java/init.args" "$root/java/serve.args"
+    t_in_service "$on" traceserver-0 "${ts[@]}" "IMG_TRACE_STORE_DIR=$root/store-flags" \
+      PX_TRACE_STORE=external PX_TIMEOUT_READY=1 -- "$T_BASH" "$T_IMG/entrypoint.sh"
+    got="$got|$T_STATUS"
+    for count in init serve; do
+      got="$got $(awk -v m="$main" '$0 == m { exit } f { print } /^-Dlog4j2\.configurationFile=/ {
+        f = 1 }' "$root/java/$count.args" 2>/dev/null | sed "s|$root/store-flags|S|" |
+        paste -sd ',' -)"
+    done
+  done
+  want="-Dotel.javaagent.enabled=false,-Dotel.sdk.disabled=true"
+  t_equals trace_launcher_store_flags_follow_the_files "|0 $want\
+ -Dlog4j2.shutdownHookEnabled=false,$want|0 -Djava.security.krb5.conf=S/krb5.conf,$want\
+ -Djava.security.krb5.conf=S/krb5.conf,-Dlog4j2.shutdownHookEnabled=false,$want|0\
+ -Djava.security.krb5.conf=S/krb5.conf,-Djava.security.auth.login.config=S/jaas.conf,$want\
+ -Djava.security.krb5.conf=S/krb5.conf,-Djava.security.auth.login.config=S/jaas.conf,\
+-Dlog4j2.shutdownHookEnabled=false,$want|0 -Djava.security.auth.login.config=S/jaas.conf,$want\
+ -Djava.security.auth.login.config=S/jaas.conf,-Dlog4j2.shutdownHookEnabled=false,$want" "$got"
+  t_empty trace_launcher_never_prints_a_store_file "$(cat "$root/java/init.args" \
+    "$root/java/serve.args" "$root/logs"/* 2>/dev/null | grep canary)"
+}
+
+# The image cases run the trace server role of a traced render with fixture homes. The fixture
+# java answers the store check, so the gate, the launcher and the probes run without a JVM. The
+# cases also cover the name check, the ordered overlays, the API reader, the client arming tool
+# and the agent settings of the HBase servers.
+## @description  Verifies the image runtime of the trace server and of the server agents.
+## @return       Records test assertions. Exit 0.
+t_group_trace_image() {
+  local root="$T_A2/trace-image" out="$T_A2/render" tag="-e PX_IMAGE_TAG=$T_TRACE_TAG"
+  local base on record ingest http text key bad got want line ov env=() ts=() owned bound apath
+  local client_url store
+  local props='([aA]ddress|bind-host|hostname|quorum|defaultFS|rootdir)'
+  local hosts='0\.0\.0\.0|(zookeeper|namenode|secondarynamenode|datanode|resourcemanager'
+  local run=20261213T101010Z-ab12 hex='0123456789abcdef0123456789abcdef'
+  hosts="$hosts|nodemanager|jobhistory|hbase-master|regionserver|client|tooling|setup"
+  hosts="$hosts|traceserver)-[0-9]"
+  printf '# Tracing: the image runtime of the trace server and of the agents\n'
+  t_trace_image_fixture "$root"
+  owned="$("$T_BASH" "$root/owned-keys.sh" "$T_IMG" 2>/dev/null)"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-img $tag
+  base="$T_WORK/trace-image-base" && rm -rf "${base:?}" && cp -R "$T_A2_OUT/deploy/tr-img" "$base"
+  record="$(t_trace_record "$T_A2_OUT" "$base/topology.env" 2.11.0)"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-img $tag -e PX_TRACE=1
+  on="$T_A2_OUT/deploy/tr-img"
+  ingest="$(t_env_value "$on/ports.generated.env" PX_PORT_TRACESERVER_INGEST)"
+  http="$(t_env_value "$on/ports.generated.env" PX_PORT_TRACESERVER_HTTP)"
+  t_equals trace_image_render_is_traced "0 yes yes" "$T_STATUS $([[ $ingest =~ ^[0-9]+$ ]] &&
+    echo yes || echo no) $([[ $http =~ ^[0-9]+$ ]] && echo yes || echo no)"
+
+  # The fragment merges into the hbase-site.xml of the role. Every harness owned key carries the
+  # final marker, and the tuning keys stay open to a plug-in overlay.
+  t_render "$on" traceserver-0
+  text="$(tr -d ' \n' <"$out/hbase-site.xml" 2>/dev/null)"
+  bad=""
+  # The default store URL is the client URL that the same role renders.
+  client_url="$(sed -n 's/^phoenix\.jdbc\.url=//p' "$out/phoenix-client.properties" 2>/dev/null)"
+  [ -n "$client_url" ] || bad=" phoenix.jdbc.url"
+  for key in ingest.authentication=none ingest.bind.address=0.0.0.0 \
+    http.bind.address=0.0.0.0 http.authentication=none http.ssl.enabled=false \
+    security.allow-insecure=true security.require-secure-listeners=false retention.days=1 \
+    "server.id=traceserver-0:$ingest" server.service.names=hbase-regionserver,hbase-master \
+    "jdbc.url=$client_url"; do
+    case "$text" in
+    *"<name>phoenix.traceserver.${key%%=*}</name><value>${key#*=}</value><final>true</final>"*) ;;
+    *) bad="$bad ${key%%=*}" ;;
+    esac
+  done
+  t_equals trace_fragment_renders_for_the_role "0 yes yes" "$T_STATUS $(t_flag \
+    '<name>hbase.zookeeper.quorum</name>' "$text") $(t_exists "$out/phoenix-client.properties")"
+  t_empty trace_fragment_marks_the_harness_keys_final "$bad"
+  # The final keys of the rendered file are the keys that the name check keeps out of a plug-in
+  # overlay. The store URL is one of them.
+  got="$(printf '%s' "$text" | grep -oE \
+    '<name>phoenix\.traceserver\.[^<]*</name><value>[^<]*</value><final>true</final>' |
+    sed 's|^<name>phoenix\.traceserver\.\([^<]*\)</name>.*|\1|' | LC_ALL=C sort | paste -sd ' ' -)"
+  want="$(printf '%s\n' "$owned" | LC_ALL=C sort | paste -sd ' ' -)"
+  t_equals trace_fragment_finals_are_the_owned_keys "1 $want" "$(printf '%s\n' "$owned" |
+    grep -cx jdbc.url) $got"
+  bad=""
+  for key in ingest.max.attribute.value.bytes=65536 ingest.max.request.bytes=16777216 \
+    ingest.max.decompressed.bytes=33554432 ingest.rate.spans.per.second=50000 \
+    ingest.rate.burst.spans=200000; do
+    case "$text" in
+    *"<name>phoenix.traceserver.${key%%=*}</name><value>${key#*=}</value></property>"*) ;;
+    *) bad="$bad ${key%%=*}" ;;
+    esac
+  done
+  t_empty trace_fragment_leaves_the_tuning_keys_open "$bad"
+  t_equals trace_fragment_names_each_key_once "16 16 11 1" "$(printf '%s' "$text" |
+    grep -oE '<name>phoenix\.traceserver\.[^<]*</name>' | grep -c .) $(printf '%s' "$text" |
+    grep -oE '<name>phoenix\.traceserver\.[^<]*</name>' | sort -u | grep -c .) $(printf '%s' \
+    "$text" | grep -o '<final>true</final>' | grep -c .) $(printf '%s' "$text" |
+    grep -c 'jdbc')"
+  t_render "$on" traceserver-0 PX_TRACE_UI=0
+  text="$(tr -d ' \n' <"$out/hbase-site.xml" 2>/dev/null)"
+  t_equals trace_ui_binds_the_loopback_when_unpublished "0 yes" "$T_STATUS $(t_flag \
+    '<name>phoenix.traceserver.http.bind.address</name><value>127.0.0.1</value>' "$text")"
+  # Only the UI bind line may name the loopback address, for the property check and for the file
+  # level check alike.
+  text="$(cat "$out"/*-site.xml 2>/dev/null | tr -d ' \n' | sed \
+    's|<name>phoenix\.traceserver\.http\.bind\.address</name><value>127\.0\.0\.1</value>||')"
+  got="$(printf '%s' "$text" | grep -oE "<name>[^<]*$props</name><value>[^<]*</value>" |
+    sed 's|.*<value>\(hdfs://\)\{0,1\}\([^:/<]*\).*|\2|' | grep -vxE "$hosts")"
+  got="$got$(printf '%s' "$text" | grep -qE '127\.0\.0\.1|localhost' && echo ' site loopback')"
+  got="$got$(grep -lE '127\.0\.0\.1|localhost' "$out"/* 2>/dev/null | grep -v -- '-site\.xml$')"
+  t_empty trace_render_hosts_are_peer_hostnames_or_binds "$got"
+  t_render "$on" traceserver-0 PX_TRACE_UI=2
+  t_equals trace_ui_takes_zero_or_one "2 yes" "$T_STATUS $(t_flag 'PX_TRACE_UI=2' "$T_STDERR")"
+
+  # The name check refuses a plug-in overlay that names a key that the harness owns. It also
+  # refuses a key that the trace server refuses in the none mode of ingest. Its message names the
+  # key but no value.
+  ov="$root/overlay"
+  bad=""
+  for key in $owned ingest.ssl.keystore.password ingest.tokens.file \
+    ingest.tokens.reload.interval.ms ingest.allowed.subjects; do
+    rm -rf "${ov:?}" && mkdir -p "$ov"
+    printf '<configuration>\n  <property>\n    <name> phoenix.traceserver.%s </name>\n%s\n' \
+      "$key" '    <value>s3cret-value</value>
+  </property>
+</configuration>' >"$ov/hbase-site.xml.tmpl"
+    t_render "$on" traceserver-0 "PX_CONF_OVERLAY_DIR=$ov"
+    [ "$T_STATUS $(t_flag "names phoenix.traceserver.$key," "$T_STDERR") $(t_flag s3cret \
+      "$T_STDOUT$T_STDERR") $(t_exists "$out/hbase-site.xml")" = "2 yes no no" ] ||
+      bad="$bad $key gives $T_STATUS;"
+  done
+  t_empty trace_name_check_refuses_the_owned_and_refused_keys "$bad"
+  # A key inside an XML comment is not a property, so it neither trips the name check nor
+  # replaces the final property of the fragment. The overlay wins for a tuning key.
+  rm -rf "${ov:?}" && mkdir -p "$ov"
+  cat >"$ov/hbase-site.xml.tmpl" <<'A2_EOF'
+<configuration>
+  <!-- <property><name>phoenix.traceserver.server.id</name></property> -->
+  <property>
+    <name>phoenix.traceserver.ingest.max.request.bytes</name>
+    <value>1048576</value>
+  </property>
+</configuration>
+A2_EOF
+  t_render "$on" traceserver-0 "PX_CONF_OVERLAY_DIR=$ov"
+  text="$(tr -d ' \n' <"$out/hbase-site.xml" 2>/dev/null)"
+  t_equals trace_overlay_changes_a_tuning_key "0 yes no yes" "$T_STATUS $(t_flag \
+    '<name>phoenix.traceserver.ingest.max.request.bytes</name><value>1048576</value>' \
+    "$text") $(t_flag \
+    '<name>phoenix.traceserver.ingest.max.request.bytes</name><value>16777216</value>' \
+    "$text") $(t_flag \
+    "<name>phoenix.traceserver.server.id</name><value>traceserver-0:$ingest</value><final>true\
+</final>" "$text")"
+
+  # The client and tooling roles of a traced cluster render the statement text setting. Another
+  # role, an untraced cluster and PX_TRACE_STATEMENT_TEXT=0 leave it out. A plug-in overlay comes
+  # after the fragment, so it can change the value.
+  key='<name>phoenix.trace.statement.text.enabled</name><value>true</value>'
+  got=""
+  for line in client-0: tooling-0: client-0:PX_TRACE=0 client-0:PX_TRACE_STATEMENT_TEXT=0 \
+    regionserver-0: tooling-0:PX_TRACE_STATEMENT_TEXT=0; do
+    # shellcheck disable=SC2086
+    t_render "$on" "${line%%:*}" ${line#*:}
+    got="$got $T_STATUS:$(t_flag "$key" "$(tr -d ' \n' <"$out/hbase-site.xml" 2>/dev/null)")"
+  done
+  t_equals trace_statement_text_renders_for_traced_clients \
+    " 0:yes 0:yes 0:no 0:no 0:no 0:no" "$got"
+  rm -rf "${ov:?}" && mkdir -p "$ov"
+  printf '<configuration>\n%s%s\n</configuration>\n' \
+    '<property><name>phoenix.trace.statement.text.enabled</name>' \
+    '<value>false</value></property>' >"$ov/hbase-site.xml.tmpl"
+  t_render "$on" client-0 "PX_CONF_OVERLAY_DIR=$ov"
+  text="$(tr -d ' \n' <"$out/hbase-site.xml" 2>/dev/null)"
+  t_equals trace_statement_text_yields_to_a_plugin_overlay "0 yes no" "$T_STATUS $(t_flag \
+    '<name>phoenix.trace.statement.text.enabled</name><value>false</value>' "$text") $(t_flag \
+    "$key" "$text")"
+
+  # The overlay directories of render.sh apply in the order of the command line.
+  mkdir -p "$root/r/one" "$root/r/two"
+  printf '<configuration>\n<property><name>a</name><value>base</value></property>\n%s\n' \
+    '<property><name>b</name><value>base</value></property>
+</configuration>' >"$root/r/x-site.xml.tmpl"
+  printf '<configuration>\n<property><name>a</name><value>one</value></property>\n%s\n' \
+    '<property><name>c</name><value>one</value></property>
+</configuration>' >"$root/r/one/x-site.xml.tmpl"
+  printf '<configuration>\n<property><name>a</name><value>two</value></property>\n%s\n' \
+    '</configuration>' >"$root/r/two/x-site.xml.tmpl"
+  printf 'one\n' >"$root/r/one/note.txt.tmpl"
+  printf 'two\n' >"$root/r/two/note.txt.tmpl"
+  t_image -- "$T_BASH" "$T_IMG/render.sh" -o "$root/r/out" --overlay "$root/r/one" \
+    --overlay "$root/r/two" "$root/r/x-site.xml.tmpl"
+  t_equals render_overlays_apply_in_order "0 a=two b=base c=one two" "$T_STATUS $(tr -d ' \n' \
+    <"$root/r/out/x-site.xml" 2>/dev/null | grep -oE '<name>[a-c]</name><value>[a-z]*</value>' |
+    sed 's|<name>\(.\)</name><value>\(.*\)</value>|\1=\2|' | LC_ALL=C sort | paste -sd ' ' -)\
+ $(cat "$root/r/out/note.txt" 2>/dev/null)"
+  t_image -- "$T_BASH" "$T_IMG/render.sh" -o "$root/r/out2" --overlay "$root/r/one" \
+    --overlay "$root/r/none" "$root/r/x-site.xml.tmpl"
+  t_equals render_overlays_need_every_directory "2 no" "$T_STATUS $(t_exists "$root/r/out2")"
+
+  # An include lands before </configuration> of the rendered file with the same base name, after
+  # every overlay. The renderer never opens the included path, so a missing file still renders.
+  t_image -- "$T_BASH" "$T_IMG/render.sh" -o "$root/r/out3" --overlay "$root/r/one" \
+    --include "$root/r/inc/x-site.xml" --include /no/such/dir/x-site.xml "$root/r/x-site.xml.tmpl"
+  got="$(tr -d ' \n' <"$root/r/out3/x-site.xml" 2>/dev/null | grep -oE \
+    '<name>[a-c]</name>|<xi:include[^>]*>|</configuration>' | sed -e 's|<name>.</name>|n|' \
+    -e 's|^<xi:includexmlns:xi="http://www.w3.org/2001/XInclude"href="\([^"]*\)"/>$|\1|' |
+    paste -sd ' ' -)"
+  t_equals render_include_lands_after_the_overlays "0 n n n $root/r/inc/x-site.xml\
+ /no/such/dir/x-site.xml </configuration> one 0" "$T_STATUS $got $(cat "$root/r/out3/note.txt" \
+    2>/dev/null) $(grep -c 'xi:include' "$root/r/out3/note.txt" 2>/dev/null)"
+  bad=""
+  for line in "relative/x-site.xml" "$root/r/x-site.tmpl" "$root/r/x\"site.xml" \
+    "$root/r/a&b.xml" "$root/r/y-site.xml"; do
+    t_image -- "$T_BASH" "$T_IMG/render.sh" -o "$root/r/out4" --include "$line" \
+      "$root/r/x-site.xml.tmpl"
+    [ "$T_STATUS $(t_exists "$root/r/out4")" = "2 no" ] || bad="$bad [$line] gives $T_STATUS;"
+  done
+  printf 'plain text\n' >"$root/r/note.xml.tmpl"
+  t_image -- "$T_BASH" "$T_IMG/render.sh" -o "$root/r/out4" --include "$root/r/s/note.xml" \
+    "$root/r/note.xml.tmpl"
+  [ "$T_STATUS $(t_exists "$root/r/out4") $(t_flag 'note.xml holds no </configuration>' \
+    "$T_STDERR")" = "2 no yes" ] || bad="$bad no end tag gives $T_STATUS;"
+  t_empty render_include_refuses_bad_paths_and_bases "$bad"
+
+  # The rendered store URL is the external store of the operator in the converted form, or else
+  # the cluster under test. No rendered file holds a backslash from the URL.
+  bad=""
+  key='<name>phoenix.traceserver.jdbc.url</name>'
+  key="$key<value>jdbc:phoenix+rpc:rs1=16020,rs2=16021</value><final>true</final>"
+  for line in 'jdbc:phoenix+rpc:rs1\:16020,rs2\:16021' 'jdbc:phoenix+rpc:rs1=16020,rs2=16021'; do
+    t_render "$on" traceserver-0 "PX_TRACE_STORE_URL=$line" PX_TRACE_STORE=external
+    text="$(tr -d ' \n' <"$out/hbase-site.xml" 2>/dev/null)"
+    [ "$T_STATUS $(t_flag "$key" "$text") $(grep -rlF "rs1\\" "$out" 2>/dev/null |
+      grep -c .)" = "0 yes 0" ] || bad="$bad [$line] gives $T_STATUS;"
+  done
+  t_empty trace_store_url_renders_converted "$bad"
+
+  # With the site flag, the operator site files on the store mount join the rendered files as
+  # include elements. The include of core-site.xml needs that file. The render never reads the
+  # operator text, so a canary and a ${user.name} value stay out of the rendered files.
+  store="$root/store"
+  rm -rf "${store:?}" && mkdir -p "$store"
+  env=("IMG_TRACE_STORE_DIR=$store" PX_TRACE_STORE=external PX_TRACE_STORE_SITE=1
+    'PX_TRACE_STORE_URL=jdbc:phoenix+rpc:rs1\:16020')
+  t_render "$on" traceserver-0 "${env[@]}"
+  t_equals trace_store_site_needs_its_hbase_site "2 yes no" "$T_STATUS $(t_flag \
+    "the store mount $store holds no hbase-site.xml" "$T_STDERR") $(t_exists \
+    "$out/hbase-site.xml")"
+  printf '<configuration>\n<property><name>hbase.client.keytab.file</name>%s\n%s\n' \
+    "<value>/k/canary-keytab-\${user.name}</value></property>" '</configuration>' \
+    >"$store/hbase-site.xml"
+  t_render "$on" traceserver-0 "${env[@]}"
+  key="<xi:includexmlns:xi=\"http://www.w3.org/2001/XInclude\"href=\"$store"
+  got="$T_STATUS $(t_flag "$key/hbase-site.xml\"/></configuration>" "$(tr -d ' \n' \
+    <"$out/hbase-site.xml" 2>/dev/null)") $(grep -c 'xi:include' "$out/core-site.xml" \
+    2>/dev/null)"
+  printf '<configuration>\n<property><name>hadoop.security.authentication</name>%s\n%s\n' \
+    '<value>kerberos</value></property>' '</configuration>' >"$store/core-site.xml"
+  t_render "$on" traceserver-0 "${env[@]}"
+  got="$got|$T_STATUS $(t_flag "$key/core-site.xml\"/></configuration>" "$(tr -d ' \n' \
+    <"$out/core-site.xml" 2>/dev/null)") $(cat "$out"/* 2>/dev/null | grep -c 'xi:include') \
+$(grep -rlE 'canary|user\.name|kerberos' "$out" 2>/dev/null | grep -c .)"
+  t_render "$on" traceserver-0 "${env[@]}" PX_TRACE_STORE_SITE=0
+  got="$got|$T_STATUS $(cat "$out"/* 2>/dev/null | grep -c 'xi:include')"
+  t_equals trace_store_site_files_join_as_includes "0 yes 0|0 yes 2 0|0 0" "$got"
+  t_render "$on" traceserver-0 "${env[@]}" PX_TRACE_STORE_SITE=2
+  t_equals trace_store_site_takes_zero_or_one "2 yes no" "$T_STATUS $(t_flag \
+    'PX_TRACE_STORE_SITE=2 is not 0 or 1' "$T_STDERR") $(t_exists "$out/hbase-site.xml")"
+  # The name check of the store files refuses the owned keys, the keys that the trace server
+  # refuses and the registry key. Its message names the key and no value.
+  bad=""
+  for line in hbase-site.xml:phoenix.traceserver.server.id \
+    hbase-site.xml:phoenix.traceserver.jdbc.url \
+    hbase-site.xml:phoenix.traceserver.ingest.ssl.keystore.password \
+    hbase-site.xml:hbase.client.registry.impl \
+    core-site.xml:phoenix.traceserver.http.authentication; do
+    rm -rf "${store:?}" && mkdir -p "$store"
+    printf '<configuration>\n</configuration>\n' >"$store/hbase-site.xml"
+    printf '<configuration>\n<property><name>%s</name>%s\n</configuration>\n' "${line#*:}" \
+      '<value>s3cret-value</value></property>' >"$store/${line%%:*}"
+    t_render "$on" traceserver-0 "${env[@]}"
+    [ "$T_STATUS $(t_flag "${line%%:*} names ${line#*:}," "$T_STDERR") $(t_flag s3cret \
+      "$T_STDOUT$T_STDERR") $(t_exists "$out/hbase-site.xml")" = "2 yes no no" ] ||
+      bad="$bad $line gives $T_STATUS;"
+  done
+  t_empty trace_store_name_check_refuses_the_harness_keys "$bad"
+
+  # The trace server role runs with the fixture homes. The jar and layer checks of the launcher
+  # come before every wait.
+  ts=("PX_CONF_DIR=$root/conf" "PX_LOG_DIR=$root/logs" "PX_DATA_DIR=$root/data"
+    "PX_JDK_ROOT=$root/jdk" PX_JDK=17 "PX_HBASE_HOME=$root/hbase"
+    "PX_PHOENIX_HOME=$root/phoenix" "PX_TOOLS_DIR=$root/tools" "PX_FAKE_JAVA_DIR=$root/java"
+    PX_POLL_INTERVAL_S=0.2)
+  t_in_service "$on" traceserver-0 "${ts[@]}" "PX_TOOLS_DIR=$root/empty" -- "$T_BASH" \
+    "$T_IMG/entrypoint.sh"
+  t_equals trace_launcher_needs_the_trace_layer "1 yes" "$T_STATUS $(t_flag \
+    'the image has no trace layer' "$T_STDERR")"
+  t_in_service "$on" traceserver-0 "${ts[@]}" "PX_PHOENIX_HOME=$root/empty" -- "$T_BASH" \
+    "$T_IMG/entrypoint.sh"
+  t_equals trace_launcher_needs_the_embedded_client "1 yes" "$T_STATUS $(t_flag \
+    'has no phoenix-client-embedded jar' "$T_STDERR")"
+  t_in_service "$on" traceserver-0 "${ts[@]}" PX_TRACE_STORE=s3 -- "$T_BASH" \
+    "$T_IMG/entrypoint.sh"
+  t_equals trace_gate_knows_the_store_kinds "2 yes" "$T_STATUS $(t_flag \
+    'PX_TRACE_STORE=s3 is not cluster or external' "$T_STDERR")"
+  # Each attempt of the store check runs under the cap of the image, or under the time left before
+  # a nearer gate deadline. The fixture timeout logs its bound and then runs the check.
+  rm -f "$root/timeout.log"
+  env=("PATH=$root/timeout-bin:$PATH" "PX_FAKE_TIMEOUT_LOG=$root/timeout.log")
+  t_image "${env[@]}" -- "$T_BASH" "$root/trace-check.sh" "$T_IMG" 1000
+  got="$T_STATUS"
+  t_image "${env[@]}" -- "$T_BASH" "$root/trace-check.sh" "$T_IMG" 30
+  got="$got $T_STATUS $(paste -sd '|' "$root/timeout.log" 2>/dev/null)"
+  case "$got" in
+  "0 0 -k 5 120 true|-k 5 30 true" | "0 0 -k 5 120 true|-k 5 29 true") got=capped ;;
+  esac
+  t_equals trace_gate_caps_each_init capped "$got"
+  if command -v timeout >/dev/null 2>&1; then
+    t_trace_image_launch "$root" "$on" "${ts[@]}"
+  else
+    for line in trace_gate_waits_for_the_master trace_gate_runs_init_then_serve \
+      trace_gate_retries_a_failed_init trace_gate_bounds_each_init \
+      trace_gate_skips_the_master_for_an_external_store trace_launcher_ends_with_the_otel_flags \
+      trace_launcher_flags trace_launcher_classpath trace_launcher_fixed_flags \
+      trace_launcher_store_flags_follow_the_files trace_launcher_never_prints_a_store_file \
+      trace_launcher_matches_traceserver_py; do
+      t_skip "$line" "no timeout command on this host"
+    done
+  fi
+
+  # The ready probe needs the UI answer and the start line of the log, which may sit in a rotated
+  # log. The live probe reads the socket table, because ingest has no health endpoint.
+  mkdir -p "$root/hc"
+  env=(PX_ROLE=traceserver "PX_PORT_TRACESERVER_HTTP=$http" "PX_PORT_TRACESERVER_INGEST=$ingest"
+    "PX_LOG_DIR=$root/hc" "IMG_PROC_NET=$root/net")
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/healthcheck.sh"
+  got="$T_STATUS"
+  t_curl_body "http://127.0.0.1:$http/api/me" '{"user":"admin"}'
+  printf 'INFO starting\n' >"$root/hc/traceserver-0.log"
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/healthcheck.sh"
+  got="$got $T_STATUS $(t_flag 'its log has no start line' "$T_STDOUT")"
+  printf 'INFO The trace server started with the server id traceserver-0:%s\n' "$ingest" \
+    >"$root/hc/traceserver-0.log.2"
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/healthcheck.sh"
+  got="$got $T_STATUS $(t_flag 'has started' "$T_STDOUT")"
+  # The start line alone is not enough. The UI must answer too.
+  rm -f "${T_A2_CURL_DIR:?}/$(printf '%s' "http://127.0.0.1:$http/api/me" |
+    LC_ALL=C tr -c 'A-Za-z0-9' '_')"
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/healthcheck.sh"
+  t_equals trace_ready_probe_needs_the_ui_and_the_start_line "1 1 yes 0 yes 1 yes" "$got \
+$T_STATUS $(t_flag "does not answer on 127.0.0.1:$http" "$T_STDOUT")"
+  # Another port that listens, here the UI port, does not make ingest live.
+  printf '  sl  local_address rem_address   st\n   0: 00000000:%04X 00000000:0000 01\n%s\n' \
+    "$ingest" "   1: 00000000:$(printf '%04X' "$http") 00000000:0000 0A" >"$root/net/tcp"
+  rm -f "$root/net/tcp6"
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/healthcheck.sh" live
+  got="$T_STATUS"
+  printf '   1: 00000000000000000000000000000000:%04X 00000000000000000000000000000000:0000 0A\n' \
+    "$ingest" >"$root/net/tcp6"
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/healthcheck.sh" live
+  t_equals trace_live_probe_needs_a_listening_ingest_port "1 0 yes" "$got $T_STATUS $(t_flag \
+    "listens on its ingest port $ingest" "$T_STDOUT")"
+  # A kernel without IPv6 has no tcp6 table, and the ingest listener is then in the tcp table.
+  rm -f "$root/net/tcp6"
+  printf '  sl  local_address rem_address   st\n   0: 00000000:%04X 00000000:0000 0A\n' \
+    "$ingest" >"$root/net/tcp"
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/healthcheck.sh" live
+  got="$T_STATUS"
+  rm -f "$root/net/tcp"
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/healthcheck.sh" live
+  t_equals trace_live_probe_reads_each_table_that_exists "0 1 yes" "$got $T_STATUS $(t_flag \
+    'has no socket table' "$T_STDOUT")"
+
+  # The API reader asks the loopback address with the loopback Host header and bounded waits.
+  env=(PX_ROLE=traceserver "PX_PORT_TRACESERVER_HTTP=$http")
+  t_curl_body "http://127.0.0.1:$http/api/status" '{"status":"up"}'
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/bin/px-trace-api" status
+  t_equals trace_api_prints_the_answer "0 {\"status\":\"up\"} yes yes" "$T_STATUS $T_STDOUT \
+$(t_flag '--connect-timeout 5 --max-time 10 -H Host: 127.0.0.1' "$(tail -n 1 \
+    "$T_A2_CURL_LOG")") $(t_flag "http://127.0.0.1:$http/api/status" "$(tail -n 1 \
+    "$T_A2_CURL_LOG")")"
+  bad=""
+  # Each line holds the command, the total bound of its call and the path that it asks.
+  for line in "traces 1 2|30|/api/traces?from=1&to=2&sort=start&limit=500" \
+    "traces 1 2 7.$hex|30|/api/traces?from=1&to=2&sort=start&limit=500&cursor=7.$hex" \
+    "slowest 1 2 10|30|/api/traces?from=1&to=2&sort=duration&limit=10" \
+    "errors 1 2 500|30|/api/traces?from=1&to=2&error=true&sort=duration&limit=500" \
+    "get $hex|60|/api/traces/$hex" "services 1 2|30|/api/services?from=1&to=2" \
+    "ops 1 2|30|/api/ops?from=1&to=2" "servicemap 1 2|30|/api/servicemap?from=1&to=2"; do
+    apath=${line#*|}
+    bound=${apath%%|*}
+    apath=${apath#*|}
+    # shellcheck disable=SC2086
+    t_image "${env[@]}" -- "$T_BASH" "$T_IMG/bin/px-trace-api" ${line%%|*}
+    case "$T_STATUS $(tail -n 1 "$T_A2_CURL_LOG")" in
+    "1 "*" --max-time $bound "*" http://127.0.0.1:$http$apath") ;;
+    *) bad="$bad ${line%%|*} gives $T_STATUS;" ;;
+    esac
+  done
+  t_empty trace_api_names_each_path "$bad"
+  bad=""
+  for line in "" bogus "status x" "traces 1" "traces a 2" "traces 1 2 cursor" \
+    "traces 1 2 7.${hex}0" "slowest 1 2 0" "slowest 1 2 501" "errors 1 2" "get ${hex%?}" \
+    "get ${hex%?}G" "ops 1"; do
+    # shellcheck disable=SC2086
+    t_image "${env[@]}" -- "$T_BASH" "$T_IMG/bin/px-trace-api" $line
+    [ "$T_STATUS" = 2 ] || bad="$bad [$line] gives $T_STATUS;"
+  done
+  t_image PX_ROLE=traceserver -- "$T_BASH" "$T_IMG/bin/px-trace-api" status
+  [ "$T_STATUS" = 2 ] || bad="$bad no port gives $T_STATUS;"
+  t_empty trace_api_refuses_usage_errors "$bad"
+  got=""
+  for line in 7 28 22; do
+    t_image "${env[@]}" "PATH=$root/curl-bin:$PATH" "PX_FAKE_CURL_STATUS=$line" -- \
+      "$T_BASH" "$T_IMG/bin/px-trace-api" status
+    got="$got $T_STATUS"
+  done
+  t_equals trace_api_maps_the_curl_failures " 6 4 1" "$got"
+
+  # The arming tool writes the trace options of one run and removes them on disarm.
+  env=(PX_ROLE=client PX_INSTANCE_INDEX=0 PX_TOOLS_DIR=/opt/px-tools
+    "PX_PORT_TRACESERVER_INGEST=$ingest" "IMG_RUN_ROOT=$root/run")
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/bin/px-trace-arm" "$run" 0.25 phoenix-client
+  t_equals trace_arm_writes_the_options "0 \
+-javaagent:/opt/px-tools/trace/opentelemetry-javaagent.jar\
+ -Dotel.javaagent.extensions=/opt/px-tools/trace/phoenix-tracing-sampler.jar\
+ -Dotel.traces.sampler=phoenix -Dotel.traces.sampler.arg=0.25 -Dotel.service.name=phoenix-client\
+ -Dotel.resource.attributes=px.run.id=$run,service.instance.id=client-0\
+ -Dotel.traces.exporter=otlp -Dotel.metrics.exporter=none -Dotel.logs.exporter=none\
+ -Dotel.exporter.otlp.protocol=http/protobuf\
+ -Dotel.exporter.otlp.traces.endpoint=http://traceserver-0:$ingest/v1/traces\
+ -Dotel.instrumentation.common.default-enabled=false\
+ -Dotel.instrumentation.opentelemetry-api.enabled=true\
+ -Dotel.instrumentation.executors.enabled=true -Dotel.bsp.max.queue.size=65536\
+ -Dotel.bsp.schedule.delay=1000 -Djava.net.preferIPv4Stack=true 1" "$T_STATUS $(paste -sd ' ' \
+    "$root/run/$run/trace.opts" 2>/dev/null) $(find "$root/run/$run" -type f | grep -c .)"
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/bin/px-trace-arm" "$run" 1 phoenix-client
+  t_equals trace_arm_replaces_the_options "0 1" "$T_STATUS $(grep -c \
+    '^-Dotel.traces.sampler.arg=1$' "$root/run/$run/trace.opts" 2>/dev/null)"
+  bad=""
+  for line in "../x 0.5 phoenix-client" "20261213T101010Z-AB12 0.5 phoenix-client" \
+    "$run 1.5 phoenix-client" "$run 0.1234567 phoenix-client" "$run -1 phoenix-client" \
+    "$run 0.5 Phoenix" "$run 0.5 9client" "$run 0.5" "--disarm" "--disarm ../x"; do
+    # shellcheck disable=SC2086
+    t_image "${env[@]}" "IMG_RUN_ROOT=$root/run-bad" -- "$T_BASH" "$T_IMG/bin/px-trace-arm" \
+      $line
+    [ "$T_STATUS $(t_exists "$root/run-bad")" = "2 no" ] || bad="$bad [$line] gives $T_STATUS;"
+  done
+  t_image "${env[@]}" PX_TOOLS_DIR= "IMG_RUN_ROOT=$root/run-bad" -- "$T_BASH" \
+    "$T_IMG/bin/px-trace-arm" "$run" 0.5 phoenix-client
+  [ "$T_STATUS $(t_exists "$root/run-bad")" = "2 no" ] || bad="$bad no tools gives $T_STATUS;"
+  t_empty trace_arm_refuses_bad_arguments "$bad"
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/bin/px-trace-arm" --disarm "$run"
+  got="$T_STATUS $(t_exists "$root/run/$run/trace.opts")"
+  t_image "${env[@]}" -- "$T_BASH" "$T_IMG/bin/px-trace-arm" --disarm "$run"
+  t_equals trace_disarm_removes_the_options "0 no 0" "$got $T_STATUS"
+
+  # The HBase servers of a traced deployment get the agent settings. Every other role, and every
+  # role of an untraced deployment, gets none.
+  env=(PX_TRACE=1 PX_TOOLS_DIR=/opt/px-tools "PX_PORT_TRACESERVER_INGEST=$ingest")
+  t_image "${env[@]}" -- "$T_BASH" "$root/agent-env.sh" "$T_IMG" hbase-master 0
+  t_equals trace_agent_env_of_the_master "0 HBASE_OTEL_TRACING_ENABLED=true\
+ OPENTELEMETRY_JAVAAGENT_PATH=/opt/px-tools/trace/opentelemetry-javaagent.jar\
+ OTEL_TRACES_SAMPLER=parentbased_always_off OTEL_TRACES_EXPORTER=otlp OTEL_METRICS_EXPORTER=none\
+ OTEL_LOGS_EXPORTER=none OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\
+ OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://traceserver-0:$ingest/v1/traces\
+ OTEL_INSTRUMENTATION_COMMON_DEFAULT_ENABLED=false\
+ OTEL_INSTRUMENTATION_OPENTELEMETRY_API_ENABLED=true OTEL_INSTRUMENTATION_EXECUTORS_ENABLED=true\
+ OTEL_BSP_MAX_QUEUE_SIZE=65536 OTEL_BSP_SCHEDULE_DELAY=1000 OTEL_SERVICE_NAME=hbase-master\
+ OTEL_RESOURCE_ATTRIBUTES=service.instance.id=hbase-master-0" "$T_STATUS $(printf '%s\n' \
+    "$T_STDOUT" | sed '/^--$/,$d' | paste -sd ' ' -)"
+  t_image "${env[@]}" -- "$T_BASH" "$root/agent-env.sh" "$T_IMG" regionserver 2
+  t_equals trace_agent_record_of_a_regionserver "0 \
+OPENTELEMETRY_JAVAAGENT_PATH=/opt/px-tools/trace/opentelemetry-javaagent.jar\
+ OTEL_TRACES_SAMPLER=parentbased_always_off OTEL_INSTRUMENTATION_EXECUTORS_ENABLED=true\
+ OTEL_SERVICE_NAME=hbase-regionserver yes" "$T_STATUS $(printf '%s\n' "$T_STDOUT" |
+    sed '1,/^--$/d' | paste -sd ' ' -) $(t_flag \
+    OTEL_RESOURCE_ATTRIBUTES=service.instance.id=regionserver-2 "$T_STDOUT")"
+  # The entry point applies the settings through the image library. The daemon gets every setting
+  # in its environment, and the settings file in the log directory holds only the recorded subset.
+  t_image "${env[@]}" -- "$T_BASH" "$root/agent-env.sh" "$T_IMG" regionserver 1
+  want="$(printf '%s\n' "$T_STDOUT" | sed '/^--$/,$d' | LC_ALL=C sort | paste -sd ' ' -)|$(printf \
+    '%s\n' "$T_STDOUT" | sed '1,/^--$/d' | paste -sd ' ' -)"
+  rm -rf "${root:?}/agent-logs" && mkdir -p "$root/agent-logs"
+  t_image "${env[@]}" -- "$T_BASH" "$root/agent-apply.sh" "$T_IMG" regionserver 1 \
+    "$root/agent-logs"
+  got="$(printf '%s\n' "$T_STDOUT" | grep -E '^(HBASE_OTEL|OPENTELEMETRY|OTEL)_')"
+  got="$T_STATUS $(printf '%s\n' "$got" | grep -c .) $(printf '%s\n' "$got" | paste -sd ' ' -)"
+  got="$got|$(paste -sd ' ' "$root/agent-logs/trace-agent.env" 2>/dev/null)"
+  t_equals trace_agent_apply_exports_and_records "0 15 $want" "$got"
+  t_image "${env[@]}" -- "$T_BASH" "$root/agent-apply.sh" "$T_IMG" regionserver 1 \
+    "$root/agent-none"
+  t_equals trace_agent_apply_needs_its_log_directory "1 yes" "$T_STATUS $(t_flag \
+    "cannot write $root/agent-none/trace-agent.env" "$T_STDERR")"
+  bad=""
+  for line in zookeeper:1 client:1 traceserver:1 setup:1 hbase-master:0 regionserver:0; do
+    t_image "${env[@]}" "PX_TRACE=${line#*:}" -- "$T_BASH" "$root/agent-env.sh" "$T_IMG" \
+      "${line%:*}" 0
+    [ "$T_STATUS $(printf '%s\n' "$T_STDOUT" | grep -c =)" = "0 0" ] ||
+      bad="$bad $line gives $T_STATUS;"
+  done
+  t_empty trace_agent_env_only_for_traced_hbase_servers "$bad"
+  bad=""
+  t_image PX_TRACE=1 PX_TOOLS_DIR=/opt/px-tools -- "$T_BASH" "$root/agent-env.sh" "$T_IMG" \
+    hbase-master 0
+  [ "$T_STATUS" = 2 ] || bad="$bad no port gives $T_STATUS;"
+  t_image PX_TRACE=1 "PX_PORT_TRACESERVER_INGEST=$ingest" -- "$T_BASH" "$root/agent-env.sh" \
+    "$T_IMG" regionserver 0
+  [ "$T_STATUS" = 2 ] || bad="$bad no tools gives $T_STATUS;"
+  t_empty trace_agent_env_needs_the_endpoint_and_the_tools "$bad"
+  # A role on the HBase launch scripts that is not a server, here ZooKeeper, starts without the
+  # agent and writes no settings file.
+  t_in_service "$on" zookeeper-0 "${ts[@]}" -- "$T_BASH" "$T_IMG/entrypoint.sh"
+  t_equals trace_agent_skips_zookeeper "0 yes 0 no" "$T_STATUS $(t_exists \
+    "$root/logs/hbase.env") $(grep -c 'OTEL' "$root/logs/hbase.env" 2>/dev/null) $(t_exists \
+    "$root/logs/trace-agent.env")"
+  rm -f "${record:?}"
+}
+
+## @description  Prints the services block of one Compose service (deployment directory, service),
+##               without the line of the next service.
+## @return       Writes the block to stdout. Exit 0.
+t_trace_compose_block() {
+  awk -v s="  $2:" '$0 == s { f = 1; print; next }
+    f && /^  [a-z][a-z0-9-]*:$/ { f = 0 } f && /^[a-z]/ { f = 0 } f { print }' \
+    "$1/compose.yaml" 2>/dev/null
+}
+
+## @description  Prints the limit of one instance of a role from a memory row of the preflight
+##               output (output text, role).
+## @return       Writes the MiB value, or nothing without the row, to stdout. Exit 0.
+t_trace_preflight_each() {
+  printf '%s\n' "$1" | awk -F '\t' -v r="memory:$2" '$1 == r { sub(/ MiB = .*/, "", $3)
+    sub(/^[0-9]+ x /, "", $3); print $3 }'
+}
+
+# The trace server is an eager singleton of the Compose render. The deployment always publishes its
+# ingest port on the loopback address of the host, and it publishes the UI port only under
+# PX_TRACE_UI=1. The memory preflight counts the trace server and the agent memory through the
+# container limits.
+## @description  Verifies the traceserver service of the Compose render, the publish rule of its UI
+##               port, and the memory preflight of a traced deployment.
+## @return       Records test assertions. Exit 0.
+t_group_trace_compose() {
+  local pf="$PX_HOME/scripts/preflight.sh" tag="-e PX_IMAGE_TAG=$T_TRACE_TAG" dir record block
+  local on="$T_WORK/trace-compose-on" got role ui off_out mem_saved=""
+  printf '# Tracing: the trace server service of Compose and the memory preflight\n'
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster trc $tag
+  dir="$T_A2_OUT/deploy/trc"
+  record="$(t_trace_record "$T_A2_OUT" "$dir/topology.env" 2.11.0)"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster trc $tag -e PX_TRACE=1
+  block="$(t_trace_compose_block "$dir" traceserver-0)"
+  t_equals trace_server_service_is_an_eager_singleton "0 1 yes yes no no no yes yes yes" \
+    "$T_STATUS $(grep -c '^  traceserver-[0-9]:$' "$dir/compose.yaml" 2>/dev/null) $(t_flag \
+      'px.harness.role: "traceserver"' "$block") $(t_flag 'px.harness.index: "0"' "$block") \
+$(t_flag 'px.harness.group:' "$block") $(t_flag 'px.harness.start:' "$block") $(t_flag \
+      '    volumes:' "$block") $(t_flag "    image: \"$T_TRACE_TAG\"" "$block") $(t_flag \
+      "    healthcheck:$PX_NL      test: [\"CMD\", \"/opt/px/healthcheck.sh\"]" "$block") \
+$(t_flag "      - ports.generated.env$PX_NL      - topology.env" "$block")"
+  t_equals trace_server_service_follows_its_sizing \
+    "1024m 1024m 512 64 17 1024 traceserver traceserver-0" "$(printf '%s\n' "$block" |
+      sed -n 's/^    mem\(swap\)*_limit: //p' | paste -sd ' ' -) $(for role in PX_HEAP_MIB \
+      PX_DIRECT_MIB PX_JDK PX_MEM_MIB PX_ROLE PX_HOSTNAME; do t_compose_env_of "$dir" \
+      traceserver-0 | sed -n "s/^$role=//p"; done | paste -sd ' ' -)"
+  printf '%s\n' "$block" >"$T_WORK/trace-compose-block.yaml"
+  t_equals trace_server_publishes_ingest_and_ui "4318 8864" \
+    "$(t_published "$T_WORK/trace-compose-block.yaml" | paste -sd ' ' -)"
+  t_a2_network_cases "$dir" trc
+  t_absent trace_ui_on_port_map_has_no_note 'keeps these ports' \
+    "$(cat "$dir/ports.generated.env")"
+  rm -rf "$on" && cp -R "$dir" "$on"
+
+  # With PX_TRACE_UI=0 the UI port stays in the port map, because the probes and the tools inside
+  # the container read it. The deployment does not publish it.
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster trc $tag -e PX_TRACE=1 -e PX_TRACE_UI=0
+  t_trace_compose_block "$dir" traceserver-0 >"$T_WORK/trace-compose-block.yaml"
+  t_equals trace_ui_off_publishes_only_ingest "0 4318 4318 8864" "$T_STATUS $(t_published \
+    "$T_WORK/trace-compose-block.yaml" | paste -sd ' ' -) $(t_env_value \
+    "$dir/ports.generated.env" PX_PORT_TRACESERVER_INGEST PX_PORT_TRACESERVER_HTTP)"
+  t_equals trace_ui_off_publishes_the_rest_of_the_map \
+    "$(sed -n 's/^PX_PORT_[A-Z0-9_]*=//p' "$dir/ports.generated.env" | grep -vx 8864 | sort)" \
+    "$(t_published "$dir/compose.yaml")"
+  t_absent trace_ui_off_publishes_on_loopback_only refused "$(t_published "$dir/compose.yaml")"
+  got='< # with the same number inside the container, and no other port.|> # with the same'
+  got="$got number inside the container, except the ports named below,|> # and no other port."
+  got="$got PX_TRACE_UI=0 keeps these ports inside the container:|> # PX_PORT_TRACESERVER_HTTP"
+  t_equals trace_ui_off_drops_only_the_ui_publish "<       - \"127.0.0.1:8864:8864\"|$got" \
+    "$(diff "$on/compose.yaml" "$dir/compose.yaml" | grep '^[<>]' | paste -sd '|' -)|$(diff \
+      "$on/ports.generated.env" "$dir/ports.generated.env" | grep '^[<>]' | paste -sd '|' -)"
+
+  # A busy host port with the number of the UI port refuses the start only when the deployment
+  # publishes the UI port.
+  if t_zk_start; then
+    mkdir -p "$T_WORK/trace-compose-fast"
+    cp "$dir/compose.yaml" "$T_WORK/trace-compose-fast/"
+    printf 'PX_PORT_TRACESERVER_HTTP=%s\n' "$T_ZK_PORT" \
+      >"$T_WORK/trace-compose-fast/ports.generated.env"
+    got=""
+    for ui in 0 1; do
+      printf 'PX_TRACE=1\nPX_TRACE_UI=%s\n' "$ui" >"$T_WORK/trace-compose-fast/topology.env"
+      t_a2 "$T_BASH" "$pf" --phase fast --deployment "$T_WORK/trace-compose-fast"
+      got="${got:+$got|}$T_STATUS $(t_flag "loopback ports already in use: $T_ZK_PORT" \
+        "$T_STDERR") $(t_flag "port_availability${PX_TAB}ok" "$T_STDOUT")"
+    done
+    t_zk_stop
+    t_equals trace_ui_off_preflight_skips_the_ui_port "0 no yes|3 yes no" "$got"
+  else
+    t_skip trace_ui_off_preflight_skips_the_ui_port "nc is absent, so no port can be held"
+  fi
+
+  # The debug port of the trace server joins the largest port map with no collision.
+  # shellcheck disable=SC2086
+  t_gen --class measurement --cluster trn $tag -e PX_TRACE=1 -e PX_RS_COUNT=9 -e PX_DN_COUNT=9 \
+    -e PX_NM_COUNT=9 -e PX_JVM_DEBUG=1 -e PX_YARN=1 -e PX_SNN=1
+  t_equals trace_port_map_nine "0 134 15010" "$T_STATUS $(grep -c '^PX_PORT_' \
+    "$T_A2_OUT/deploy/trn/ports.generated.env" 2>/dev/null) $(t_env_value \
+    "$T_A2_OUT/deploy/trn/ports.generated.env" PX_PORT_TRACESERVER_DEBUG)"
+  t_empty trace_port_map_nine_has_no_collision "$(grep '^PX_PORT_' \
+    "$T_A2_OUT/deploy/trn/ports.generated.env" | cut -d= -f2 | sort | uniq -d)"
+  t_a2_network_cases "$T_A2_OUT/deploy/trn" trn
+
+  # With the small host file on a 24 GiB engine, the trace server and five agents add 1504 MiB, and
+  # 2785 MiB stay spare.
+  [ ! -f "$T_A2_STATE/mem-total" ] || mem_saved="$(cat "$T_A2_STATE/mem-total")"
+  printf '25167863808\n' >"$T_A2_STATE/mem-total"
+  # shellcheck disable=SC2086
+  t_gen --class measurement --cluster trp $tag
+  t_a2 PX_CLUSTER_ID=trp "$T_BASH" "$pf" --phase memory
+  off_out=$T_STDOUT
+  got="$T_STATUS $(t_flag 'the limits 15616 MiB' "$T_STDOUT") $(t_flag traceserver "$T_STDOUT")"
+  # shellcheck disable=SC2086
+  t_gen --class measurement --cluster trp $tag -e PX_TRACE=1
+  t_a2 PX_CLUSTER_ID=trp "$T_BASH" "$pf" --phase memory
+  t_equals trace_preflight_counts_the_trace_server "0 yes no|0 yes yes yes" "$got|$T_STATUS \
+$(t_flag "the limits 17120 MiB (16.72 GiB) fit the budget with 2785 MiB (2.72 GiB) to spare" \
+    "$T_STDOUT") $(t_flag "memory:traceserver${PX_TAB}ok${PX_TAB}1 x 1024 MiB = 1024 MiB" \
+    "$T_STDOUT") $(t_flag "memory:regionserver${PX_TAB}ok${PX_TAB}3 x " "$T_STDOUT")"
+  got=""
+  for role in hbase-master regionserver client tooling zookeeper; do
+    got="${got:+$got }$(t_trace_preflight_each "$T_STDOUT" "$role")/$(t_trace_preflight_each \
+      "$off_out" "$role")"
+  done
+  t_equals trace_preflight_counts_the_agent_memory \
+    "1120/1024 2144/2048 2144/2048 512/512 768/768" "$got"
+  # A larger agent allowance no longer fits, and the refusal names the trace switch.
+  # shellcheck disable=SC2086
+  t_gen --class measurement --cluster trp $tag -e PX_TRACE=1 -e PX_TRACE_AGENT_MIB=1024
+  t_a2 PX_CLUSTER_ID=trp "$T_BASH" "$pf" --phase memory
+  t_equals trace_preflight_refuses_with_the_trace_switch "3 yes yes yes yes" "$T_STATUS $(t_flag \
+    'the limits 21760 MiB (21.25 GiB) exceed the budget by 1854 MiB' "$T_STDOUT") $(t_flag \
+    'traceserver: 1 instance(s), 1024 MiB' "$T_STDERR") $(t_flag 'deploy with PX_TRACE=0' \
+    "$T_STDERR") $(t_flag 'pass --config dev/harness/docker/env/host-48g.env' "$T_STDERR")"
+  # An untraced refusal does not name the trace switch.
+  printf '%s\n' "$((16 * 1073741824))" >"$T_A2_STATE/mem-total"
+  # shellcheck disable=SC2086
+  t_gen --class measurement --cluster trp $tag
+  t_a2 PX_CLUSTER_ID=trp "$T_BASH" "$pf" --phase memory
+  t_equals trace_preflight_untraced_refusal_names_no_trace "3 no" "$T_STATUS $(t_flag \
+    PX_TRACE "$T_STDERR")"
+  if [ -n "$mem_saved" ]; then
+    printf '%s\n' "$mem_saved" >"$T_A2_STATE/mem-total"
+  else
+    rm -f "$T_A2_STATE/mem-total"
+  fi
+  rm -f "${record:?}"
+}
+
+# The trace collector fixture adds traceserver 0 to the measurement fake cluster and a traced copy
+# of its deployment. The fake px-trace-api answers from state files. The fake px-trace-arm writes
+# the trace options into the remote work directory of the run.
+## @description  Materializes the trace collector fixtures: a fake px-trace-api, a fake
+##               px-trace-arm, a fake clock, and a traced and an untraced deployment.
+## @return       Populates the fixture directory. Exit 0.
+t_trace_collect_fixture() {
+  T_TC="$T_WORK/trace-collect"
+  rm -rf "$T_TC"
+  mkdir -p "$T_TC/bin" "$T_TC/clock" "$T_TC/deploy" "$T_TC/plain" "$T_TC/ui-off" \
+    "$T_TC/external"
+  # Each call appends its arguments to trace-api.log, and a trace-<command>-exit file gives the
+  # exit status of that command. The first status call reports no span. Each later call reports
+  # the accepted spans of trace-accepted (120 by default) and the queued spans of trace-queue (0 by
+  # default). It also reports the loss counters of trace-loss, one name and value per line. The
+  # counters are strings, as the server writes them. Each page of the trace list holds two traces,
+  # and trace-pages gives the number of pages. The trace-slowest and trace-errors files list the
+  # trace numbers of each list. trace-orphans and trace-truncated list the ids of the partial
+  # traces. trace-span-bytes gives the size of the padding of each span file.
+  cat >"$T_TC/bin/px-trace-api" <<'TC_EOF'
+#!/usr/bin/env bash
+s=$PX_FAKE_STATE_DIR
+printf '%s\n' "$*" >>"$s/trace-api.log"
+[ ! -f "$s/trace-${1:-}-exit" ] || exit "$(cat "$s/trace-${1:-}-exit")"
+case "${1:-}" in
+status)
+  n=$(($(cat "$s/trace-status-calls" 2>/dev/null || echo 0) + 1))
+  printf '%s\n' "$n" >"$s/trace-status-calls"
+  if [ -f "$s/trace-clock" ]; then
+    printf '%s\n' "$(($(cat "$s/trace-clock") + 400))" >"$s/trace-clock.tmp"
+    mv -f "$s/trace-clock.tmp" "$s/trace-clock"
+  fi
+  accepted=0 depth=0
+  if [ "$n" -gt 1 ]; then
+    accepted=$(cat "$s/trace-accepted" 2>/dev/null || echo 120)
+    depth=$(cat "$s/trace-queue" 2>/dev/null || echo 0)
+  fi
+  totals="\"spans_accepted\": \"$accepted\", \"spans_truncated\": \"$((n * 3))\""
+  for name in spans_dropped spans_rate_limited spans_rejected requests_rejected \
+    root_server_kind root_server_service writerErrors spansLost; do
+    value=0
+    if [ "$n" -gt 1 ] && [ -f "$s/trace-loss" ]; then
+      value=$(awk -v k="$name" '$1 == k { v = $2 } END { print v + 0 }' "$s/trace-loss")
+    fi
+    case "$name" in
+    writerErrors) errors=$value ;;
+    spansLost) lost=$value ;;
+    *) totals="$totals, \"$name\": \"$value\"" ;;
+    esac
+  done
+  printf '{"timeMillis": %s, "startMillis": 1767225000000, "queueDepth": %s,\n' \
+    "$((1767225600000 + n * 1000))" "$depth"
+  printf ' "serverServiceNames": ["hbase-master", "hbase-regionserver"],\n'
+  printf ' "batches": "%s", "spansWritten": "%s", "writerErrors": "%s", "spansLost": "%s",\n' \
+    "$n" "$accepted" "$errors" "$lost"
+  printf ' "totals": {%s},\n "perSecond": {"spans_accepted": "1.5"},\n' "$totals"
+  printf ' "identities": [{"identity": "<anonymous>", "totals": {"spans_accepted": "%s"}}]}\n' \
+    "$accepted"
+  ;;
+traces)
+  pages=$(cat "$s/trace-pages" 2>/dev/null || echo 1)
+  page=1
+  [ -z "${4:-}" ] || page=$((${4%%.*} + 1))
+  first=$((page * 2 - 1))
+  printf '{"traces": ['
+  for k in "$first" "$((first + 1))"; do
+    [ "$k" = "$first" ] || printf ', '
+    error=false
+    [ $((k % 3)) != 0 ] || error=true
+    printf '{"traceId": "%032x", "startNs": %s, "durationNs": %s, "service": "phoenix-client",' \
+      "$k" "$((k * 1000))" "$((k * 1000000))"
+    printf ' "rootName": "SELECT %s", "error": %s, "user": "px"}' "$k" "$error"
+  done
+  if [ "$page" -lt "$pages" ]; then
+    printf '], "nextCursor": "%s.%032x"}\n' "$page" "$page"
+  else
+    printf '], "nextCursor": null}\n'
+  fi
+  ;;
+slowest | errors)
+  list="1 2"
+  [ "$1" = slowest ] || list="2 3"
+  [ ! -f "$s/trace-$1" ] || list=$(cat "$s/trace-$1")
+  printf '{"traces": ['
+  sep=""
+  for k in $(printf '%s\n' $list | awk -v n="${4:-50}" 'NR <= n'); do
+    printf '%s{"traceId": "%032x", "durationNs": %s}' "$sep" "$k" "$((k * 1000000))"
+    sep=", "
+  done
+  printf ']}\n'
+  ;;
+get)
+  orphans=0 truncated=false pad=""
+  ! grep -qx "$2" "$s/trace-orphans" 2>/dev/null || orphans=2
+  ! grep -qx "$2" "$s/trace-truncated" 2>/dev/null || truncated=true
+  if [ -f "$s/trace-span-bytes" ]; then
+    pad=$(head -c "$(cat "$s/trace-span-bytes")" /dev/zero | tr '\0' x)
+  fi
+  printf '{"traceId": "%s", "orphans": %s, "unreadableSpans": 0, "incomplete": false,' \
+    "$2" "$orphans"
+  printf ' "truncated": %s,\n "services": [{"service": "phoenix-client", "selfNs": 5,' \
+    "$truncated"
+  printf ' "spans": 3, "errors": 0}, {"service": "hbase-regionserver", "selfNs": 2, "spans": 4,'
+  printf ' "errors": 0}],\n "spans": [{"name": "x%s", "orphans": 9, "truncated": true}]}\n' "$pad"
+  ;;
+services | ops | servicemap) printf '{"%s": []}\n' "$1" ;;
+*) exit 2 ;;
+esac
+TC_EOF
+  # The fake clock is a gdate command, which the harness uses before date. It prints the time of
+  # the trace-clock file. Only a status call moves that time, by 400 ms. Thus the count of status
+  # calls measures a time bound.
+  cat >"$T_TC/clock/gdate" <<'TC_EOF'
+#!/usr/bin/env bash
+cat "$PX_FAKE_STATE_DIR/trace-clock"
+TC_EOF
+  chmod +x "$T_TC/clock/gdate"
+  # The fake arm tool logs its service and arguments to trace-arm.log, and trace-arm-fails fails
+  # it. An arm writes trace.opts into the remote work directory of the run, and a disarm removes it.
+  cat >"$T_TC/bin/px-trace-arm" <<'TC_EOF'
+#!/usr/bin/env bash
+s=$PX_FAKE_STATE_DIR
+printf '%s %s\n' "${PX_FAKE_SERVICE:-}" "$*" >>"$s/trace-arm.log"
+[ ! -e "$s/trace-arm-fails" ] || exit 1
+if [ "${1:-}" = --disarm ]; then
+  rm -f "${s:?}/remote/${2:?}/trace.opts"
+else
+  mkdir -p "$s/remote/${1:?}"
+  printf -- '-javaagent:/opt/px-tools/trace/opentelemetry-javaagent.jar -Dratio=%s\n' "${2:-}" \
+    >"$s/remote/$1/trace.opts"
+fi
+TC_EOF
+  chmod +x "$T_TC/bin"/*
+  cp "$T_A6/deploy"/* "$T_TC/plain/"
+  cp "$T_A6/deploy"/* "$T_TC/deploy/"
+  printf '%s\n' PX_TRACE=1 PX_TRACE_STORE=cluster PX_TRACE_STORE_SITE=0 \
+    PX_TRACE_AGENT_VERSION=2.11.0 PX_TRACE_STATEMENT_TEXT=0 PX_TRACE_UI=1 \
+    >>"$T_TC/deploy/topology.env"
+  t_rows 9 traceserver-0 traceserver 0 '' '' 1024 512 64 17 >>"$T_TC/deploy/services.tsv"
+  printf 'PX_PORT_TRACESERVER_HTTP=8864\nPX_PORT_TRACESERVER_INGEST=4318\n' \
+    >>"$T_TC/deploy/ports.generated.env"
+  cp "$T_TC/deploy"/* "$T_TC/ui-off/"
+  sed 's/^PX_TRACE_UI=1$/PX_TRACE_UI=0/' "$T_TC/deploy/topology.env" >"$T_TC/ui-off/topology.env"
+  cp "$T_TC/deploy"/* "$T_TC/external/"
+  sed -e 's/^PX_TRACE_STORE=cluster$/PX_TRACE_STORE=external/' \
+    -e 's/^PX_TRACE_STORE_SITE=0$/PX_TRACE_STORE_SITE=1/' "$T_TC/deploy/topology.env" \
+    >"$T_TC/external/topology.env"
+  # The external deployment names a store directory with canaries. A render with the site flag
+  # names it in the same two places: render.env and the mount of the trace server.
+  t_trace_store_dir "$T_TC/store"
+  printf "PX_TRACE_STORE_URL='%s'\nPX_TRACE_STORE_CONF='%s'\n" \
+    'jdbc:phoenix+rpc:tsx1=16020,tsx2=16021' "$T_TC/store" >"$T_TC/external/render.env"
+  printf 'services:\n  traceserver-0:\n    volumes:\n      - "%s:/var/lib/px/trace-store:ro"\n' \
+    "$T_TC/store" >"$T_TC/external/compose.yaml"
+}
+
+## @description  Resets the measurement fake cluster, adds a running traceserver 0, and records a
+##               deployment directory (directory, by default the traced deployment).
+## @return       Reinitializes the fake cluster state. Exit 0.
+t_tc_reset() {
+  t_a6_state_reset
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|||\n' c0ffee00a605 traceserver \
+    px-selftest-traceserver-0-1 running 'Up 3 minutes (healthy)' phoenix-harness:selftest \
+    traceserver-0 1 0 >>"$T_A6_STATE/instances.txt"
+  printf '%s\n' "${1:-$T_TC/deploy}" >"$T_A6_OUT/state/deployment-compose-selftest"
+}
+
+## @description  Executes a command on the measurement fake cluster with the fake trace tools first
+##               on PATH.
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR. Exit 0.
+t_tc() { t_a6 "PATH=$T_TC/bin:$T_A6/bin:$T_SHIM_DIR:$PATH" "$@"; }
+
+## @description  Starts a new collection of collectors (names, env pair...) with --duration 60 and
+##               stops it.
+## @return       Sets T_TC_DIR to the collection and T_CYCLE to "start stop" statuses. Exit 0.
+t_tc_cycle() {
+  local list=$1 got
+  shift
+  t_tc "$@" "$T_BASH" "$T_BIN/px-collect" start --collect "$list" --class validation \
+    --duration 60
+  got=$T_STATUS
+  T_TC_DIR="$(printf '%s\n' "$T_STDOUT" | sed -n 1p)"
+  t_tc "$@" "$T_BASH" "$T_BIN/px-collect" stop
+  T_CYCLE="$got $T_STATUS"
+}
+
+## @description  Lists the trace rows of the collector index of a bundle (bundle) as target:status
+##               pairs in their order.
+## @return       Writes the pairs, separated by spaces, to stdout. Exit 0.
+t_tc_rows() {
+  awk -F '\t' '$1 == "trace" { printf "%s%s:%s", s, $2, $3; s = " " } END { print "" }' \
+    "$1/metrics/index.tsv" 2>/dev/null
+}
+
+## @description  Reports the artifact and the detail of the last trace row of one target (bundle,
+##               target) of the collector index.
+## @return       Writes "artifact|detail" to stdout. Exit 0.
+t_tc_row() {
+  awk -F '\t' -v t="$2" '$1 == "trace" && $2 == t { r = $4 "|" $5 } END { print r }' \
+    "$1/metrics/index.tsv" 2>/dev/null
+}
+
+# The trace collector reads the trace server through the fake px-trace-api and arms client 0
+# through the fake px-trace-arm. Each loss, a partial export and a log hit give a fail row, so the
+# verdict is ADVISORY. A cluster without the trace server, or a trace server that does not answer,
+# gives a skip row and no later call.
+## @description  Verifies the trace collector, its run options, and the trace cases of px-run and
+##               the driver JVM. It also verifies the trace report and the secret scan of bundles.
+## @return       Records test assertions. Exit 0.
+t_group_trace_collect() {
+  local dir got want bad line value name run copy ids begin end first last
+  printf '# Tracing: the trace collector\n'
+  t_trace_collect_fixture
+  t_tc_reset
+  t_tc "$T_BASH" "$T_BIN/px-collect" list
+  t_equals trace_collector_is_listed "0 yes" "$T_STATUS $(t_flag "trace${PX_TAB}Phoenix traces\
+ through the trace server" "$T_STDOUT")"
+
+  # On a traced cluster, the collector writes the two status snapshots, the counters, the index
+  # and the export. It arms and disarms client 0 for the run of the collection.
+  t_tc_cycle trace
+  dir=$T_TC_DIR
+  run=${dir##*/}
+  t_equals trace_collector_passes "0 0 PASS start:ok stop:ok counters:ok index:ok export:ok" \
+    "$T_CYCLE $(t_severity_of "$dir" collector.trace) $(t_tc_rows "$dir")"
+  t_equals trace_collector_arms_and_disarms_client_0 \
+    "client-0 $run 0.01 phoenix-client|client-0 --disarm $run|no" \
+    "$(paste -sd '|' "$T_A6_STATE/trace-arm.log" 2>/dev/null)|$(t_exists \
+      "$T_A6_STATE/remote/$run/trace.opts")"
+  t_equals trace_collector_window_is_server_time "yes yes" "$(t_flag \
+    "traces 1767225601000 1767225603000" "$(cat "$T_A6_STATE/trace-api.log")") $(t_flag \
+    "slowest 1767225601000 1767225603000 50" "$(cat "$T_A6_STATE/trace-api.log")")"
+  t_equals trace_collector_drains_in_two_equal_reads 3 "$(cat "$T_A6_STATE/trace-status-calls")"
+  t_equals trace_counters_join_the_snapshots "yes yes yes" "$(t_flag "$(t_rows 5 - \
+    spans_accepted 0 120 120)" "$(cat "$dir/traces/counters.tsv")") $(t_flag "$(t_rows 5 \
+    '<anonymous>' spans_accepted 0 120 120)" "$(cat "$dir/traces/counters.tsv")") $(t_flag \
+    "$(t_rows 5 - spans_truncated 3 9 6)" "$(cat "$dir/traces/counters.tsv")")"
+  t_equals trace_config_records_the_settings \
+    "$(t_rows 2 key value ratio 0.01 agent_version 2.11.0 servers \
+      hbase-master,hbase-regionserver store cluster store_site 0 statement_text 0 ui 1)" \
+    "$(cat "$dir/traces/config.tsv")"
+  t_equals trace_index_holds_each_trace "2 $(printf '%032x' 1) yes" \
+    "$(($(wc -l <"$dir/traces/index.tsv") - 1)) $(awk -F '\t' 'NR == 2 { print $1 }' \
+      "$dir/traces/index.tsv") $(t_flag "$(t_rows 7 "$(printf '%032x' 2)" 2000 2000000 \
+      phoenix-client 'SELECT 2' false px)" "$(cat "$dir/traces/index.tsv")")"
+  ids="$(find "$dir/traces/spans" -type f -name '*.json' 2>/dev/null | sed 's,.*/,,' |
+    LC_ALL=C sort | paste -sd ' ' -)"
+  t_equals trace_export_writes_each_listed_trace_once \
+    "$(printf '%032x.json %032x.json %032x.json' 1 2 3) yes yes yes" "$ids $(t_exists \
+      "$dir/traces/services.json") $(t_exists "$dir/traces/ops.json") $(t_exists \
+      "$dir/traces/servicemap.json")"
+  t_equals trace_export_row_counts_the_traces "traces/spans/|3 traces," \
+    "$(t_tc_row "$dir" export | sed 's/ [0-9]* bytes of span files$//')"
+  t_equals trace_collector_window_is_a_stage "yes yes" "$(t_flag \
+    "${PX_TAB}begin${PX_TAB}collector@trace" "$(cat "$dir/stages.tsv")") $(t_flag \
+    "${PX_TAB}end${PX_TAB}collector@trace" "$(cat "$dir/stages.tsv")")"
+  t_equals trace_started_row_names_no_target - \
+    "$(awk -F '\t' '$1 == "trace" { print $2 }' "$dir/collect/started.tsv" 2>/dev/null)"
+
+  # Each graded counter that rises gives one loss row, and the verdict is ADVISORY. The counters
+  # arrive as strings.
+  t_tc_reset
+  printf '%s\n' 'spans_dropped 120' 'spans_rate_limited 2' 'spans_rejected 3' \
+    'requests_rejected 4' 'writerErrors 5' 'spansLost 6' 'root_server_kind 7' \
+    'root_server_service 8' >"$T_A6_STATE/trace-loss"
+  t_tc_cycle trace
+  t_equals trace_loss_counters_are_advisory "0 1 ADVISORY|writerErrors 5, spansLost 6,\
+ spans_dropped 120, spans_rate_limited 2, spans_rejected 3, requests_rejected 4, root_server_kind\
+ 7, root_server_service 8" "$T_CYCLE $(t_severity_of "$T_TC_DIR" \
+    collector.trace)$(t_tc_row "$T_TC_DIR" loss)"
+  t_tc_reset
+  printf '0\n' >"$T_A6_STATE/trace-accepted"
+  t_tc_cycle trace
+  t_equals trace_no_accepted_span_is_advisory \
+    "ADVISORY |the trace server accepted no span at ratio 0.01" \
+    "$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" accepted)"
+  t_tc_reset
+  printf '0\n' >"$T_A6_STATE/trace-accepted"
+  t_tc_cycle trace PX_TRACE_RATIO=0
+  t_equals trace_ratio_0_needs_no_span "PASS -" "$(t_severity_of "$T_TC_DIR" \
+    collector.trace) $(t_tc_row "$T_TC_DIR" accepted)-"
+
+  # A trace server that does not answer the first status call gives one skip row. The stop then
+  # calls neither the arm tool nor the API.
+  bad=""
+  for value in 6 125 127; do
+    t_tc_reset
+    printf '%s\n' "$value" >"$T_A6_STATE/trace-status-exit"
+    t_tc_cycle trace
+    got="$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_rows "$T_TC_DIR") $(grep -c . \
+      "$T_A6_STATE/trace-api.log") $(t_exists "$T_A6_STATE/trace-arm.log")"
+    [ "$got" = "SKIP start:skip 1 no" ] || bad="$bad exit $value gives $got;"
+  done
+  t_empty trace_server_without_answer_skips "$bad"
+  t_equals trace_skip_reason_of_127 "|traceserver 0 has no px-trace-api" \
+    "$(t_tc_row "$T_TC_DIR" start)"
+  t_tc_reset
+  awk -F '|' '$2 != "traceserver"' "$T_A6_STATE/instances.txt" >"$T_A6_STATE/no-ts.txt"
+  mv -f "$T_A6_STATE/no-ts.txt" "$T_A6_STATE/instances.txt"
+  t_tc_cycle trace
+  t_equals trace_absent_server_skips "SKIP |traceserver 0 is absent or not running, exit 6" \
+    "$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" start)"
+  # A timeout at start gives a fail row, and the stop runs no step.
+  t_tc_reset
+  printf '4\n' >"$T_A6_STATE/trace-status-exit"
+  t_tc_cycle trace,jmx
+  t_equals trace_stalled_server_leaves_jmx_alone "ADVISORY start:fail PASS 1" \
+    "$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_rows "$T_TC_DIR") $(t_severity_of \
+      "$T_TC_DIR" collector.jmx) $(grep -c . "$T_A6_STATE/trace-api.log")"
+  t_contains trace_stall_names_the_timeout 'px-trace-api status timed out' \
+    "$(t_tc_row "$T_TC_DIR" start)"
+
+  # An untraced cluster gives one skip row and no call into an instance, also together with
+  # profile, so it gives no confound row.
+  t_tc_reset "$T_TC/plain"
+  t_tc_cycle trace,profile
+  t_equals trace_untraced_cluster_skips_without_confound \
+    "SKIP cluster:skip |the cluster has no trace server, deploy with PX_TRACE=1 no no" \
+    "$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_rows "$T_TC_DIR") $(t_tc_row \
+      "$T_TC_DIR" cluster) $(t_exists "$T_A6_STATE/trace-api.log") $(t_exists \
+      "$T_A6_STATE/trace-arm.log")"
+  # On a traced cluster, trace with jfr gives the confound row.
+  t_tc_reset
+  t_tc_cycle trace,jfr
+  t_equals trace_with_jfr_gives_the_confound_row \
+    "ADVISORY |profile and jfr samples include the tracer overhead" \
+    "$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" confound)"
+  # The server agents run also when the trace server does not answer, so the confound row stays.
+  t_tc_reset
+  printf '6\n' >"$T_A6_STATE/trace-status-exit"
+  t_tc_cycle trace,jfr
+  t_equals trace_confound_row_does_not_need_the_server "ADVISORY start:skip confound:fail" \
+    "$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_rows "$T_TC_DIR")"
+  # trace starts first and stops last, so its window covers every other collector.
+  t_tc_reset
+  t_tc_cycle trace,host,jmx
+  t_equals trace_starts_first_and_stops_last "0 0 collector@trace collector@trace" \
+    "$T_CYCLE $(awk -F '\t' '$3 ~ /^collector@/ && $2 == "begin" { print $3; exit }' \
+      "$T_TC_DIR/stages.tsv") $(awk -F '\t' '$3 ~ /^collector@/ && $2 == "end" { e = $3 }
+      END { print e }' "$T_TC_DIR/stages.tsv")"
+
+  # The drain waits only PX_TRACE_DRAIN_S for an empty queue. On the fake clock, the start makes
+  # one status call. A drain bound of 1s then gives three more calls, and the last call comes
+  # after the bound.
+  t_tc_reset
+  printf '5\n' >"$T_A6_STATE/trace-queue"
+  px_epoch_ms >"$T_A6_STATE/trace-clock"
+  t_tc_cycle trace PX_TRACE_DRAIN_S=1 "PATH=$T_TC/clock:$T_TC/bin:$T_A6/bin:$T_SHIM_DIR:$PATH"
+  t_equals trace_drain_is_bounded "0 1 ADVISORY |the trace server did not drain in 1s:\
+ spans_accepted 120, queueDepth 5 no 4" "$T_CYCLE $(t_severity_of "$T_TC_DIR" \
+    collector.trace) $(t_tc_row "$T_TC_DIR" drain) $(t_exists \
+    "$T_TC_DIR/traces/status-stop.json") $(cat "$T_A6_STATE/trace-status-calls" 2>/dev/null)"
+  # The index walk follows the cursor page by page.
+  t_tc_reset
+  printf '3\n' >"$T_A6_STATE/trace-pages"
+  t_tc_cycle trace
+  t_equals trace_index_follows_the_cursor "6 yes yes |traces/index.tsv|6 traces in 3 pages" \
+    "$(($(wc -l <"$T_TC_DIR/traces/index.tsv") - 1)) $(t_flag \
+      "traces 1767225601000 1767225603000 1.$(printf '%032x' 1)" "$(cat \
+      "$T_A6_STATE/trace-api.log")") $(t_flag "2.$(printf '%032x' 2)" "$(cat \
+      "$T_A6_STATE/trace-api.log")") |$(t_tc_row "$T_TC_DIR" index)"
+  # The walk stops at its page bound, keeps the pages that it read, and gives the cap row.
+  t_tc_reset
+  printf '101\n' >"$T_A6_STATE/trace-pages"
+  t_tc_cycle trace
+  t_equals trace_index_walk_stops_at_its_bound "ADVISORY |the index walk stopped at 100 pages\
+ traces/index.tsv|200 traces in 100 pages" "$(t_severity_of "$T_TC_DIR" \
+    collector.trace) $(t_tc_row "$T_TC_DIR" cap) $(t_tc_row "$T_TC_DIR" index)"
+  # PX_TRACE_KEEP sets the limit of both list calls.
+  t_tc_reset
+  printf '1 2 3 4\n' >"$T_A6_STATE/trace-slowest"
+  t_tc_cycle trace PX_TRACE_KEEP=2
+  t_equals trace_keep_limits_both_lists "yes yes 3" "$(t_flag \
+    'slowest 1767225601000 1767225603000 2' "$(cat "$T_A6_STATE/trace-api.log")") $(t_flag \
+    'errors 1767225601000 1767225603000 2' "$(cat "$T_A6_STATE/trace-api.log")") $(grep -c \
+    '^get ' "$T_A6_STATE/trace-api.log")"
+  # A trace with orphans, or a truncated trace that is not incomplete, gives the completeness row
+  # with the first partial file. The reader takes no value after the services array.
+  t_tc_reset
+  printf '%032x\n' 1 >"$T_A6_STATE/trace-orphans"
+  printf '%032x\n' 3 >"$T_A6_STATE/trace-truncated"
+  t_tc_cycle trace
+  t_equals trace_partial_traces_give_the_completeness_row "0 1 ADVISORY traces/spans/$(printf \
+    '%032x' 1).json|2 traces with orphans or incomplete spans traces/spans/|3 traces," \
+    "$T_CYCLE $(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" \
+      completeness) $(t_tc_row "$T_TC_DIR" export | sed 's/ [0-9]* bytes of span files$//')"
+  # The byte budget stops the export after the last file that fits.
+  t_tc_reset
+  printf '700000\n' >"$T_A6_STATE/trace-span-bytes"
+  t_tc_cycle trace PX_TRACE_EXPORT_MIB=1
+  t_equals trace_export_budget_stops_the_export \
+    "ADVISORY |export budget reached after 1 traces 1 no" \
+    "$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" export) $(find \
+      "$T_TC_DIR/traces/spans" -type f | grep -c .) $(t_exists "$T_TC_DIR/traces/services.json")"
+  # The export steps share one deadline: two verb bounds less the drain bound.
+  t_tc_reset
+  t_tc_cycle trace PX_TIMEOUT_VERB=10 PX_TRACE_DRAIN_S=20
+  t_equals trace_export_deadline_gives_its_row "ADVISORY |export deadline reached no" \
+    "$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" export) $(t_exists \
+      "$T_TC_DIR/traces/index.tsv")"
+  # A failed export in a client log and an ERROR line of the trace server after its ready line give
+  # the log row. An ERROR line before the ready line is not counted.
+  t_tc_reset
+  printf 'io.opentelemetry Failed to export spans\n' >"$T_A6_STATE/logs-c0ffee00a603.txt"
+  printf '%s\n' '2026-01-01 00:00:00,000 ERROR [main] early: before the start' \
+    '2026-01-01 00:00:01,000 INFO  [main] The trace server started with the server id 7' \
+    >"$T_A6_STATE/logs-c0ffee00a605.txt"
+  t_tc_cycle trace
+  got="$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" logs)"
+  printf '2026-01-01 00:00:02,000 ERROR [writer] store: SASL authentication failed\n' \
+    >>"$T_A6_STATE/logs-c0ffee00a605.txt"
+  rm -f "$T_A6_STATE/logs-c0ffee00a603.txt" "$T_A6_STATE/trace-status-calls"
+  t_tc_cycle trace
+  t_equals trace_log_hits_are_advisory "ADVISORY |export or store failures in the logs of\
+ client-0|ADVISORY |export or store failures in the logs of traceserver-0" \
+    "$got|$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" logs)"
+  rm -f "$T_A6_STATE/logs-c0ffee00a605.txt"
+  # The log check reads the container logs only from the start of the collection on. The fake
+  # runtime gives the lines of a .old.txt file only to a read of an hour or more.
+  t_tc_reset
+  printf 'io.opentelemetry Failed to export spans\n' >"$T_A6_STATE/logs-c0ffee00a603.old.txt"
+  printf '2026-01-01 00:00:00,000 ERROR [writer] store: an old failure\n' \
+    >"$T_A6_STATE/logs-c0ffee00a605.old.txt"
+  : >"$T_A6_STATE/logs-c0ffee00a603.txt"
+  : >"$T_A6_STATE/logs-c0ffee00a605.txt"
+  t_tc_cycle trace
+  got="$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" logs)-"
+  printf '2026-01-01 00:00:02,000 ERROR [writer] store: a new failure\n' \
+    >"$T_A6_STATE/logs-c0ffee00a605.txt"
+  rm -f "$T_A6_STATE/trace-status-calls"
+  t_tc_cycle trace
+  t_equals trace_log_check_skips_lines_before_the_start "PASS -|ADVISORY |export or store\
+ failures in the logs of traceserver-0" \
+    "$got|$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" logs)"
+  rm -f "$T_A6_STATE"/logs-c0ffee00a60[35].txt "$T_A6_STATE"/logs-c0ffee00a60[35].old.txt
+  # A failed export in a log of the run gives the log row, but the logs of the collector do not.
+  got=""
+  for line in driver.log collect.log,px-collect.log; do
+    t_tc_reset
+    t_tc "$T_BASH" "$T_BIN/px-collect" start --collect trace --class validation --duration 60
+    dir="$(printf '%s\n' "$T_STDOUT" | sed -n 1p)"
+    mkdir -p "$dir/logs"
+    for name in ${line//,/ }; do
+      printf 'io.opentelemetry Failed to export spans\n' >>"$dir/logs/$name"
+    done
+    t_tc "$T_BASH" "$T_BIN/px-collect" stop
+    got="$got|$(t_severity_of "$dir" collector.trace) $(t_tc_row "$dir" logs)"
+  done
+  t_equals trace_log_check_reads_the_run_logs "|ADVISORY |export or store failures in the logs\
+ of logs/driver.log|PASS " "$got"
+  # A failed arm gives a fail row, and the stop still disarms.
+  t_tc_reset
+  : >"$T_A6_STATE/trace-arm-fails"
+  t_tc_cycle trace
+  t_equals trace_failed_arm_is_advisory \
+    "ADVISORY |px-trace-arm failed in client-0:exit-1, output in logs/collect.log yes" \
+    "$(t_severity_of "$T_TC_DIR" collector.trace) $(t_tc_row "$T_TC_DIR" arm) $(t_flag \
+      "--disarm" "$(cat "$T_A6_STATE/trace-arm.log")")"
+
+  # Each run option of the trace collector has a grammar. px-run, px-collect and px-suite refuse a
+  # bad value with exit 2 before any JVM starts.
+  t_tc_reset
+  bad=""
+  for line in PX_TRACE_KEEP=0 PX_TRACE_KEEP=501 PX_TRACE_KEEP=x PX_TRACE_DRAIN_S=0 \
+    PX_TRACE_DRAIN_S=x PX_TRACE_EXPORT_MIB=0 PX_TRACE_EXPORT_MIB=x PX_TRACE_RATIO=1.5 \
+    PX_TRACE_RATIO=0.1234567; do
+    name=${line%%=*}
+    t_tc "$T_BASH" "$T_BIN/px-run" --class validation "${T_A6_RUN[@]}" -e "$line"
+    [ "$T_STATUS $(t_flag "$name" "$T_STDERR")" = "2 yes" ] ||
+      bad="$bad px-run $line gives $T_STATUS;"
+    t_tc "$T_BASH" "$T_BIN/px-collect" start --collect trace --class validation -e "$line"
+    [ "$T_STATUS $(t_flag "$name" "$T_STDERR")" = "2 yes" ] ||
+      bad="$bad px-collect $line gives $T_STATUS;"
+    t_run "$T_BASH" "$T_BIN/px-suite" --dry-run -e "$line" "$T_WORK/suites/order.suite"
+    [ "$T_STATUS $(t_flag "$name" "$T_STDERR")" = "2 yes" ] ||
+      bad="$bad px-suite $line gives $T_STATUS;"
+  done
+  t_empty trace_run_options_refuse_bad_values "$bad"
+  # The bounds of each range are valid values.
+  bad=""
+  for line in PX_TRACE_KEEP=1 PX_TRACE_KEEP=500 PX_TRACE_RATIO=1 PX_TRACE_RATIO=1.0 \
+    PX_TRACE_RATIO=0.000001; do
+    t_tc_reset
+    t_tc_cycle trace "$line"
+    [ "${T_CYCLE%% *}" = 0 ] || bad="$bad px-collect start with $line gives ${T_CYCLE%% *};"
+  done
+  t_empty trace_run_options_accept_the_bounds "$bad"
+  # The start refuses a bad value, but a bad value at the stop gives the fail row of its step.
+  got=""
+  for line in PX_TRACE_DRAIN_S=x:drain PX_TRACE_KEEP=0:export PX_TRACE_EXPORT_MIB=0:export; do
+    t_tc_reset
+    t_tc "$T_BASH" "$T_BIN/px-collect" start --collect trace --class validation --duration 60
+    dir="$(printf '%s\n' "$T_STDOUT" | sed -n 1p)"
+    t_tc "${line%:*}" "$T_BASH" "$T_BIN/px-collect" stop
+    name=${line%%=*}
+    got="$got|$T_STATUS $(t_severity_of "$dir" collector.trace) $(t_flag "$name needs a whole\
+ number" "$(t_tc_row "$dir" "${line##*:}")")"
+  done
+  t_equals trace_bad_stop_options_give_fail_rows "|1 ADVISORY yes|1 ADVISORY yes|1 ADVISORY yes" \
+    "$got"
+  t_tc "$T_BASH" "$T_BIN/px-collect" start --collect trace --class validation \
+    -e PX_TRACE_KEEP=501
+  t_contains trace_keep_names_its_range "PX_TRACE_KEEP needs a whole number from 1 to 500, got\
+ '501'" "$T_STDERR"
+  t_tc "$T_BASH" "$T_BIN/px-collect" start --collect trace --class validation \
+    -e PX_TRACE_RATIO=1.5
+  t_contains trace_ratio_names_its_grammar "needs a ratio from 0 to 1 with at most six\
+ decimals, got '1.5'" "$T_STDERR"
+
+  # px-run with trace on a traced cluster: the validation run passes and its bundle validates. The
+  # report lists the slowest traces with their services.
+  t_tc_reset
+  t_tc "$T_BASH" "$T_BIN/px-run" --class validation "${T_A6_RUN[@]}" --collect trace
+  run="$(t_bundle)"
+  t_equals run_with_trace_passes "0 PASS yes" "$T_STATUS $(t_severity_of "$run" \
+    collector.trace) $(t_exists "$run/traces/index.tsv")"
+  t_absent validation_run_on_a_traced_cluster_is_not_contaminated \
+    "contamination${PX_TAB}trace" "$(cat "$run/run-record.tsv")"
+  t_validate "$run"
+  t_equals traced_bundle_validates "0 ok" "$T_STATUS $(t_check_status "$T_STDOUT" secrets)"
+  t_tc "$T_BASH" "$T_BIN/px-report" "$run"
+  t_equals report_lists_the_slowest_traces "0 $(t_rows 6 rank trace_id duration_ms root_name \
+    services regionserver 1 "$(printf '%032x' 2)" 2.000 'SELECT 2' \
+    phoenix-client,hbase-regionserver yes 2 "$(printf '%032x' 1)" 1.000 'SELECT 1' \
+    phoenix-client,hbase-regionserver yes)" "$T_STATUS $(cat "$run/report/traces.tsv" \
+    2>/dev/null)"
+  t_equals report_names_the_slowest_traces_on_stderr "yes no" "$(t_flag "slowest trace 1:\
+ $(printf '%032x' 2), 2.000 ms, SELECT 2, services phoenix-client,hbase-regionserver, RegionServer\
+ spans yes" "$T_STDERR") $(t_flag 'slowest trace' "$T_STDOUT")"
+  copy="$(t_bundle_copy "$run" nospans "$T_A6_OUT")"
+  rm -rf "${copy:?}/traces/spans"
+  t_tc "$T_BASH" "$T_BIN/px-report" "$copy"
+  t_equals report_marks_a_trace_without_spans "$(t_rows 6 1 "$(printf '%032x' 2)" 2.000 \
+    'SELECT 2' - -)" "$(sed -n 2p "$copy/report/traces.tsv" 2>/dev/null)"
+  # The report lists only the ten slowest traces of the index.
+  copy="$(t_bundle_copy "$run" eleven "$T_A6_OUT")"
+  {
+    printf 'trace_id\tstart_ns\tduration_ns\tservice\troot_name\terror\tuser\n'
+    for name in 1 2 3 4 5 6 7 8 9 10 11; do
+      t_rows 7 "$(printf '%032x' "$name")" "$name" "$((name * 1000000))" phoenix-client \
+        "SELECT $name" false px
+    done
+  } >"$copy/traces/index.tsv"
+  t_tc "$T_BASH" "$T_BIN/px-report" "$copy"
+  t_equals report_lists_the_ten_slowest_traces "11 1 $(printf '%032x' 11) 10 $(printf '%032x' 2)" \
+    "$(grep -c . "$copy/report/traces.tsv" 2>/dev/null) $(awk -F '\t' 'NR == 2 || NR == 11 {
+      printf "%s%s %s", s, $1, $2; s = " " } END { print "" }' "$copy/report/traces.tsv" \
+      2>/dev/null)"
+  # The secret scan fails a bundle file with the PEM marker of a private key, or with a site
+  # property whose name holds password. A login line that names a principal and a keytab passes.
+  copy="$(t_bundle_copy "$run" keytab "$T_A6_OUT")"
+  printf '%s\n' 'INFO Login successful for user hbase/traceserver-0@EXAMPLE.COM using keytab' \
+    'file /etc/security/keytabs/hbase.keytab' >>"$copy/logs/run.log"
+  t_validate "$copy"
+  got="$T_STATUS $(t_check_status "$T_STDOUT" secrets)"
+  copy="$(t_bundle_copy "$run" pem "$T_A6_OUT")"
+  printf '%s\n' '-----BEGIN RSA PRIVATE KEY-----' 'MIIB' '-----END RSA PRIVATE KEY-----' \
+    >"$copy/logs/leak.txt"
+  t_validate "$copy"
+  got="$got|$T_STATUS $(t_check_status "$T_STDOUT" secrets) $(t_flag \
+    "1 bundle files hold private key material, first logs/leak.txt" "$T_STDOUT") $(t_flag \
+    MIIB "$T_STDOUT")"
+  copy="$(t_bundle_copy "$run" password "$T_A6_OUT")"
+  printf '%s\n' '<property>' '<name>hbase.zookeeper.property.ssl.keyStore.Password</name>' \
+    '<value>s3cr3tvalue</value>' '</property>' >"$copy/cluster/hbase-site.xml"
+  t_validate "$copy"
+  got="$got|$T_STATUS $(t_check_status "$T_STDOUT" secrets) $(t_flag \
+    "a site property whose name holds password, first cluster/hbase-site.xml" "$T_STDOUT") \
+$(t_flag s3cr3tvalue "$T_STDOUT$T_STDERR")"
+  t_equals bundle_scan_finds_keys_and_passwords "0 ok|1 fail yes no|1 fail yes no" "$got"
+
+  # A measurement run on a traced cluster carries the trace contamination tag, with the ratio when
+  # the collector ran. A run with trace and jfr warns and writes the confound plan row.
+  t_tc_reset
+  t_tc "$T_BASH" "$T_BIN/px-run" --class measurement "${T_A6_RUN[@]}" --collect trace
+  run="$(t_bundle)"
+  t_contains measurement_on_a_traced_cluster_is_contaminated "$(t_rows 3 contamination trace \
+    "server agents and the trace store run on the cluster, the run sampled at ratio 0.01, so a\
+ failed time verdict is ADVISORY")" "$(cat "$run/run-record.tsv" 2>/dev/null)"
+  t_tc "$T_BASH" "$T_BIN/px-run" --class measurement "${T_A6_RUN[@]}" --collect host
+  t_contains measurement_without_the_collector_is_contaminated "$(t_rows 3 contamination \
+    trace "server agents and the trace store run on the cluster, so a failed time verdict is\
+ ADVISORY")" "$(t_record)"
+  # With an external store only the agents load the cluster, and the text says so. The trace
+  # config records the store kind and the site flag of the deployment.
+  t_tc_reset "$T_TC/external"
+  t_tc "$T_BASH" "$T_BIN/px-run" --class measurement "${T_A6_RUN[@]}" --collect trace
+  run="$(t_bundle)"
+  t_contains measurement_with_an_external_store_names_the_store "$(t_rows 3 contamination trace \
+    "server agents run on the cluster, the trace store is external, the run sampled at ratio\
+ 0.01, so a failed time verdict is ADVISORY")" "$(cat "$run/run-record.tsv" 2>/dev/null)"
+  t_equals trace_config_records_the_external_store "external 1" "$(awk -F '\t' \
+    '$1 == "store" || $1 == "store_site" { printf "%s%s", s, $2; s = " " }' \
+    "$run/traces/config.tsv" 2>/dev/null)"
+  # The deployment names its store directory, but no file of that directory reaches the bundle, a
+  # file under PX_OUT or a runtime command line.
+  t_equals trace_store_files_stay_out_of_the_bundle "yes 0" "$(t_exists \
+    "$run/cluster/topology.env") $(grep -rl canary "$T_A6_OUT" "$T_A6_STATE" "$T_SHIM_LOG" \
+    2>/dev/null | grep -c .)"
+  t_tc "$T_BASH" "$T_BIN/px-run" --class measurement "${T_A6_RUN[@]}" --collect host
+  t_contains measurement_with_an_external_store_without_the_collector "$(t_rows 3 \
+    contamination trace "server agents run on the cluster, the trace store is external, so a\
+ failed time verdict is ADVISORY")" "$(t_record)"
+  t_tc_reset "$T_TC/plain"
+  t_tc "$T_BASH" "$T_BIN/px-run" --class measurement "${T_A6_RUN[@]}" --collect host
+  t_absent measurement_on_an_untraced_cluster_is_not_trace_contaminated \
+    "contamination${PX_TAB}trace" "$(t_record)"
+  t_tc "$T_BASH" "$T_BIN/px-run" --class validation "${T_A6_RUN[@]}" --collect trace,jfr -n
+  t_absent untraced_cluster_gives_no_confound_plan_row collect_confound "$T_STDOUT"
+  t_tc_reset
+  t_tc "$T_BASH" "$T_BIN/px-run" --class validation "${T_A6_RUN[@]}" --collect trace,profile,jfr \
+    -n
+  t_equals confound_plan_row_names_the_pairs "0 yes yes" "$T_STATUS $(t_flag "$(t_rows 3 plan \
+    collect_confound trace+profile,trace+jfr)" "$T_STDOUT") $(t_flag \
+    'their samples include the tracer overhead' "$T_STDERR")"
+  # A real run with trace and jfr warns, writes the plan row and gives the confound row.
+  t_tc_reset
+  t_tc "$T_BASH" "$T_BIN/px-run" --class validation "${T_A6_RUN[@]}" --collect trace,jfr
+  run="$(t_bundle)"
+  t_equals run_with_trace_and_jfr_records_the_confound \
+    "yes yes ADVISORY |profile and jfr samples include the tracer overhead" "$(t_flag \
+      'their samples include the tracer overhead' "$T_STDERR") $(t_flag "$(t_rows 3 plan \
+      collect_confound trace+jfr)" "$(cat "$run/run-record.tsv" 2>/dev/null)") $(t_severity_of \
+      "$run" collector.trace) $(t_tc_row "$run" confound)"
+  # px-run arms client 0 at the ratio of the run.
+  t_tc_reset
+  t_tc "$T_BASH" "$T_BIN/px-run" --class validation "${T_A6_RUN[@]}" --collect trace \
+    -e PX_TRACE_RATIO=0.5
+  run="$(t_bundle)"
+  t_equals run_arms_client_0_at_its_ratio "0 client-0 ${run##*/} 0.5 phoenix-client" \
+    "$T_STATUS $(sed -n 1p "$T_A6_STATE/trace-arm.log" 2>/dev/null)"
+  # A TERM to px-run after the start of the driver still disarms client 0 and closes the window of
+  # the trace collector.
+  t_tc_reset
+  t_run_interrupted TERM env "${T_A6_ENV[@]}" "PATH=$T_TC/bin:$T_A6/bin:$T_SHIM_DIR:$PATH" \
+    "$T_BASH" "$T_BIN/px-run" --class validation "${T_A6_RUN[@]}" --collect trace -- 30
+  run="$(t_bundle)"
+  t_equals interrupted_run_disarms_client_0 "143 yes yes yes" "$T_STATUS $(t_flag \
+    "client-0 ${run##*/} 0.01 phoenix-client" "$(cat "$T_A6_STATE/trace-arm.log" 2>/dev/null)") \
+$(t_flag "client-0 --disarm ${run##*/}" "$(cat "$T_A6_STATE/trace-arm.log" 2>/dev/null)") \
+$(t_flag "${PX_TAB}end${PX_TAB}collector@trace" "$(cat "$run/stages.tsv" 2>/dev/null)")"
+  # The trace collector counts as two steps of the bound of px-collect, because its stop drains
+  # the trace server and then exports the traces. The bound of px-suite grows with it.
+  got=""
+  for line in trace jmx "trace host container"; do
+    t_lib pb_collect_steps "$line"
+    got="$got|$T_STATUS $T_STDOUT"
+  done
+  t_equals trace_counts_two_collector_steps "|0 2|0 1|0 3" "$got"
+  printf 'suite: c\nclass: validation\ntimeout: 60\n\ntest: one\n  driver: %s\n  args: 0\n' \
+    "$T_WORK/drivers/exit-code.sh" >"$T_TC/bound.suite"
+  got=""
+  for line in jmx trace; do
+    t_tc_reset
+    t_tc "PX_COLLECTORS=$line" "PX_SESSION_ID=tc-bound-$line" PX_SCOPE_ID=px-selftest \
+      PX_TIMEOUT_VERB=10 "$T_BASH" "$T_BIN/px-suite" -v "$T_TC/bound.suite"
+    got="$got|$(printf '%s\n' "$T_STDERR" | grep -o 'px-run gets a bound of [0-9]*s')"
+  done
+  # The bounds are 60 + 300 + 6 x 10 + 2 x steps x 10 + 0 + 1. The jmx collector has one step,
+  # and the trace collector has two.
+  t_equals suite_bound_counts_two_steps_for_trace \
+    "|px-run gets a bound of 441s|px-run gets a bound of 461s" "$got"
+  # Each run step of a suite with the trace collector runs the collector.
+  {
+    printf 'suite: t\nclass: validation\ntimeout: 60\n'
+    printf '\ntest: %s\n  driver: %s\n  args: 0\n' one "$T_WORK/drivers/exit-code.sh" two \
+      "$T_WORK/drivers/exit-code.sh"
+  } >"$T_TC/steps.suite"
+  t_tc_reset
+  t_tc PX_COLLECTORS=trace PX_SESSION_ID=tc-steps PX_SCOPE_ID=px-selftest "$T_BASH" \
+    "$T_BIN/px-suite" "$T_TC/steps.suite"
+  got=""
+  for run in $(printf '%s\n' "$T_STDOUT" | awk -F '\t' '$1 != "result" { print $7 }'); do
+    got="$got $(t_exists "$run/traces/config.tsv")"
+  done
+  t_equals suite_steps_each_run_the_trace_collector " yes yes" "$got"
+  # The list order holds the seven names. The token all stays the six telemetry collectors, so all
+  # with trace is a usage error, as all with jmx is.
+  t_lib pb_collectors_parse "trace jmx container host hiccup jfr profile"
+  got="$T_STATUS $T_STDOUT"
+  t_lib pb_collectors_parse all,trace
+  t_equals trace_collectors_parse_in_the_list_order "0 profile jfr hiccup host container jmx\
+ trace|2 yes" "$got|$T_STATUS $(t_flag 'none and all stand alone' "$T_STDERR")"
+  # A measurement run on a traced cluster with all seven collectors starts seven collectors, and
+  # each window encloses the run verb. The trace collector copies no file from a target, so the
+  # delete plans stay those of the six telemetry collectors. The run passes, and no collector
+  # process outlives it.
+  t_tc_reset
+  t_shim_log_reset
+  t_tc "$T_BASH" "$T_BIN/px-run" --class measurement "${T_A6_RUN[@]}" --collect \
+    profile,jfr,hiccup,host,container,jmx,trace
+  run="$(t_bundle)"
+  IFS="$PX_TAB" read -r begin end <<EOF
+$(t_a6_window "$run" verb@run)
+EOF
+  bad=""
+  for name in profile jfr hiccup host container jmx trace; do
+    IFS="$PX_TAB" read -r first last <<EOF
+$(t_a6_window "$run" "collector@$name")
+EOF
+    if [ -z "$first" ] || [ -z "$last" ] || [ "$first" -gt "${begin:-0}" ] ||
+      [ "$last" -lt "${end:-0}" ]; then
+      bad="$bad $name"
+    fi
+  done
+  t_equals seven_collectors_enclose_the_run_verb "0 7 7 yes 7 7" "$T_STATUS $(t_collector_anchors \
+    "$run" | wc -w | tr -d ' ') $(grep -c . "$run/collect/started.tsv" 2>/dev/null) $([ -z \
+    "$bad" ] && echo yes || echo "$bad") $(t_a6_deletes)"
+  t_empty seven_collectors_leave_no_process "$(t_a6_leftovers "$run")"
+
+  # The driver JVM gets the trace options of an armed run after the options of the client
+  # configuration, and a run without trace.opts gets none.
+  rm -rf "${T_TC:?}/java" && mkdir -p "$T_TC/java/work" "$T_TC/java/state"
+  # The probe sources the driver kit and runs its JVM launch script in the work directory.
+  cat >"$T_TC/java/run.sh" <<'TC_EOF'
+. "$PX_HOME/drivers/lib/driver.sh" || exit 1
+exec bash -c "$DV_JAVA_SCRIPT" px-java "$1" "" 1 -Dpx.option=1 org.example.Main
+TC_EOF
+  printf -- '-javaagent:/opt/agent.jar -Dratio=0.5\n' >"$T_TC/java/work/trace.opts"
+  for line in armed plain; do
+    [ "$line" = armed ] || rm -f "$T_TC/java/work/trace.opts"
+    t_run env "PX_FAKE_STATE_DIR=$T_TC/java/state" "PX_JDK_ROOT=$T_A5/jdk" PX_JDK=fake \
+      "PX_CONF_DIR=$T_A5/conf" PX_HBASE_HOME=/hbase PX_PHOENIX_HOME=/phoenix "$T_BASH" \
+      "$T_TC/java/run.sh" "$T_TC/java/work"
+    [ "$line" = plain ] || got="$T_STATUS $(sed -n 1p "$T_TC/java/state/java.log" 2>/dev/null |
+      cut -d ' ' -f 1-4)"
+  done
+  t_equals driver_jvm_takes_the_trace_options "0 -Xmx64m -javaagent:/opt/agent.jar -Dratio=0.5\
+ -Dpx.option=1|0 -Xmx64m -Dpx.option=1 -cp" "$got|$T_STATUS $(sed -n 2p \
+    "$T_TC/java/state/java.log" 2>/dev/null | cut -d ' ' -f 1-3)"
+
+  # The endpoint of the trace server UI is refused when the deployment keeps it in its container.
+  t_tc_reset "$T_TC/ui-off"
+  mkdir -p "$T_A6_OUT/state/compose"
+  printf 'deployment_dir\t%s\n' "$T_TC/ui-off" >"$T_A6_OUT/state/compose/scope-px-selftest.tsv"
+  t_tc PX_BACKEND=compose "$T_BASH" "$T_WORK/probe/sb.sh" sb_endpoint px-selftest traceserver 0 \
+    http
+  got="$T_STATUS $(t_flag 'Deploy with PX_TRACE_UI=1' "$T_STDERR")"
+  t_tc PX_BACKEND=compose "$T_BASH" "$T_WORK/probe/sb.sh" sb_endpoint px-selftest traceserver 0 \
+    ingest
+  got="$got|$T_STATUS $T_STDOUT"
+  printf 'deployment_dir\t%s\n' "$T_TC/deploy" >"$T_A6_OUT/state/compose/scope-px-selftest.tsv"
+  t_tc PX_BACKEND=compose "$T_BASH" "$T_WORK/probe/sb.sh" sb_endpoint px-selftest traceserver 0 \
+    http
+  t_equals compose_endpoint_refuses_a_hidden_trace_ui "6 yes|0 $(t_rows 2 127.0.0.1 4318)|0\
+ $(t_rows 2 127.0.0.1 8864)" "$got|$T_STATUS $T_STDOUT"
+  rm -f "$T_A6_OUT/state/compose/scope-px-selftest.tsv"
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_k8s_pod traceserver-0 traceserver 0 '' '' StatefulSet >>"$T_K8S_STATE/k8s-pods.txt"
+  printf 'PX_TRACE=1\nPX_TRACE_UI=0\n' >>"$T_K1/deploy-selftest/topology.env"
+  printf 'PX_PORT_TRACESERVER_INGEST=4318\nPX_PORT_TRACESERVER_HTTP=8864\n' \
+    >>"$T_K1/deploy-selftest/ports.generated.env"
+  t_k8s_sb sb_endpoint fake/px-selftest traceserver 0 http
+  got="$T_STATUS $(t_flag 'Deploy with PX_TRACE_UI=1' "$T_STDERR")"
+  # The refusal holds only for the UI port, and only under PX_TRACE_UI=0. The ingest port and the
+  # UI port of a deployment with PX_TRACE_UI=1 each open a tunnel to their own port.
+  for line in 'ingest 4318' 'http 8864'; do
+    if [ "${line%% *}" = http ]; then
+      sed 's/^PX_TRACE_UI=0$/PX_TRACE_UI=1/' "$T_K1/deploy-selftest/topology.env" \
+        >"$T_K1/deploy-selftest/topology.new" &&
+        mv -f "$T_K1/deploy-selftest/topology.new" "$T_K1/deploy-selftest/topology.env"
+    fi
+    t_shim_log_reset
+    t_k8s_sb sb_endpoint fake/px-selftest traceserver 0 "${line%% *}"
+    got="$got|$T_STATUS $(printf '%s\n' "$T_STDOUT" | cut -f 1) $(t_flag \
+      'Deploy with PX_TRACE_UI=1' "$T_STDERR") $(t_flag \
+      "port-forward --address 127.0.0.1 pod/traceserver-0 :${line#* }" "$(cat "$T_SHIM_LOG")")"
+  done
+  t_equals k8s_endpoint_refuses_a_hidden_trace_ui "6 yes|0 127.0.0.1 no yes|0 127.0.0.1 no yes" \
+    "$got"
+  t_k8s_sb sb_endpoint_release fake/px-selftest traceserver 0 all
+  t_k8s_seed "$T_K8S_STATE" "$T_K8S_OUT"
+  t_a6_state_reset
+}
+
+# ---------------------------------------------------------------------------
+# Tracing: the clean skip of PX_TRACE=1
+# ---------------------------------------------------------------------------
+
+# The arguments are the out root, the topology file of a base render, and the case. The case is
+# tree, switch or absent.
+## @description  Writes the staging record of the trace image tag for a skip case.
+## @return       Writes the record path to stdout. Exit 0.
+t_trace_skip_record() {
+  local record
+  record="$(t_trace_record "$1" "$2" none)"
+  case "$3" in
+  tree | switch) printf '%s\n' "$(t_rows 2 trace_skip "$3")" >>"$record" ;;
+  absent) rm -f "$record" ;;
+  esac
+  printf '%s\n' "$record"
+}
+
+## @description  Reports the trace rows of a preflight file (file) as status and detail pairs.
+## @return       Writes the pairs, separated by a bar, to stdout. Exit 0.
+t_trace_skip_rows() {
+  awk -F '\t' '$1 == "trace" { printf "%s%s %s", s, $2, $3; s = "|" } END { print "" }' \
+    "$1" 2>/dev/null
+}
+
+# A record also holds the host sizing and its baseline names, so the trace server sizing is not a
+# trace setting.
+## @description  Gives the trace settings of record files (file...): the rows that start with
+##               PX_TRACE, without the trace server sizing.
+## @return       Writes the rows to stdout. Exit 0.
+t_trace_settings() {
+  cat "$@" 2>/dev/null | grep '^PX_TRACE' | grep -v '^PX_TRACESERVER_' || true
+}
+
+# A PX_TRACE=1 request on an image without a staged trace agent gives exactly the PX_TRACE=0
+# cluster. The skip shows as a warning at up and as the trace row of the preflight. It also shows
+# as the record pair and as the reason of the collector skip row. A scale keeps the decision. A
+# traced cluster that lost its trace layer refuses the scale. A trace server that never becomes
+# ready fails up.
+## @description  Verifies the clean skip of PX_TRACE=1 on Compose and Kubernetes, at up, scale and
+##               collect, and the readiness failure of the trace server.
+## @return       Records test assertions. Exit 0.
+t_group_trace_skip() {
+  local pc="$T_BIN/px-cluster" dir="$T_A2_OUT/deploy/a2" tag="-e PX_IMAGE_TAG=$T_TRACE_TAG"
+  local off="$T_WORK/trace-skip-off" file="$T_A2_OUT/state/cluster-a2.env" record got bad=""
+  local mem_saved="" kase code text kdir="$T_K8S_OUT/deploy-k8s/selftest" run
+  local -a a2=(--cluster a2 --class validation "${T_HOST[@]}")
+  printf '# Tracing: the clean skip of PX_TRACE=1\n'
+  [ ! -f "$T_A2_STATE/mem-total" ] || mem_saved="$(cat "$T_A2_STATE/mem-total")"
+  printf '%s\n' "$((64 * 1073741824))" >"$T_A2_STATE/mem-total"
+  rm -f "$file" "$T_A2_STATE/up-unready"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag render
+
+  # PX_TRACE=0 gives no warning, no record pair and no trace row, at render and at both forms of up.
+  got="$T_STATUS $(t_flag 'PX_TRACE=1 skipped' "$T_STDERR") $(t_flag "PX_TRACE" \
+    "$(t_trace_settings "$dir/render.env")")"
+  t_a2_provision "$dir"
+  t_a2 "$T_BASH" "$pc" --cluster a2 up "$dir" --timeout 5
+  got="$got|$T_STATUS $(t_flag 'PX_TRACE=1 skipped' "$T_STDERR") $(t_flag "PX_TRACE" \
+    "$(t_trace_settings "$dir/render.env" "$file")") [$(t_trace_skip_rows "$dir/preflight.tsv")]"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag up --timeout 5
+  got="$got|$T_STATUS $(t_flag 'PX_TRACE=1 skipped' "$T_STDERR") $(t_flag "PX_TRACE" \
+    "$(t_trace_settings "$dir/render.env" "$file")") [$(t_trace_skip_rows "$dir/preflight.tsv")]"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+  t_equals trace_off_up_records_no_skip "0 no no|0 no no []|0 no no []" "$got"
+
+  # Each skip case renders the PX_TRACE=0 cluster first, with the same staging record, because the
+  # record also gives the version set of the image. The traced request then comes up with the same
+  # files and the same digest.
+  for kase in tree:tree switch:image absent:image; do
+    code=${kase#*:}
+    text="PX_TRACE=1 skipped: $(px_trace_skip_text "$code")"
+    record="$(t_trace_skip_record "$T_A2_OUT" "$dir/topology.env" "${kase%%:*}")"
+    # shellcheck disable=SC2086
+    t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag render
+    rm -rf "$off" && cp -R "$dir" "$off"
+    t_a2_provision "$dir"
+    # shellcheck disable=SC2086
+    t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 up --timeout 5
+    got="$T_STATUS $(t_flag "$text, so cluster a2 is untraced" "$T_STDERR") $(diff -r \
+      -x render.env -x preflight.tsv \
+      "$off" "$dir" >/dev/null && printf same) $([ "$(t_env_value "$off/topology.env" \
+      PX_SIZING_DIGEST)" = "$(t_env_value "$dir/topology.env" PX_SIZING_DIGEST)" ] &&
+      printf digest) $(t_trace_skip_rows "$dir/preflight.tsv") $(t_flag \
+      "PX_TRACE_SKIP='$code'" "$(cat "$file" 2>/dev/null)") $(t_flag "PX_TRACE='1'" \
+      "$(cat "$file" 2>/dev/null)")"
+    [ "$got" = "0 yes same digest warn $text yes yes" ] ||
+      bad="$bad ${kase%%:*} gives [$got];"
+    if [ "${kase%%:*}" = tree ]; then
+      # The scale takes the decision from the cluster record, so it keeps the untraced render
+      # also after the image gains a trace agent.
+      t_trace_record "$T_A2_OUT" "$off/topology.env" 2.11.0 >/dev/null
+      t_a2 "$T_BASH" "$pc" --cluster a2 scale regionserver 2 --timeout 5
+      t_equals trace_skip_scale_keeps_the_decision "0 2 no yes yes yes" "$T_STATUS $(t_env_value \
+        "$dir/topology.env" PX_RS_COUNT) $(t_flag PX_TRACE=1 "$(cat "$dir/topology.env")") \
+$(t_flag "PX_TRACE_SKIP='tree'" "$(cat "$file" 2>/dev/null)") $(t_flag "PX_TRACE_SKIP='tree'" \
+        "$(cat "$dir/render.env" 2>/dev/null)") $(t_flag "trace${PX_TAB}warn" \
+        "$(cat "$dir/preflight.tsv" 2>/dev/null)")"
+      t_trace_skip_record "$T_A2_OUT" "$off/topology.env" tree >/dev/null
+    fi
+    t_a2 "$T_BASH" "$pc" --cluster a2 down
+  done
+  t_empty trace_skip_up_is_the_untraced_cluster "$bad"
+
+  # A dry run shows the skip as the trace row of the preflight, and writes no record.
+  t_trace_skip_record "$T_A2_OUT" "$dir/topology.env" tree >/dev/null
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 --dry-run up
+  t_equals trace_skip_dry_run_shows_the_row "0 yes yes no" "$T_STATUS $(t_flag \
+    "trace${PX_TAB}warn${PX_TAB}PX_TRACE=1 skipped: the tree has no trace server modules" \
+    "$T_STDOUT") $(t_flag 'PX_TRACE=1 skipped' "$T_STDERR") $(t_exists "$file")"
+
+  # A render records the skip pair in render.env, and up of that directory keeps it. A directory
+  # without render.env gets the pair before the preflight.
+  rm -f "$record"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 render
+  t_equals trace_skip_render_records_the_pair "0 yes yes yes" "$T_STATUS $(t_flag \
+    "PX_TRACE_SKIP='image'" "$(cat "$dir/render.env" 2>/dev/null)") $(t_flag "PX_TRACE='1'" \
+    "$(cat "$dir/render.env" 2>/dev/null)") $(t_flag 'PX_TRACE=1 skipped' "$T_STDERR")"
+  # The pair of the render stays, also after the image gains a trace agent.
+  record="$(t_trace_record "$T_A2_OUT" "$dir/topology.env" 2.11.0)"
+  t_a2_provision "$dir"
+  rm -f "$dir/preflight.tsv"
+  t_a2 "$T_BASH" "$pc" --cluster a2 up "$dir" --timeout 5
+  t_equals trace_skip_up_of_a_render_keeps_the_pair "0 yes warn PX_TRACE=1 skipped: the image\
+ has no staged trace agent yes" "$T_STATUS $(t_flag "has no staged trace agent, so cluster a2 is\
+ untraced" "$T_STDERR") $(t_trace_skip_rows "$dir/preflight.tsv") $(t_flag \
+    "PX_TRACE_SKIP='image'" "$(cat "$file" 2>/dev/null)")"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+  rm -f "$record" "$dir/render.env" "$dir/preflight.tsv"
+  t_a2_provision "$dir"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" --cluster a2 $tag -e PX_TRACE=1 up "$dir" --timeout 5
+  t_equals trace_skip_up_of_a_directory_infers_the_skip "0 yes yes warn PX_TRACE=1 skipped: the\
+ image has no staged trace agent yes" "$T_STATUS $(t_flag "has no staged trace agent, so cluster\
+ a2 is untraced" "$T_STDERR") $(t_flag "PX_TRACE_SKIP='image'" "$(cat "$dir/render.env" \
+    2>/dev/null)") $(t_trace_skip_rows "$dir/preflight.tsv") $(t_flag "PX_TRACE_SKIP='image'" \
+    "$(cat "$file" 2>/dev/null)")"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+
+  # An untraced render of an image with a trace agent is not a skip, so up of that directory
+  # with PX_TRACE=1 refuses and writes nothing.
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag render
+  record="$(t_trace_record "$T_A2_OUT" "$dir/topology.env" 2.11.0)"
+  t_a2_provision "$dir"
+  rm -f "$dir/preflight.tsv"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" --cluster a2 $tag -e PX_TRACE=1 up "$dir" --timeout 5
+  t_equals trace_untraced_render_of_a_traced_image_refuses_up "2 yes no no no no" "$T_STATUS \
+$(t_flag "was rendered without PX_TRACE=1, and the image $T_TRACE_TAG has the staged trace agent\
+ 2.11.0" "$T_STDERR") $(t_flag 'PX_TRACE=1 skipped' "$T_STDERR") $(t_flag PX_TRACE \
+    "$(t_trace_settings "$dir/render.env")") $(t_exists "$file") $(t_exists "$dir/preflight.tsv")"
+  rm -f "$record"
+
+  # A fresh render with --scale decides from the staging record alone, and a scale with
+  # PX_TRACE=1 of a cluster that came up untraced stays untraced.
+  bad=""
+  for kase in none absent; do
+    t_trace_skip_record "$T_A2_OUT" "$dir/topology.env" "$kase" >/dev/null
+    # shellcheck disable=SC2086
+    t_gen --class validation --cluster tr-scale $tag --scale regionserver=2
+    rm -rf "$off-scale" && cp -R "$T_A2_OUT/deploy/tr-scale" "$off-scale"
+    # shellcheck disable=SC2086
+    t_gen --class validation --cluster tr-scale $tag -e PX_TRACE=1 --scale regionserver=2
+    [ "$T_STATUS $(diff -r "$off-scale" "$T_A2_OUT/deploy/tr-scale" >/dev/null && printf same) \
+$(t_env_value "$off-scale/topology.env" PX_RS_COUNT)" = "0 same 2" ] ||
+      bad="$bad $kase gives $T_STATUS: $T_STDERR;"
+  done
+  rm -rf "$off-scale" "$T_A2_OUT/deploy/tr-scale"
+  t_empty trace_fresh_render_with_scale_skips_cleanly "$bad"
+  t_trace_skip_record "$T_A2_OUT" "$dir/topology.env" none >/dev/null
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag render
+  t_a2_provision "$dir"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag up --timeout 5
+  t_a2 "$T_BASH" "$pc" --cluster a2 -e PX_TRACE=1 scale regionserver 2 --timeout 5
+  t_equals trace_scale_of_an_untraced_cluster_stays_untraced "0 2 0" "$T_STATUS $(t_env_value \
+    "$dir/topology.env" PX_RS_COUNT) $(grep -c '^traceserver' "$dir/services.tsv")"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+
+  # A request error still fails on an image without the trace layer.
+  t_trace_skip_record "$T_A2_OUT" "$dir/topology.env" tree >/dev/null
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 -e PX_PHERF=1 -e PX_PHERF_TARGET=external \
+    -e PX_PHERF_ZOOKEEPER=zk1.k5.invalid:2181 up --timeout 5
+  t_equals trace_skip_keeps_the_external_target_refusal "2 yes no" "$T_STATUS $(t_flag \
+    'PX_TRACE=1 needs the harness target' "$T_STDERR") $(t_exists "$file")"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 -e PX_TRACE_UI=2 up --timeout 5
+  t_equals trace_skip_keeps_the_switch_refusal "2 yes no" "$T_STATUS $(t_flag \
+    "PX_TRACE_UI='2' must be 0 or 1" "$T_STDERR") $(t_exists "$file")"
+  # The store settings fail also on a tree without the trace server. The cases are a bad store
+  # URL, a store URL without tracing and a bad store directory.
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 \
+    -e 'PX_TRACE_STORE_URL=jdbc:phoenix+rpc:tsx1=16020' up --timeout 5
+  got="$T_STATUS $(t_flag "holds '='" "$T_STDERR") $(t_flag tsx1 "$T_STDERR") $(t_exists "$file")"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e 'PX_TRACE_STORE_URL=jdbc:phoenix+rpc:tsx1\:16020' up \
+    --timeout 5
+  got="$got|$T_STATUS $(t_flag 'has no effect with PX_TRACE=0' "$T_STDERR") $(t_exists "$file")"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 \
+    -e 'PX_TRACE_STORE_URL=jdbc:phoenix+rpc:tsx1\:16020' \
+    -e "PX_TRACE_STORE_CONF=$T_WORK/no-such-store" up --timeout 5
+  got="$got|$T_STATUS $(t_flag 'names no directory' "$T_STDERR") $(t_exists "$file")"
+  t_equals trace_skip_keeps_the_store_refusals "2 yes no no|2 yes no|2 yes no" "$got"
+
+  # A traced cluster whose image lost the trace agent refuses the scale, and the deployment stays.
+  record="$(t_trace_record "$T_A2_OUT" "$off/topology.env" 2.11.0)"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 render
+  t_a2_provision "$dir"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 up --timeout 5
+  t_equals trace_up_records_no_skip "0 no 1 no" "$T_STATUS $(t_flag PX_TRACE_SKIP "$(cat \
+    "$file" 2>/dev/null)") $(grep -c '^traceserver-0' "$dir/services.tsv") $(t_flag \
+    'PX_TRACE=1 skipped' "$T_STDERR")"
+  got="$(cat "$dir/services.tsv")"
+  t_trace_record "$T_A2_OUT" "$off/topology.env" none >/dev/null
+  t_a2 "$T_BASH" "$pc" --cluster a2 scale regionserver 2 --timeout 5
+  bad="$T_STATUS $(t_flag "the staging record $record holds no trace agent" "$T_STDERR") $([ \
+    "$got" = "$(cat "$dir/services.tsv")" ] && printf yes)"
+  rm -f "$record"
+  t_a2 "$T_BASH" "$pc" --cluster a2 scale regionserver 2 --timeout 5
+  t_equals trace_scale_refuses_a_lost_trace_layer "2 yes yes|2 yes" "$bad|$T_STATUS $(t_flag \
+    "the image $T_TRACE_TAG has no staging record" "$T_STDERR")"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+
+  # A trace server that never becomes ready fails up, names its log and the remedies, and the
+  # scope comes down.
+  t_trace_record "$T_A2_OUT" "$off/topology.env" 2.11.0 >/dev/null
+  printf 'traceserver-0\n' >"$T_A2_STATE/up-unready"
+  t_a2_provision "$dir"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 up --timeout 3
+  rm -f "$T_A2_STATE/up-unready"
+  t_equals trace_server_unready_fails_up "4 yes yes yes no" "$T_STATUS $(t_flag \
+    'the trace server traceserver 0 did not become ready' "$T_STDERR") $(t_flag \
+    'px-cluster logs traceserver 0' "$T_STDERR") $(t_flag 'deploy again with PX_TRACE=0' \
+    "$T_STDERR") $(t_exists "$T_A2_OUT/state/scope-compose-a2")"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+  printf 'regionserver-0\n' >"$T_A2_STATE/up-unready"
+  t_a2_provision "$dir"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 up --timeout 3
+  rm -f "$T_A2_STATE/up-unready"
+  t_equals trace_other_unready_role_names_no_trace_server "4 no no" "$T_STATUS $(t_flag \
+    'the trace server traceserver 0 did not become ready' "$T_STDERR") $(t_exists \
+    "$T_A2_OUT/state/scope-compose-a2")"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+  rm -f "$record" "$file"
+  rm -rf "$off"
+  if [ -n "$mem_saved" ]; then
+    printf '%s\n' "$mem_saved" >"$T_A2_STATE/mem-total"
+  else
+    rm -f "$T_A2_STATE/mem-total"
+  fi
+
+  # On Kubernetes the skip gives the same manifests, and both preflight paths write the row.
+  t_k2_reset
+  t_mgen --class validation --cluster selftest
+  rm -rf "$off" && cp -R "$kdir" "$off"
+  t_k8s "$T_BASH" "$pc" --config "$PX_HOME/k8s/env/k3d.env" --class validation -e PX_TRACE=1 \
+    render "${T_HOST[@]}"
+  t_equals trace_skip_k8s_render_is_untraced "0 same yes" "$T_STATUS $(diff -r -x render.env \
+    "$off" "$kdir" >/dev/null && printf same) $(t_flag "PX_TRACE_SKIP='image'" "$(cat \
+    "$kdir/render.env" 2>/dev/null)")"
+  t_pfk
+  got="$T_STATUS $(t_trace_skip_rows <(printf '%s\n' "$T_STDOUT"))"
+  mkdir -p "$T_K8S_OUT/state/px-k3d"
+  printf 'scope\tk3d-px\n' >"$T_K8S_OUT/state/px-k3d/scope-k3d-px.tsv"
+  printf '%s\n' "$((64 * 1073741824))" >"$T_K8S_STATE/mem-total"
+  t_pfk PX_K8S_CONTEXT=k3d-px
+  t_equals trace_skip_k8s_preflight_writes_the_row "0 warn PX_TRACE=1 skipped: the image has no\
+ staged trace agent|0 warn PX_TRACE=1 skipped: the image has no staged trace agent ok" \
+    "$got|$T_STATUS $(t_trace_skip_rows <(printf '%s\n' "$T_STDOUT")) $(t_k2_row "$T_STDOUT" \
+      k3d_memory_fit)"
+  t_k2_reset
+  rm -rf "$off"
+
+  # The collector names the skip of the cluster record, and an untraced run has no trace tag.
+  t_trace_collect_fixture
+  rm -rf "$T_TC/skipped" && cp -R "$T_TC/plain" "$T_TC/skipped"
+  t_rows 3 trace warn "PX_TRACE=1 skipped: the tree has no trace server modules" \
+    >"$T_TC/skipped/preflight.tsv"
+  t_tc_reset "$T_TC/skipped"
+  printf "# cluster selftest\nPX_TRACE='1'\nPX_TRACE_SKIP='tree'\n" \
+    >"$T_A6_OUT/state/cluster-selftest.env"
+  t_tc_cycle trace
+  t_equals trace_skip_collector_names_the_skip "0 0 SKIP cluster:skip |PX_TRACE=1 was skipped at\
+ up, the tree has no trace server modules no" "$T_CYCLE $(t_severity_of "$T_TC_DIR" \
+    collector.trace) $(t_tc_rows "$T_TC_DIR") $(t_tc_row "$T_TC_DIR" cluster) $(t_exists \
+    "$T_A6_STATE/trace-api.log")"
+  t_tc "$T_BASH" "$T_BIN/px-collect" start --collect trace --class validation --duration 60 \
+    -e PX_TRACE_RATIO=2
+  t_equals trace_skip_keeps_the_ratio_refusal "2 yes" "$T_STATUS $(t_flag PX_TRACE_RATIO \
+    "$T_STDERR")"
+  t_tc_reset "$T_TC/skipped"
+  t_tc "$T_BASH" "$T_BIN/px-run" --class measurement "${T_A6_RUN[@]}" --collect host
+  run="$(t_bundle)"
+  t_equals trace_skip_run_has_the_row_and_no_tag "yes no" "$(t_flag "$(t_rows 4 preflight trace \
+    warn "PX_TRACE=1 skipped: the tree has no trace server modules")" "$(cat \
+    "$run/run-record.tsv" 2>/dev/null)") $(t_flag "contamination${PX_TAB}trace" "$(cat \
+    "$run/run-record.tsv" 2>/dev/null)")"
+  rm -f "$T_A6_OUT/state/cluster-selftest.env"
+  rm -rf "$T_TC/skipped"
+  t_a6_state_reset
+}
+
+# ---------------------------------------------------------------------------
+# Tracing: the external trace store
+# ---------------------------------------------------------------------------
+
+# Each line of the URL cases holds the mode, the value and the expected result. The result conv
+# expects the value with each escaped colon converted to =, and refused expects exit 2.
+# shellcheck disable=SC2016 # The cases hold the literal text of each value.
+T_TRACE_URL_CASES='operator jdbc:phoenix+rpc:rs1\:16020,rs2\:16020,rs3\:16021 conv
+operator jdbc:phoenix+rpc:rs1\:16020,rs2\:16021 conv
+operator jdbc:phoenix+rpc:store-rs1\:16020,store-rs2\:16020,store-master\:16000 conv
+operator jdbc:phoenix+rpc:rs1,rs2,rs3:16020 conv
+operator jdbc:phoenix+rpc:rs1\:16021,rs2:16020 conv
+operator jdbc:phoenix+master:m1\:16000,m2\:16001 conv
+operator jdbc:phoenix+zk:zk1\:2181,zk2\:2182:/hbase conv
+operator jdbc:phoenix:zk1\:2181,zk2\:2182:/hbase-secure conv
+operator jdbc:phoenix:zk1,zk2:2181:/hbase conv
+operator jdbc:phoenix+zk:zk1:2181 conv
+operator jdbc:phoenix:zk1 conv
+operator jdbc:phoenix:none1,zk2:2181 conv
+any jdbc:phoenix+rpc:rs1=16020,rs2=16021 conv
+any jdbc:phoenix+rpc:rs1\:16020,rs2=16021 conv
+any jdbc:phoenix:zk1=2181:/hbase conv
+operator jdbc:phoenix+rpc:rs1\:16020;x refused
+operator jdbc:phoenix+rpc:rs1;x\:16020 refused
+operator jdbc:phoenix+zk:u@zk1:2181 refused
+operator jdbc:phoenix:zk1:2181:/hbase:u@R refused
+operator jdbc:phoenix+rpc:"rs1"\:16020 refused
+operator jdbc:phoenix+rpc:'"'"'rs1'"'"'\:16020 refused
+operator jdbc:phoenix+rpc:$rs1\:16020 refused
+operator jdbc:phoenix+rpc:rs1=16020 refused
+operator jdbc:phoenix:zk1:2181:/a=b refused
+operator jdbc:phoenix+rpc:rs1\x:16020 refused
+operator jdbc:phoenix+rpc:rs1\:a16020 refused
+operator jdbc\:phoenix+rpc:rs1\:16020 refused
+operator jdbc:phoenix+rpc:rs1:16020\:16021 refused
+operator jdbc:phoenix+rpc:rs1\:16020\ refused
+operator jdbc:phoenix:zk1:2181:/hb\ase refused
+operator jdbc:phoenix+rpc:rs1\\:16020 refused
+operator jdbc:phoenix+rpc::16020 refused
+operator jdbc:phoenix+rpc:rs1\:,rs2\:16020 refused
+operator jdbc:phoenix+rpc:rs1\:16x20 refused
+operator jdbc:phoenix+rpc:rs1:http refused
+operator jdbc:phoenix+rpc:rs1\:0 refused
+operator jdbc:phoenix+rpc:rs1\:65536 refused
+operator jdbc:phoenix+rpc:rs1,rs2:0 refused
+operator jdbc:phoenix+rpc:rs1,rs2:99999 refused
+operator jdbc:phoenix+rpc:rs1\:16020,rs2 refused
+operator jdbc:phoenix+zk:none refused
+operator jdbc:phoenix:NONE refused
+operator jdbc:phoenix+rpc:None\:16020 refused
+operator jdbc:phoenix+master:none:16000 refused
+operator jdbc:phoenix:thinrs1:2181 refused
+operator jdbc:phoenix+rpc:rs1\:16020:user/rs1@R:/k/rs1.keytab refused
+operator jdbc:phoenix:zk1:2181:/hbase:user:/k/zk1.keytab refused
+operator jdbc:phoenix:zk1:abc refused
+operator jdbc:phoenix+master:m1\:16000:/hbase refused
+operator jdbc:phoenix+rpc:rs1:16020:x refused
+operator jdbc:thin:rs1:8765 refused
+any jdbc:phoenix+rpc:rs1:16020=16021 refused
+any jdbc:phoenix=rpc:rs1\:16020 refused
+any jdbc:phoenix+zk:None=2181 refused
+any jdbc:phoenix:thinrs1=2181 refused'
+
+## @description  Writes the store directory fixture (directory) with canaries in a site file pair,
+##               a keytab and a key store.
+## @return       Populates the fixture directory. Exit 0.
+t_trace_store_dir() {
+  rm -rf "${1:?}" && mkdir -p "$1"
+  printf '<configuration>\n<property><name>hbase.client.keytab.file</name>%s\n%s\n' \
+    '<value>/var/lib/px/trace-store/px.keytab</value></property>' \
+    "<property><name>store.canary</name><value>canary-site-\${user.name}</value></property>
+</configuration>" >"$1/hbase-site.xml"
+  printf '<configuration>\n<property><name>%s</name>%s\n</configuration>\n' \
+    hadoop.security.authentication '<value>kerberos</value></property>' >"$1/core-site.xml"
+  printf 'canary-keytab\n' >"$1/px.keytab"
+  printf 'canary-keystore canary-password\n' >"$1/truststore.jks"
+}
+
+# The external store moves the trace store off the cluster under test. An operator origin admits
+# only the escaped colon, and a file that the harness wrote also admits the converted form. The
+# harness keeps the converted form with = in every file that it writes, and only the trace server
+# sees the URL. The store directory holds the site files of a secured store, and only the trace
+# server mounts it.
+## @description  Verifies the store URL grammar, the origin rule, the external store render, the
+##               store directory checks, the scale check and the canary case.
+## @return       Records test assertions. Exit 0.
+t_group_trace_store() {
+  local root="$T_WORK/trace-store" pc="$T_BIN/px-cluster" tag="-e PX_IMAGE_TAG=$T_TRACE_TAG"
+  local dir="$T_A2_OUT/deploy/a2" file="$T_A2_OUT/state/cluster-a2.env" record got bad line
+  local url='jdbc:phoenix+rpc:tsx1\:16020,tsx2\:16021' conv='jdbc:phoenix+rpc:tsx1=16020,tsx2=16021'
+  local value want base ext store mem_saved="" name
+  local -a a2=(--cluster a2 --class validation "${T_HOST[@]}")
+  printf '# Tracing: the external trace store\n'
+  rm -rf "${root:?}" && mkdir -p "$root"
+  cat >"$root/url.sh" <<'TS_EOF'
+#!/usr/bin/env bash
+# A fixture that checks each store URL of its input file, one mode and value per line, with the
+# shared function of the harness. It prints the status, the output and the message of each check.
+. "$PX_HOME/lib/common.sh" || exit 2
+while read -r mode value; do
+  status=0
+  out="$( (px_trace_store_url "$value" "$mode") 2>"$2")" || status=$?
+  printf '%s\t%s\t%s\n' "$status" "${out:--}" "$(tr '\n' ' ' <"$2")"
+done <"$1"
+TS_EOF
+  printf '%s\n' "$T_TRACE_URL_CASES" | cut -d ' ' -f 1,2 >"$root/urls.txt"
+  t_run "$T_BASH" "$root/url.sh" "$root/urls.txt" "$root/url.err"
+  printf '%s\n' "$T_STDOUT" >"$root/url.out"
+  # An accepted value prints its converted form. A refused value exits 2, and its message holds no
+  # host of the value.
+  bad=""
+  while read -r _ value want; do
+    IFS="$PX_TAB" read -r got line name <&3 || got=missing
+    if [ "$want" = refused ]; then
+      case "$got:$line:$name" in
+      2:-:) bad="$bad [$value] gives no message;" ;;
+      2:-:*rs1* | 2:-:*zk1* | 2:-:*m1* | 2:-:*NONE* | 2:-:*None*)
+        bad="$bad [$value] shows the value;"
+        ;;
+      2:-:*) ;;
+      *) bad="$bad [$value] gives $got;" ;;
+      esac
+    elif [ "$got $line" != "0 ${value//\\:/=}" ]; then
+      bad="$bad [$value] gives $got $line;"
+    fi
+  done <<EOF 3<"$root/url.out"
+$T_TRACE_URL_CASES
+EOF
+  t_empty trace_store_url_grammar "$bad"
+  t_equals trace_store_url_cases_all_ran "$(printf '%s\n' "$T_TRACE_URL_CASES" | grep -c .)" \
+    "$(printf '%s\n' "$T_STDOUT" | grep -c .)"
+  # The refusal of the plain colon between hosts names the escaped colon and the quoting, in every
+  # form.
+  printf 'operator\t%s\n' 'jdbc:phoenix+rpc:rs1:16020,rs2:16021' \
+    'jdbc:phoenix+master:m1:16000,m2:16001' 'jdbc:phoenix+zk:zk1:2181,zk2:2182' \
+    'jdbc:phoenix:zk1:2181,zk2:2182:/hbase' >"$root/plain.txt"
+  t_run "$T_BASH" "$root/url.sh" "$root/plain.txt" "$root/url.err"
+  t_equals trace_store_url_plain_colon_names_the_quoting "4 4 4" "$(printf '%s\n' \
+    "$T_STDOUT" | grep -c '^2'$'\t') $(printf '%s\n' "$T_STDOUT" | grep -c \
+    'write an escaped colon (\\:) between each host and its port, and put the value in single') \
+$(printf '%s\n' "$T_STDOUT" | grep -c 'quotes on the command line or write it in an env file')"
+
+  [ ! -f "$T_A2_STATE/mem-total" ] || mem_saved="$(cat "$T_A2_STATE/mem-total")"
+  printf '%s\n' "$((64 * 1073741824))" >"$T_A2_STATE/mem-total"
+  rm -f "$file"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-store $tag
+  base="$T_WORK/trace-store-base" && rm -rf "${base:?}" && cp -R "$T_A2_OUT/deploy/tr-store" "$base"
+  record="$(t_trace_record "$T_A2_OUT" "$base/topology.env" 2.11.0)"
+
+  # A URL or a store directory has no effect without tracing, so a PX_TRACE=0 render refuses it.
+  bad=""
+  for line in "PX_TRACE_STORE_URL=$url" "PX_TRACE_STORE_CONF=$root"; do
+    # shellcheck disable=SC2086
+    t_gen --class validation --cluster tr-store $tag -e "$line"
+    [ "$T_STATUS $(t_flag "${line%%=*} has no effect with PX_TRACE=0" "$T_STDERR") $(t_flag \
+      tsx1 "$T_STDERR")" = "2 yes no" ] || bad="$bad ${line%%=*} gives $T_STATUS;"
+  done
+  t_empty trace_store_settings_need_tracing "$bad"
+
+  # The default store gives the render of the cluster store. The external store changes the store
+  # kind and the digest, and the URL reaches the environment of the trace server alone. No file of
+  # the render holds a backslash from the URL.
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-store $tag -e PX_TRACE=1
+  rm -rf "$base" && cp -R "$T_A2_OUT/deploy/tr-store" "$base"
+  t_equals trace_default_store_is_the_cluster "0 cluster 0 yes no" "$T_STATUS $(t_env_value \
+    "$base/topology.env" PX_TRACE_STORE PX_TRACE_STORE_SITE) $(t_flag "$(t_rows 4 trace on \
+      servers cluster)" "$(cat "$base/sizing.tsv")") $(t_flag PX_TRACE_STORE_URL \
+    "$(cat "$base/compose.yaml")")"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-store $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url"
+  ext="$T_A2_OUT/deploy/tr-store"
+  got="$T_STATUS $(t_env_value "$ext/topology.env" PX_TRACE_STORE PX_TRACE_STORE_SITE) $(t_flag \
+    "$(t_rows 4 trace on servers external)" "$(cat "$ext/sizing.tsv")") $([ "$(t_env_value \
+    "$base/topology.env" PX_SIZING_DIGEST)" != "$(t_env_value "$ext/topology.env" \
+    PX_SIZING_DIGEST)" ] && printf differs)"
+  t_equals trace_external_store_render "0 external 0 yes differs" "$got"
+  got="$(t_compose_env_of "$ext" traceserver-0 | grep '^PX_TRACE_STORE_URL=')|$(grep -c tsx1 \
+    "$ext/compose.yaml")|$(grep -rlF tsx1 "$ext" | sed "s|^$ext/||" | paste -sd ' ' -)|$(grep \
+    -rlF "tsx1\\" "$ext" | grep -c .)"
+  t_equals trace_store_url_reaches_only_the_trace_server \
+    "PX_TRACE_STORE_URL=$conv|1|compose.yaml|0" "$got"
+  # The escaped form and the converted form give the same render.
+  rm -rf "$ext.escaped" && cp -R "$ext" "$ext.escaped"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-store $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$conv"
+  t_equals trace_store_url_forms_render_alike "0 same" "$T_STATUS $(diff -r "$ext.escaped" \
+    "$ext" >/dev/null && printf same)"
+  rm -rf "$ext.escaped"
+  # On Kubernetes the URL also reaches the environment of the trace server pod alone, in the
+  # converted form.
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster tr-store $tag
+  value="$T_K8S_OUT/deploy-k8s/tr-store"
+  line="$(t_trace_record "$T_K8S_OUT" "$value/topology.env" 2.11.0)"
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster tr-store $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url"
+  got="$T_STATUS $(t_k8s_env_of "$value" traceserver 0 2>/dev/null | grep \
+    '^PX_TRACE_STORE_URL=')|$(grep -rlF tsx1 "$value" | sed "s|^$value/||" | paste -sd ' ' \
+    -)|$(grep -rlF "tsx1\\" "$value" | grep -c .)"
+  t_equals trace_store_url_reaches_only_the_k8s_trace_server \
+    "0 PX_TRACE_STORE_URL=$conv|manifests/29-traceserver.yaml|0" "$got"
+  rm -f "${line:?}"
+
+  # The store directory checks run at render. Each refusal exits 2 with a message that names no
+  # path and no value of a file.
+  store="$root/conf"
+  bad=""
+  for line in nourl relative tree file none link subdir unreadable name space big owned registry \
+    refused core; do
+    t_trace_store_dir "$store"
+    value=$store
+    case "$line" in
+    relative) value=conf ;;
+    tree) value=${PX_TREE_ROOT:-}/dev/harness ;;
+    file) value=$store/px.keytab ;;
+    none) rm -f "$store/hbase-site.xml" ;;
+    link) ln -s px.keytab "$store/other.keytab" ;;
+    subdir) mkdir -p "$store/sub" ;;
+    unreadable) chmod 000 "$store/px.keytab" ;;
+    name) printf 'x\n' >"$store/a@b" ;;
+    space) printf 'x\n' >"$store/a b" ;;
+    big) head -c 1048577 /dev/zero >"$store/big.bin" ;;
+    owned | registry | refused)
+      case "$line" in
+      owned) name=phoenix.traceserver.server.id ;;
+      registry) name=hbase.client.registry.impl ;;
+      refused) name=phoenix.traceserver.ingest.ssl.keystore.password ;;
+      esac
+      printf '<configuration>\n<property><name>%s</name>%s\n</configuration>\n' "$name" \
+        '<value>canary-value</value></property>' >"$store/hbase-site.xml"
+      ;;
+    core)
+      printf '<configuration>\n<property><name>%s</name>%s\n</configuration>\n' \
+        phoenix.traceserver.jdbc.url '<value>canary-value</value></property>' \
+        >"$store/core-site.xml"
+      ;;
+    esac
+    if [ "$line" = tree ] && [ -z "${PX_TREE_ROOT:-}" ]; then
+      continue
+    fi
+    if [ "$line" = unreadable ] && [ -r "$store/px.keytab" ]; then
+      chmod 600 "$store/px.keytab"
+      continue
+    fi
+    if [ "$line" = nourl ]; then
+      # shellcheck disable=SC2086
+      t_gen --class validation --cluster tr-store $tag -e PX_TRACE=1 \
+        -e "PX_TRACE_STORE_CONF=$value"
+    else
+      # shellcheck disable=SC2086
+      t_gen --class validation --cluster tr-store $tag -e PX_TRACE=1 \
+        -e "PX_TRACE_STORE_URL=$url" -e "PX_TRACE_STORE_CONF=$value"
+    fi
+    chmod 600 "$store/px.keytab" 2>/dev/null || true
+    [ "$T_STATUS $(t_flag "$root" "$T_STDERR") $(t_flag canary "$T_STDERR")" = "2 no no" ] ||
+      bad="$bad $line gives $T_STATUS;"
+    # Each refusal comes from its own check, not from a later check of the same directory.
+    case "$line" in
+    nourl) want='needs PX_TRACE_STORE_URL' ;;
+    relative) want='must be an absolute path' ;;
+    tree) want='inside the working tree' ;;
+    file) want='names no directory' ;;
+    none) want='holds no hbase-site.xml' ;;
+    link | subdir | unreadable) want='is not a readable regular file' ;;
+    name | space) want='which a Secret key cannot hold' ;;
+    big) want='more than 1 MiB' ;;
+    owned | registry | refused) want="hbase-site.xml names $name," ;;
+    core) want='core-site.xml names phoenix.traceserver.jdbc.url,' ;;
+    esac
+    [ "$(t_flag "$want" "$T_STDERR")" = yes ] || bad="$bad $line lacks [$want];"
+  done
+  t_empty trace_store_directory_checks "$bad"
+
+  # A valid directory sets the site flag, and only the trace server mounts it, read only. No file
+  # of the render holds a canary.
+  t_trace_store_dir "$store"
+  # shellcheck disable=SC2086
+  t_gen --class validation --cluster tr-store $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" \
+    -e "PX_TRACE_STORE_CONF=$store"
+  got="$T_STATUS $(t_env_value "$ext/topology.env" PX_TRACE_STORE PX_TRACE_STORE_SITE) $(t_flag \
+    "      - \"$store:/var/lib/px/trace-store:ro\"" "$(t_trace_compose_block "$ext" \
+      traceserver-0)") $(grep -c "$store" "$ext/compose.yaml") $(grep -rl canary "$ext" |
+    grep -c .)"
+  t_equals trace_store_directory_sets_the_site_flag "0 external 1 yes 1 0" "$got"
+
+  # px-cluster checks the URL by its origin. An operator value needs the escaped colon, and the
+  # harness records the converted form in render.env and in the cluster record.
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$conv" render
+  t_equals trace_store_url_operator_refuses_the_equals_form "2 yes no" "$T_STATUS $(t_flag \
+    "holds '=': write an escaped colon" "$T_STDERR") $(t_flag tsx1 "$T_STDERR")"
+  printf "PX_TRACE_STORE_URL='%s'\n" "$conv" >"$root/url.env"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" --config "$root/url.env" $tag -e PX_TRACE=1 render
+  t_equals trace_store_url_operator_file_refuses_the_equals_form "2 yes" "$T_STATUS $(t_flag \
+    "holds '='" "$T_STDERR")"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" render
+  t_equals trace_store_url_render_records_the_converted_form "0 yes 0 external" "$T_STATUS \
+$(t_flag "PX_TRACE_STORE_URL='$conv'" "$(cat "$dir/render.env" 2>/dev/null)") $(grep -rlF \
+    "tsx1\\" "$dir" | grep -c .) $(t_env_value "$dir/topology.env" PX_TRACE_STORE)"
+  # Up of the directory reads the converted form from its render.env, and the cluster record
+  # keeps it. A scale reads it from the cluster record.
+  t_a2_provision "$dir"
+  t_a2 "$T_BASH" "$pc" --cluster a2 up "$dir" --timeout 5
+  got="$T_STATUS $(t_flag "PX_TRACE_STORE_URL='$conv'" "$(cat "$file" 2>/dev/null)") $(grep -cF \
+    "tsx1\\" "$file" 2>/dev/null)"
+  t_a2 "$T_BASH" "$pc" --cluster a2 scale regionserver 2 --timeout 5
+  t_equals trace_store_url_up_and_scale_keep_the_converted_form "0 yes 0|0 2 external yes" \
+    "$got|$T_STATUS $(t_env_value "$dir/topology.env" PX_RS_COUNT PX_TRACE_STORE) $(t_flag \
+      "PX_TRACE_STORE_URL='$conv'" "$(cat "$dir/render.env" 2>/dev/null)")"
+  # A scale never changes the store kind or the site flag, and the deployment stays.
+  got="$(cat "$dir/services.tsv")"
+  t_a2 "$T_BASH" "$pc" --cluster a2 -e "PX_TRACE_STORE_CONF=$store" scale regionserver 3 \
+    --timeout 5
+  bad="$T_STATUS $(t_flag 'the render changes PX_TRACE_STORE_SITE,' "$T_STDERR") $([ "$got" = \
+    "$(cat "$dir/services.tsv")" ] && printf same) $(t_env_value "$dir/topology.env" PX_RS_COUNT)"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 render
+  t_a2_provision "$dir"
+  t_a2 "$T_BASH" "$pc" --cluster a2 up "$dir" --timeout 5
+  got="$(cat "$dir/services.tsv")"
+  t_a2 "$T_BASH" "$pc" --cluster a2 -e "PX_TRACE_STORE_URL=$url" scale regionserver 3 --timeout 5
+  t_equals trace_scale_keeps_the_store "2 yes same 2|2 yes same cluster" "$bad|$T_STATUS $(t_flag \
+    'the render changes PX_TRACE_STORE,' "$T_STDERR") $([ "$got" = "$(cat \
+    "$dir/services.tsv")" ] && printf same) $(t_env_value "$dir/topology.env" PX_TRACE_STORE)"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+
+  # The canary case brings up a cluster with a store directory. No canary reaches a file that the
+  # harness writes, a plan row or a runtime command line. No canary reaches the rendered
+  # configuration of the trace server, which holds only the include elements. compose.yaml holds
+  # the path of the directory only in the mount of the trace server.
+  t_trace_store_dir "$store"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" \
+    -e "PX_TRACE_STORE_CONF=$store" --dry-run up
+  got="$T_STATUS $(t_flag canary "$T_STDOUT$T_STDERR")"
+  t_shim_log_reset
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" \
+    -e "PX_TRACE_STORE_CONF=$store" render
+  t_a2_provision "$dir"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" "${a2[@]}" $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" \
+    -e "PX_TRACE_STORE_CONF=$store" up --timeout 5
+  got="$got|$T_STATUS $(t_flag canary "$T_STDOUT$T_STDERR") $(grep -rl canary "$T_A2_OUT" \
+    "$T_A2_STATE" "$T_SHIM_LOG" 2>/dev/null | grep -c .) $(t_env_value "$dir/topology.env" \
+    PX_TRACE_STORE_SITE) $(grep -c "$store" "$dir/compose.yaml") $(grep -c "$store" \
+    "$dir/render.env" "$file" 2>/dev/null | awk -F: '{ s += $NF } END { print s + 0 }')"
+  t_render "$dir" traceserver-0 "IMG_TRACE_STORE_DIR=$store"
+  got="$got|$T_STATUS $(grep -rl canary "$T_A2/render" 2>/dev/null | grep -c .) $(cat \
+    "$T_A2/render"/* 2>/dev/null | grep -c 'xi:include')"
+  t_equals trace_store_canaries_stay_in_the_store_directory "0 no|0 no 0 1 1 2|0 0 2" "$got"
+  # A scale of that cluster keeps the store kind, the site flag and the mount, and no canary
+  # reaches a file that the harness writes.
+  t_a2 "$T_BASH" "$pc" --cluster a2 scale regionserver 2 --timeout 5
+  got="$T_STATUS $(t_env_value "$dir/topology.env" PX_RS_COUNT PX_TRACE_STORE \
+    PX_TRACE_STORE_SITE) $(t_flag "      - \"$store:/var/lib/px/trace-store:ro\"" \
+    "$(t_trace_compose_block "$dir" traceserver-0)") $(grep -rl canary "$T_A2_OUT" \
+    "$T_A2_STATE" "$T_SHIM_LOG" 2>/dev/null | grep -c .)"
+  t_equals trace_store_directory_survives_a_scale "0 2 external 1 yes 0" "$got"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+  rm -f "${record:?}" "$file"
+  rm -rf "$base"
+  if [ -n "$mem_saved" ]; then
+    printf '%s\n' "$mem_saved" >"$T_A2_STATE/mem-total"
+  else
+    rm -f "$T_A2_STATE/mem-total"
+  fi
+}
+
+## @description  Resets the fake kubectl state and the output state, and writes the px-k3d record
+##               of the fake context.
+## @return       Exit 0.
+t_trace_k8s_reset() {
+  rm -rf "$T_K8S_STATE" "$T_K8S_OUT/state"
+  mkdir -p "$T_K8S_STATE" "$T_K8S_OUT/state/px-k3d"
+  printf 'scope\tfake\n' >"$T_K8S_OUT/state/px-k3d/scope-fake.tsv"
+}
+
+## @description  Creates the selftest scope and provisions the rendered selftest deployment into
+##               the fake kubectl state (NAME=VALUE...).
+## @return       Sets T_STATUS, T_STDOUT, and T_STDERR from the provision call. Exit 0.
+t_trace_k8s_provision() {
+  t_k8s_sb sb_scope_create selftest
+  printf 'fake/px-selftest\n' >"$T_K8S_OUT/state/scope-k8s-selftest"
+  printf '%s\n' "$T_K8S_OUT/deploy-k8s/selftest" >"$T_K8S_OUT/state/deployment-k8s-selftest"
+  t_shim_log_reset
+  t_k8s "$@" "$T_BASH" "$T_WORK/probe/sb.sh" sb_provision fake/px-selftest \
+    "$T_K8S_OUT/deploy-k8s/selftest" 30
+}
+
+## @description  Prints the decoded value of one data item (key) of a captured Secret document
+##               (file).
+## @return       Writes the bytes to stdout. Exit 0, or nonzero when the value does not decode.
+t_trace_k8s_item() {
+  awk -v k="  $2: \"" 'index($0, k) == 1 { v = substr($0, length(k) + 1); sub(/"$/, "", v)
+    printf "%s", v }' "$1" | base64 --decode
+}
+
+## @description  Prints the items of the px-conf volume of a rendered pod file (file) as sorted
+##               "key path" lines.
+## @return       Writes the lines to stdout. Exit 0.
+t_trace_k8s_conf_items() {
+  awk '/^[[:space:]]*name: px-conf$/ { c = 1; next }
+    c && !i && /^[[:space:]]*items:$/ { i = 1; next }
+    i && /^[[:space:]]*- key: / { k = $3; next }
+    i && /^[[:space:]]*path: / { print k, $2; next }
+    i { exit }
+    { c = 0 }' "$1" | LC_ALL=C sort
+}
+
+# The lines name each top level template of the image configuration and each trace fragment.
+## @description  Prints the "key path" lines that the px-conf volume of a traced render lists.
+## @return       Writes the sorted lines to stdout. Exit 0.
+t_trace_k8s_conf_want() {
+  local conf="$PX_HOME/$PX_DEPLOY_SUBDIR/image/conf" path sub
+  {
+    for path in "$conf"/*.tmpl; do
+      printf '%s %s\n' "${path##*/}" "${path##*/}"
+    done
+    for sub in traceserver trace-client; do
+      for path in "$conf/$sub"/*.tmpl; do
+        printf '%s.%s %s/%s\n' "$sub" "${path##*/}" "$sub" "${path##*/}"
+      done
+    done
+  } | LC_ALL=C sort
+}
+
+# A traced render with the site flag mounts the store Secret in the trace server pod alone, and no
+# manifest holds a Secret. On k3d the harness makes that Secret from the store directory at each
+# provision, and on another cluster the operator imports it and names it. Each other render
+# applies no Secret and checks neither switch.
+## @description  Verifies the trace server render on Kubernetes and the store Secret of k3d. It
+##               also verifies the target rules of the store switches and each other render.
+## @return       Records test assertions. Exit 0.
+t_group_trace_k8s() {
+  local root="$T_WORK/trace-k8s" tag="-e PX_IMAGE_TAG=$T_TRACE_TAG" calls got bad line kase
+  local dir="$T_K8S_OUT/deploy-k8s/selftest" k3d="$T_K8S_OUT/state/px-k3d/scope-fake.tsv"
+  local url='jdbc:phoenix+rpc:tsx1\:16020,tsx2\:16021' record store file enc want keys
+  local -a paths=()
+  printf '# Tracing: the trace server and the store Secret on Kubernetes\n'
+  rm -rf "${root:?}" && mkdir -p "$root"
+  store="$root/store"
+  t_trace_store_dir "$store"
+  # The binary file is longer than 57 bytes, so its base64 text is longer than one line of 76
+  # characters.
+  { printf 'canary-binary\001\377\000\n' && printf '%0100d\n' 0; } >"$store/binary.p12"
+  t_trace_k8s_reset
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster selftest $tag
+  record="$(t_trace_record "$T_K8S_OUT" "$dir/topology.env" 2.11.0)"
+
+  # The k3d render names the store Secret of the harness. The trace server has its own file, its
+  # request row, the px container and a Service that speaks HTTP on both ports.
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" \
+    -e "PX_TRACE_STORE_CONF=$store"
+  file="$(t_k8s_role_file "$dir" traceserver)"
+  t_equals trace_k8s_render_has_the_trace_server "0 manifests/29-traceserver.yaml 1 1\
+ StatefulSet:1 1" "$T_STATUS ${file#"$dir"/} $(t_env_value "$dir/topology.env" PX_TRACE \
+    PX_TRACE_STORE_SITE) $(awk -F '\t' '$2 == "traceserver" { print $1 ":" $3 }' \
+    "$dir/requests.tsv") $(grep -c '^        - name: px$' "$file")"
+  t_equals trace_k8s_service_speaks_http "http-ingest:http http-http:http" "$(awk '
+    /^kind: Service$/ { s = 1 } /^kind: StatefulSet$/ { s = 0 }
+    s && /- name: / { n = $3 } s && /appProtocol: / { printf "%s%s:%s", c, n, $2; c = " " }
+    END { print "" }' "$file")"
+  t_empty trace_k8s_render_holds_no_secret "$(grep -rlE 'kind: *Secret' "$dir")"
+  got="$(grep -rl 'secretName:' "$dir" | sed "s|^$dir/||" | paste -sd ' ' -) $(grep -c \
+    'secretName: px-trace-store$' "$file") $(grep -A1 'mountPath: /var/lib/px/trace-store$' \
+    "$file" | grep -c 'readOnly: true$') $(grep -c 'defaultMode: 0440$' "$file")"
+  t_equals trace_k8s_store_secret_mounts_in_the_trace_server_alone \
+    "manifests/29-traceserver.yaml 1 1 1" "$got"
+  # The fragment directories reach the pods through the conf ConfigMap, because its mount hides
+  # the conf directory of the image. A key holds no slash, so the volume maps each key to its path.
+  bad=""
+  for line in traceserver trace-client; do
+    [ "$(grep -c "^  $line.hbase-site.xml.tmpl: " "$dir/manifests/11-conf.yaml")" = 1 ] ||
+      bad="$bad $line has no key;"
+    [ "$(cat "$dir"/manifests/*.yaml "$dir"/groups/*/*.yaml 2>/dev/null | grep -c \
+      "path: $line/hbase-site.xml.tmpl$")" -gt 1 ] || bad="$bad $line has no path;"
+  done
+  t_empty trace_k8s_conf_map_holds_the_fragments "$bad"
+  # The conf volume of each traced pod lists every top level template and every fragment, and each
+  # item names a data key of the ConfigMap. Kubernetes fails the mount of a key that is absent.
+  keys="$(awk '/^  [^ ]+: [|]2/ { k = $1; sub(/:$/, "", k); print k }' \
+    "$dir/manifests/11-conf.yaml" | LC_ALL=C sort)"
+  want="$(t_trace_k8s_conf_want)"
+  bad=""
+  for line in "$file" "$(t_k8s_role_file "$dir" regionserver)"; do
+    [ -f "$line" ] || { bad="$bad no pod file;" && continue; }
+    got="$(t_trace_k8s_conf_items "$line")"
+    [ "$got" = "$want" ] || bad="$bad ${line##*/} lists other items;"
+    [ -z "$(printf '%s\n' "$got" | cut -d' ' -f1 | LC_ALL=C comm -23 - \
+      <(printf '%s\n' "$keys"))" ] || bad="$bad ${line##*/} names an absent key;"
+  done
+  t_equals trace_k8s_conf_volume_maps_each_key_to_its_path "yes|" "$(printf '%s\n' "$want" |
+    grep -q '^traceserver[.]hbase-site[.]xml[.]tmpl traceserver/hbase-site[.]xml[.]tmpl$' &&
+    printf yes)|$bad"
+
+  # On another cluster the render names the Secret that the operator imported. The switch needs a
+  # traced render with an external store, a DNS name, and no store directory.
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" \
+    -e PX_K8S_TRACE_SECRET=op-store
+  got="$T_STATUS $(t_env_value "$dir/topology.env" PX_TRACE_STORE_SITE) $(grep -rl \
+    'secretName:' "$dir" | sed "s|^$dir/||" | paste -sd ' ' -) $(grep -c \
+    'secretName: op-store$' "$file") $(grep -rlE 'kind: *Secret' "$dir" | grep -c .)"
+  t_equals trace_k8s_render_names_the_imported_secret \
+    "0 1 manifests/29-traceserver.yaml 1 0" "$got"
+  bad=""
+  for kase in untraced nourl name both; do
+    case "$kase" in
+    untraced) line='PX_K8S_TRACE_SECRET has no effect with PX_TRACE=0' ;;
+    nourl) line='PX_K8S_TRACE_SECRET needs PX_TRACE_STORE_URL' ;;
+    name) line='PX_K8S_TRACE_SECRET must be a DNS name' ;;
+    both) line='PX_K8S_TRACE_SECRET and PX_TRACE_STORE_CONF exclude each other' ;;
+    esac
+    case "$kase" in
+    untraced)
+      # shellcheck disable=SC2086
+      t_mgen --class validation --cluster selftest $tag -e PX_K8S_TRACE_SECRET=op-store
+      ;;
+    nourl)
+      # shellcheck disable=SC2086
+      t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 \
+        -e PX_K8S_TRACE_SECRET=op-store
+      ;;
+    name)
+      # shellcheck disable=SC2086
+      t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 \
+        -e "PX_TRACE_STORE_URL=$url" -e PX_K8S_TRACE_SECRET=Op_Store
+      ;;
+    both)
+      # shellcheck disable=SC2086
+      t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 \
+        -e "PX_TRACE_STORE_URL=$url" -e PX_K8S_TRACE_SECRET=op-store \
+        -e "PX_TRACE_STORE_CONF=$store"
+      ;;
+    esac
+    [ "$T_STATUS $(t_flag "$line" "$T_STDERR") $(t_flag tsx1 "$T_STDERR")" = "2 yes no" ] ||
+      bad="$bad $kase gives $T_STATUS;"
+  done
+  t_empty trace_k8s_secret_switch_refusals "$bad"
+
+  # On k3d the provision makes the Secret from the store directory. One client dry run of the
+  # stream comes before any apply, and the Secret applies once, after the namespace and before
+  # the other manifests. The arguments hold no data of the store.
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" \
+    -e "PX_TRACE_STORE_CONF=$store"
+  t_trace_k8s_reset
+  t_trace_k8s_provision "PX_TRACE_STORE_CONF=$store"
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals trace_k8s_secret_applies_after_the_namespace "0 1 1 in order" "$T_STATUS $(printf \
+    '%s\n' "$calls" | awk '
+    / apply --dry-run=client -f -$/ { d++; if (a || s || ns) bad = 1; next }
+    / apply --server-side -f -$/ { s++; if (!ns || a) bad = 1; next }
+    / apply -f [^ ]*\/00-namespace\.yaml$/ { ns = 1; next }
+    / apply -f / { a = 1; if (!s) bad = 1 }
+    END { print d + 0, s + 0, bad ? "out of order" : "in order" }')"
+  bad=""
+  for line in "$store"/*; do
+    enc="$(base64 <"$line" | tr -d '\n')"
+    ! grep -qF "$enc" "$T_SHIM_LOG" "$T_K1/calls.log" || bad="$bad ${line##*/} in the calls;"
+  done
+  t_equals trace_k8s_secret_data_stays_off_the_command_line "no " "$(t_flag canary \
+    "$calls$(cat "$T_K1/calls.log")") $bad"
+  # The captured stream holds one Secret with the cluster label and one item for each file. Each
+  # item decodes to the bytes of its file. The dry run and the apply see the same document.
+  file="$T_K8S_STATE/k8s-stdin.2"
+  want="$(for line in "$store"/*; do printf '%s\n' "${line##*/}"; done | LC_ALL=C sort |
+    paste -sd ' ' -)"
+  t_equals trace_k8s_secret_document "1 1 1 1 [$want] same" "$(grep -c '^kind: Secret$' \
+    "$file" 2>/dev/null) $(grep -c '^  name: px-trace-store$' "$file" 2>/dev/null) $(grep -c \
+    '^  namespace: px-selftest$' "$file" 2>/dev/null) $(grep -c \
+    '^    px.harness.cluster: "selftest"$' "$file" 2>/dev/null) [$(awk '/^data:$/ { d = 1
+      next } d { k = $1; sub(/:$/, "", k); print k }' "$file" 2>/dev/null | LC_ALL=C sort |
+    paste -sd ' ' -)] $(cmp -s "$T_K8S_STATE/k8s-stdin.1" "$file" && printf same)"
+  bad=""
+  for line in "$store"/*; do
+    if ! t_trace_k8s_item "$file" "${line##*/}" >"$root/item" 2>/dev/null; then
+      bad="$bad ${line##*/} does not decode;"
+    elif ! cmp -s "$root/item" "$line"; then
+      bad="$bad ${line##*/} differs;"
+    fi
+  done
+  rm -f "$root/item"
+  t_equals trace_k8s_secret_items_decode_to_the_files "yes|" "$([ "$(wc -c \
+    <"$store/binary.p12")" -gt 57 ] && printf yes)|$bad"
+  # A second provision applies the Secret again, so the Secret follows the directory.
+  t_shim_log_reset
+  t_k8s "PX_TRACE_STORE_CONF=$store" "$T_BASH" "$T_WORK/probe/sb.sh" sb_provision \
+    fake/px-selftest "$dir" 30
+  t_equals trace_k8s_second_provision_applies_the_secret_again "0 1 1" "$T_STATUS $(grep -c \
+    ' apply --server-side -f -$' "$T_SHIM_LOG") $(grep -c ' apply --dry-run=client -f -$' \
+    "$T_SHIM_LOG")"
+  # A Secret that the dry run refuses leaves the namespace unapplied, and so does an absent store
+  # directory.
+  t_trace_k8s_reset
+  : >"$T_K8S_STATE/stdin-dry-run-fails"
+  t_trace_k8s_provision "PX_TRACE_STORE_CONF=$store"
+  got="$T_STATUS $(t_flag 'the client dry run refused the store Secret' "$T_STDERR") $(grep -c \
+    -e ' apply -f ' -e ' apply --server-side' "$T_SHIM_LOG")"
+  t_trace_k8s_reset
+  t_trace_k8s_provision "PX_TRACE_STORE_CONF=$root/absent"
+  t_equals trace_k8s_refused_secret_applies_no_namespace "1 yes 0|2 yes 0 no" "$got|$T_STATUS\
+ $(t_flag 'names no directory' "$T_STDERR") $(grep -c -e ' apply -f ' -e ' apply --server-side' \
+    "$T_SHIM_LOG") $(t_flag "$root" "$T_STDERR")"
+  # A Secret that the apply refuses stops the provision before the other manifests. A store file
+  # that base64 cannot encode stops it before any apply.
+  t_trace_k8s_reset
+  : >"$T_K8S_STATE/stdin-apply-fails"
+  t_trace_k8s_provision "PX_TRACE_STORE_CONF=$store"
+  got="$T_STATUS $(t_flag 'could not apply the store Secret' "$T_STDERR") $(awk '
+    / apply -f [^ ]*\/00-namespace\.yaml$/ { ns++; next }
+    / apply --server-side -f -$/ { s++; next }
+    s && / apply -f / { a++ }
+    END { print ns + 0, s + 0, a + 0 }' "$T_SHIM_LOG")"
+  mkdir -p "$root/b64fail"
+  printf '#!/bin/sh\nexit 1\n' >"$root/b64fail/base64"
+  chmod +x "$root/b64fail/base64"
+  t_trace_k8s_reset
+  t_trace_k8s_provision "PX_TRACE_STORE_CONF=$store" "PATH=$root/b64fail:$T_SHIM_DIR:$PATH"
+  t_equals trace_k8s_failed_secret_stops_the_provision "1 yes 1 1 0|1 yes 0" "$got|$T_STATUS\
+ $(t_flag 'base64 cannot read' "$T_STDERR") $(grep -c -e ' apply -f ' -e ' apply --server-side' \
+    "$T_SHIM_LOG")"
+  rm -rf "$root/b64fail"
+
+  # Up on k3d renders, checks and provisions the cluster. No file under the output root and no
+  # call holds a canary or the base64 text of a store file.
+  t_trace_k8s_reset
+  printf 'docker.io/library/%s\n' "$T_TRACE_TAG" >"$T_K8S_STATE/k8s-images"
+  t_shim_log_reset
+  # shellcheck disable=SC2086
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --config "$PX_HOME/k8s/env/k3d.env" \
+    --cluster selftest --class validation "${T_HOST[@]}" $tag -e PX_TRACE=1 \
+    -e "PX_TRACE_STORE_URL=$url" -e "PX_TRACE_STORE_CONF=$store" up --no-wait
+  got="$T_STATUS $(grep -c ' apply --server-side -f -$' "$T_SHIM_LOG") $(t_flag canary \
+    "$T_STDOUT$T_STDERR") $(grep -rl canary "$T_K8S_OUT" "$T_SHIM_LOG" "$T_K1/calls.log" \
+    2>/dev/null | grep -c .)"
+  bad=""
+  for line in "$store"/*; do
+    enc="$(base64 <"$line" | tr -d '\n')"
+    ! grep -rqF "$enc" "$T_K8S_OUT" "$T_SHIM_LOG" 2>/dev/null || bad="$bad ${line##*/};"
+  done
+  t_equals trace_k8s_up_keeps_the_canaries_in_the_store "0 1 no 0|" "$got|$bad"
+  t_k8s "$T_BASH" "$T_BIN/px-cluster" --backend k8s --cluster selftest down
+
+  # Teardown in a namespace that the operator owns deletes the labelled store Secret by its label
+  # and keeps the Secret of the operator. Without the px-k3d record it deletes no Secret.
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" \
+    -e "PX_TRACE_STORE_CONF=$store"
+  got=""
+  for kase in record none; do
+    t_trace_k8s_reset
+    printf 'px-selftest|selftest\n' >"$T_K8S_STATE/k8s-namespaces.txt"
+    printf 'regcred\n' >"$T_K8S_STATE/k8s-secrets.txt"
+    t_trace_k8s_provision "PX_TRACE_STORE_CONF=$store"
+    got="$got|$T_STATUS $(LC_ALL=C sort "$T_K8S_STATE/k8s-secrets.txt" | paste -sd ' ' -)"
+    [ "$kase" = record ] || rm -f "$k3d"
+    t_shim_log_reset
+    t_k8s_sb sb_scope_delete fake/px-selftest
+    calls="$(cat "$T_SHIM_LOG")"
+    got="$got $T_STATUS $(t_flag \
+      'delete configmaps,services,secrets -l px.harness.cluster=selftest' "$calls") $(t_flag \
+      'delete configmaps,services -l px.harness.cluster=selftest' "$calls") $(t_flag \
+      'delete namespace' "$calls") $(LC_ALL=C sort "$T_K8S_STATE/k8s-secrets.txt" |
+      paste -sd ' ' -)"
+  done
+  t_equals trace_k8s_teardown_deletes_only_the_labelled_secret "|0 px-trace-store regcred 0 yes\
+ no no regcred|0 px-trace-store regcred 0 no yes no px-trace-store regcred" "$got"
+  # A render without the site flag deletes no Secret, even with the px-k3d record.
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1
+  t_trace_k8s_reset
+  printf 'px-selftest|selftest\n' >"$T_K8S_STATE/k8s-namespaces.txt"
+  printf 'regcred\n' >"$T_K8S_STATE/k8s-secrets.txt"
+  t_trace_k8s_provision
+  got="$T_STATUS $(t_exists "$T_K8S_STATE/k8s-stdin.1")"
+  t_shim_log_reset
+  t_k8s_sb sb_scope_delete fake/px-selftest
+  calls="$(cat "$T_SHIM_LOG")"
+  t_equals trace_k8s_teardown_without_the_site_flag_deletes_no_secret "0 no 0 yes no no" "$got\
+ $T_STATUS $(t_flag 'delete configmaps,services -l px.harness.cluster=selftest' "$calls")\
+ $(t_flag 'secrets' "$calls") $(t_flag 'delete namespace' "$calls")"
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" \
+    -e "PX_TRACE_STORE_CONF=$store"
+
+  # On k3d the preflight checks the store directory and base64, and on another cluster it checks
+  # the imported Secret by name. Each switch on the wrong target exits 2.
+  t_trace_k8s_reset
+  t_shim_log_reset
+  t_pfk "PX_TRACE_STORE_URL=$url" "PX_TRACE_STORE_CONF=$store"
+  got="$T_STATUS $(t_k2_row "$T_STDOUT" trace_store) $(t_k2_row "$T_STDOUT" host_base64)\
+ $(t_flag ' get secret' "$(cat "$T_SHIM_LOG")") $(t_flag canary "$T_STDOUT$T_STDERR")"
+  t_pfk "PX_TRACE_STORE_URL=$url"
+  got="$got|$T_STATUS $(t_flag 'PX_TRACE_STORE_CONF is unset' "$T_STDERR")"
+  t_pfk "PX_TRACE_STORE_URL=$url" "PX_TRACE_STORE_CONF=$root/absent"
+  got="$got|$T_STATUS $(t_flag 'names no directory' "$T_STDERR") $(t_flag "$root" "$T_STDERR")"
+  t_pfk PX_K8S_TRACE_SECRET=op-store "PX_TRACE_STORE_URL=$url" "PX_TRACE_STORE_CONF=$store"
+  got="$got|$T_STATUS $(t_flag 'applies only on a cluster that px-k3d did not' "$T_STDERR")"
+  t_equals trace_k8s_k3d_preflight_checks_the_directory "0 ok ok no no|2 yes|2 yes no|2 yes" \
+    "$got"
+  # A PATH without base64 fails the host check on k3d. The PATH links every other tool.
+  mkdir -p "$root/nob64"
+  IFS=: read -r -a paths <<<"$T_SHIM_DIR:$PATH"
+  for line in "${paths[@]}"; do
+    [ ! -d "$line" ] || ln -s "$line"/* "$root/nob64/" 2>/dev/null || true
+  done
+  rm -f "$root/nob64/base64"
+  t_k8s "PATH=$root/nob64" "PX_TRACE_STORE_URL=$url" "PX_TRACE_STORE_CONF=$store" "$T_BASH" \
+    "$PX_HOME/scripts/preflight-k8s.sh" --config "$PX_HOME/k8s/env/k3d.env" --deployment "$dir"
+  t_equals trace_k8s_k3d_preflight_needs_base64 "3 ok fail no" "$T_STATUS $(t_k2_row "$T_STDOUT" \
+    trace_store) $(t_k2_row "$T_STDOUT" host_base64) $(t_exists "$root/nob64/base64")"
+  rm -rf "$root/nob64"
+  # shellcheck disable=SC2086
+  t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url" \
+    -e PX_K8S_TRACE_SECRET=op-store
+  rm -f "$k3d"
+  printf 'op-store\n' >"$T_K8S_STATE/k8s-secrets.txt"
+  t_shim_log_reset
+  t_pfk PX_K8S_TRACE_SECRET=op-store
+  calls="$(cat "$T_SHIM_LOG")"
+  got="$T_STATUS $(t_k2_row "$T_STDOUT" trace_secret) $(t_flag \
+    'get secret op-store --ignore-not-found -o name' "$calls") $(printf '%s\n' "$calls" |
+    grep ' secret' | grep -cvE ' get secret [a-z.-]+ --ignore-not-found -o name$')\
+ $(t_k2_row "$T_STDOUT" host_base64)"
+  t_pfk PX_K8S_TRACE_SECRET=absent-store
+  got="$got|$T_STATUS $(t_k2_row "$T_STDOUT" trace_secret)"
+  t_pfk
+  got="$got|$T_STATUS $(t_k2_row "$T_STDOUT" trace_secret)"
+  t_pfk PX_K8S_TRACE_SECRET=op-store "PX_TRACE_STORE_CONF=$store"
+  got="$got|$T_STATUS $(t_flag 'PX_TRACE_STORE_CONF applies only on a px-k3d' "$T_STDERR")"
+  t_equals trace_k8s_other_preflight_checks_the_name "0 ok yes 0 |3 fail|3 fail|2 yes" "$got"
+  t_a2 "$T_BASH" "$PX_HOME/scripts/preflight.sh" -n
+  got="$T_STATUS"
+  t_a2 PX_K8S_TRACE_SECRET=op-store "$T_BASH" "$PX_HOME/scripts/preflight.sh" -n
+  t_equals trace_k8s_compose_preflight_refuses_the_secret_switch "yes 2 yes" "$([ "$got" != 2 ] &&
+    printf yes) $T_STATUS $(t_flag 'PX_K8S_TRACE_SECRET applies only on a Kubernetes' \
+    "$T_STDERR")"
+
+  # These renders apply no Secret: an untraced render, a skipped PX_TRACE=1, the default store and
+  # an external store without the site flag. The preflight checks neither switch for them. Each
+  # preflight with a switch ends as the preflight without it.
+  bad=""
+  for kase in off skip default external; do
+    case "$kase" in
+    off)
+      # shellcheck disable=SC2086
+      t_mgen --class validation --cluster selftest $tag
+      ;;
+    skip)
+      t_trace_record "$T_K8S_OUT" "$dir/topology.env" none >/dev/null
+      # shellcheck disable=SC2086
+      t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 \
+        -e "PX_TRACE_STORE_URL=$url" -e "PX_TRACE_STORE_CONF=$store"
+      t_trace_record "$T_K8S_OUT" "$dir/topology.env" 2.11.0 >/dev/null
+      ;;
+    default)
+      # shellcheck disable=SC2086
+      t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1
+      ;;
+    external)
+      # shellcheck disable=SC2086
+      t_mgen --class validation --cluster selftest $tag -e PX_TRACE=1 -e "PX_TRACE_STORE_URL=$url"
+      ;;
+    esac
+    [ "$T_STATUS $(t_env_value "$dir/topology.env" PX_TRACE_STORE_SITE)" != "0 1" ] ||
+      bad="$bad $kase has the site flag;"
+    ! grep -rq -e 'secretName:' -e 'mountPath: /var/lib/px/trace-store$' "$dir" 2>/dev/null ||
+      bad="$bad $kase mounts a Secret;"
+    t_trace_k8s_reset
+    t_trace_k8s_provision "PX_TRACE_STORE_CONF=$store"
+    [ "$T_STATUS $(grep -c -e ' -f -$' -e ' secret' "$T_SHIM_LOG") $(t_exists \
+      "$T_K8S_STATE/k8s-stdin.1")" = "0 0 no" ] || bad="$bad $kase applies a Secret;"
+    t_pfk
+    want="$T_STATUS"
+    t_shim_log_reset
+    t_pfk "PX_TRACE_STORE_CONF=$root/absent"
+    [ "$T_STATUS $(t_k2_row "$T_STDOUT" trace_store)$(t_k2_row "$T_STDOUT" host_base64)" = \
+      "$want " ] || bad="$bad $kase checks the directory on k3d;"
+    rm -f "$k3d"
+    t_pfk
+    want="$T_STATUS"
+    t_shim_log_reset
+    t_pfk PX_K8S_TRACE_SECRET=absent-store
+    [ "$T_STATUS $(t_k2_row "$T_STDOUT" trace_secret) $(grep -c ' secret' "$T_SHIM_LOG")" = \
+      "$want  0" ] || bad="$bad $kase checks the name on another cluster;"
+  done
+  t_empty trace_k8s_renders_without_the_site_flag_apply_no_secret "$bad"
+  rm -f "${record:?}"
+  rm -rf "$T_K8S_STATE" "$T_K8S_OUT/state" "$dir" "$root"
+  mkdir -p "$T_K8S_STATE"
+}
+
+# ---------------------------------------------------------------------------
+# Tracing: the Distributed Pherf fleet
+# ---------------------------------------------------------------------------
+
+# The fleet cases use their own pherf image tag. The arguments are the out root, the tag, the trace
+# agent version and the topology file of a base render. An empty version writes a record without the
+# agent row. The record holds the profile and the HBase version of the render, as a real one does.
+## @description  Writes the staging record of a pherf image tag under an output root.
+## @return       Writes the record path to stdout. Exit 0.
+t_fleet_record() {
+  local record
+  record="$1/images/$(px_image_stage_name "$2").staged.tsv"
+  mkdir -p "${record%/*}"
+  t_rows 2 image_tag "$2" hbase_profile "$(t_env_value "$4" PX_PHOENIX_HBASE_PROFILE)" \
+    hbase_version "$(t_env_value "$4" PX_DIST_HBASE_VERSION)" zookeeper_version 3.8.4 \
+    hbase_hadoop_version 3.3.6 >"$record"
+  [ -z "$3" ] || t_rows 2 trace_agent "$3" >>"$record"
+  printf '%s\n' "$record"
+}
+
+## @description  Prints the value of one sampler file (instance, name) of the fake agents.
+## @return       Writes the value to stdout. Exit 0.
+t_fleet_file() {
+  sed -n "s/^$2=//p" "$T_A6_STATE/trace-run/$1/current/agent.properties" 2>/dev/null
+}
+
+# The fake exec of the measurement fake cluster maps /opt/pherf to the opt-pherf directory of the
+# state directory. The fake wrapper there runs the real wrapper with a private memory directory for
+# each agent. It logs the arguments and the ratio of the file after the call, and the flag file
+# fleet-arm-fails fails it.
+## @description  Resets the measurement fake cluster with a deployment (directory), adds three
+##               pherf agents and installs the fake wrapper of the pherf image.
+## @return       Reinitializes the fake cluster state. Exit 0.
+t_fleet_reset() {
+  local index state
+  t_tc_reset "$1"
+  for index in 0 1 2; do
+    state="running|Up 3 minutes (healthy)"
+    [ "$index" != 2 ] || state="exited|Exited (0) 1 minute ago"
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "c0ffee00a6f$index" pherf-agent \
+      "px-selftest-pherf-agent-$index-1" "$state" px-pherf:selftest "pherf-agent-$index" 1 \
+      "$index" pherf on-demand >>"$T_A6_STATE/instances.txt"
+  done
+  rm -rf "$T_A6_STATE/trace-run" "$T_A6_STATE/fleet-arm.log" "$T_A6_STATE/fleet-arm-fails"
+  mkdir -p "$T_A6_STATE/opt-pherf"
+  {
+    cat <<'WRAPPER_EOF'
+#!/usr/bin/env bash
+s=$PX_FAKE_STATE_DIR
+n=${PX_FAKE_SERVICE:-}
+[ ! -e "$s/fleet-arm-fails" ] || exit 1
+rc=0
+WRAPPER_EOF
+    printf 'conf=%q\n' "$PX_HOME/docker/pherf/px-trace-agent-conf"
+    cat <<'WRAPPER_EOF'
+IMG_TRACE_RUN_DIR="$s/trace-run/$n" PHERF_AGENT_ID=$n bash "$conf" "$@" >/dev/null || rc=$?
+printf '%s %s => %s\n' "$n" "$*" "$(sed -n 's/^otel.traces.sampler.arg=//p' \
+  "$s/trace-run/$n/current/agent.properties" 2>/dev/null)" >>"$s/fleet-arm.log"
+exit "$rc"
+WRAPPER_EOF
+  } >"$T_A6_STATE/opt-pherf/px-trace-agent-conf"
+  chmod +x "$T_A6_STATE/opt-pherf/px-trace-agent-conf"
+}
+
+# The wrapper is a self contained script. These cases run it with a private memory directory.
+## @description  Verifies the start mode and the arm mode of the wrapper of the pherf image.
+## @return       Records test assertions. Exit 0.
+t_group_trace_fleet_wrapper() {
+  local conf="$PX_HOME/docker/pherf/px-trace-agent-conf" root="$T_WORK/fleet-wrapper" got run
+  local file="$root/current/agent.properties" xml="$root/conf/hbase-site.xml"
+  run=20260101T000000Z-ab12
+  rm -rf "$root"
+  # Without the switch, the start mode is a pass through and writes no file.
+  t_run env "IMG_TRACE_RUN_DIR=$root" "$T_BASH" "$conf" start printf ran
+  t_equals fleet_wrapper_start_without_the_switch_writes_no_file "0 ran no" "$T_STATUS \
+$T_STDOUT $(t_exists "$root")"
+  t_run env "IMG_TRACE_RUN_DIR=$root" PX_TRACE_STATEMENT_TEXT=1 PHERF_AGENT_ID=pherf-agent-4 \
+    "$T_BASH" "$conf" start printf ran
+  t_equals fleet_wrapper_start_writes_ratio_0_and_the_text_switch \
+    "0 ran otel.traces.sampler.arg=0|otel.resource.attributes=service.instance.id=pherf-agent-4 \
+true" "$T_STATUS $T_STDOUT $(paste -sd '|' "$file") $(sed -n \
+      's/.*<value>\(.*\)<\/value>.*/\1/p' "$xml")"
+  t_run env "IMG_TRACE_RUN_DIR=$root" PX_TRACE_STATEMENT_TEXT=0 PHERF_AGENT_ID=pherf-agent-4 \
+    "$T_BASH" "$conf" start printf ran
+  t_equals fleet_wrapper_start_with_the_text_switch_off "0 false" "$T_STATUS $(sed -n \
+    's/.*<value>\(.*\)<\/value>.*/\1/p' "$xml")"
+  t_run env "IMG_TRACE_RUN_DIR=$root" PX_TRACE_STATEMENT_TEXT=2 "$T_BASH" "$conf" start printf ran
+  t_equals fleet_wrapper_start_refuses_a_bad_switch "2 yes" "$T_STATUS $(t_flag \
+    "PX_TRACE_STATEMENT_TEXT='2' is not 0 or 1" "$T_STDERR")"
+  # The arm mode writes the ratio and the run id. A disarm keeps the instance id.
+  t_run env "IMG_TRACE_RUN_DIR=$root" PHERF_AGENT_ID=pherf-agent-4 "$T_BASH" "$conf" "$run" 0.5
+  t_equals fleet_wrapper_arm_writes_the_run_and_the_ratio \
+    "0 otel.traces.sampler.arg=0.5|otel.resource.attributes=px.run.id=$run,service.instance.id=\
+pherf-agent-4" "$T_STATUS $(paste -sd '|' "$file")"
+  t_run env "IMG_TRACE_RUN_DIR=$root" PHERF_AGENT_ID=pherf-agent-4 "$T_BASH" "$conf" "$run" 0
+  t_equals fleet_wrapper_arm_at_ratio_0_disarms "0 0" "$T_STATUS $(sed -n \
+    's/^otel.traces.sampler.arg=//p' "$file")"
+  t_run env "IMG_TRACE_RUN_DIR=$root" PHERF_AGENT_ID=pherf-agent-4 "$T_BASH" "$conf" "$run" 1
+  t_run env "IMG_TRACE_RUN_DIR=$root" PHERF_AGENT_ID=pherf-agent-4 "$T_BASH" "$conf" - 0
+  t_equals fleet_wrapper_dash_disarms_without_a_run \
+    "0 otel.resource.attributes=service.instance.id=pherf-agent-4" "$T_STATUS $(sed -n 2p "$file")"
+  got=""
+  for run in "x 0.5" "$run 2" "$run 0.1234567" "$run -0.1" "- 0.5" "$run"; do
+    # shellcheck disable=SC2086
+    t_run env "IMG_TRACE_RUN_DIR=$root" "$T_BASH" "$conf" $run
+    got="$got $T_STATUS"
+  done
+  t_equals fleet_wrapper_refuses_a_bad_run_or_ratio " 2 2 2 2 2 2" "$got"
+  t_run env "IMG_TRACE_RUN_DIR=$root" 'PHERF_AGENT_ID=a,px.run.id=x' "$T_BASH" "$conf" \
+    20260101T000000Z-ab12 0.5
+  t_equals fleet_wrapper_refuses_an_instance_id_with_a_comma "2" "$T_STATUS"
+  t_empty fleet_wrapper_leaves_no_temporary_file "$(find "$root" -name '*.tmp' 2>/dev/null)"
+  rm -rf "$root"
+}
+
+# A traced render with the tier needs the same trace agent in the pherf image. The pherf agents get
+# the agent flags, the classpath and the memory file system. The heap of an agent stays the same.
+## @description  Verifies the Compose and Kubernetes renders of a traced fleet and the pherf image
+##               skip.
+## @return       Records test assertions. Exit 0.
+t_group_trace_fleet_render() {
+  local tag="-e PX_IMAGE_TAG=$T_TRACE_TAG" ptag=px-pherf:trace-selftest dir kdir record precord
+  local got agent heap limit pct env pc="$T_BIN/px-cluster" adir
+  local -a fleet=(-e PX_PHERF=1 -e "PX_PHERF_IMAGE_TAG=$ptag")
+  printf '# Tracing: the Distributed Pherf fleet in the render\n'
+  # shellcheck disable=SC2086
+  t_gen --class measurement --cluster trf $tag "${fleet[@]}"
+  dir="$T_A2_OUT/deploy/trf"
+  record="$(t_trace_record "$T_A2_OUT" "$dir/topology.env" 2.11.0)"
+  precord="$(t_fleet_record "$T_A2_OUT" "$ptag" 2.11.0 "$dir/topology.env")"
+  # shellcheck disable=SC2086
+  t_gen --class measurement --cluster trf $tag "${fleet[@]}" -e PX_TRACE=1
+  env="$(t_compose_env_of "$dir" pherf-agent-1)"
+  t_equals fleet_render_is_traced_with_the_tier "0 1 2.11.0" "$T_STATUS $(t_env_value \
+    "$dir/topology.env" PX_TRACE PX_TRACE_AGENT_VERSION)"
+  limit="$(t_trace_service "$dir" pherf-agent-1)"
+  agent="$(printf '%s\n' "$env" | sed -n 's/^PHERF_JAVA_OPTS=//p')"
+  pct="${agent#-XX:MaxRAMPercentage=}"
+  pct="${pct%% *}"
+  heap="${limit#* }"
+  limit="${limit% *}"
+  t_equals fleet_agent_limit_adds_two_agents_and_keeps_the_heap "1728 537 31.07" "$limit $heap \
+$pct"
+  t_equals fleet_agent_percentage_keeps_the_untraced_heap "yes" "$(awk -v l="$limit" \
+    -v p="$pct" -v h="$heap" \
+    'BEGIN { d = l * p / 100 - h; print (d < 1 && d > -1) ? "yes" : "no" }')"
+  t_equals fleet_agent_flags_come_from_the_layer_and_the_file "yes yes yes yes yes yes yes yes" \
+    "$(t_flag ' -javaagent:/opt/px-tools/trace/opentelemetry-javaagent.jar ' "$agent ") $(t_flag \
+      ' -Dotel.javaagent.extensions=/opt/px-tools/trace/phoenix-tracing-sampler.jar ' "$agent ") \
+$(t_flag ' -Dotel.javaagent.configuration-file=/run/px-trace/current/agent.properties ' \
+      "$agent ") $(t_flag ' -Dotel.traces.sampler=phoenix ' "$agent ") $(t_flag \
+      ' -Dotel.service.name=pherf-agent ' "$agent ") $(t_flag \
+      ' -Dotel.exporter.otlp.traces.endpoint=http://traceserver-0:' "$agent ") $(t_flag \
+      ' -Dotel.instrumentation.executors.enabled=true ' "$agent ") $(t_flag \
+      ' -Dotel.instrumentation.opentelemetry-api.enabled=true ' "$agent ")"
+  t_absent fleet_agent_flags_leave_out_the_dynamic_settings "sampler.arg" "$agent"
+  t_absent fleet_agent_flags_leave_out_the_resource_attributes "resource.attributes" "$agent"
+  t_equals fleet_agent_classpath_and_text_switch "/run/px-trace/conf:/opt/pherf/lib/* 1" \
+    "$(printf '%s\n' "$env" | sed -n 's/^PHERF_CLASSPATH=//p') $(printf '%s\n' "$env" |
+      sed -n 's/^PX_TRACE_STATEMENT_TEXT=//p')"
+  t_equals fleet_controller_is_untouched "no no no" "$(t_flag javaagent "$(t_h3_block "$dir" \
+    pherf-controller-0)") $(t_flag PHERF_CLASSPATH "$(t_h3_block "$dir" pherf-controller-0)") \
+$(t_flag tmpfs "$(t_h3_block "$dir" pherf-controller-0)")"
+  t_equals fleet_agent_has_the_memory_file_system "yes yes" "$(t_flag \
+    "    tmpfs:$PX_NL      - /run/px-trace:size=8m,mode=1777" "$(t_h3_block "$dir" \
+    pherf-agent-1)") $(t_flag "    tmpfs:" "$(t_h3_block "$dir" pherf-agent-0)")"
+  t_equals fleet_agent_has_no_other_mount "no" "$(t_flag '    volumes:' "$(t_h3_block "$dir" \
+    pherf-agent-1)")"
+  t_equals fleet_sizing_row_names_servers_and_fleet "1 0" "$(grep -c \
+    "^trace${PX_TAB}on${PX_TAB}servers+fleet${PX_TAB}cluster$" "$dir/sizing.tsv") $(grep -c \
+    "${PX_TAB}servers${PX_TAB}" "$dir/sizing.tsv")"
+  # Statement text on gives 1 in the environment of the agents.
+  # shellcheck disable=SC2086
+  t_gen --class measurement --cluster trf $tag "${fleet[@]}" -e PX_TRACE=1 \
+    -e PX_TRACE_STATEMENT_TEXT=1
+  t_equals fleet_agent_text_switch_follows_the_cluster "1" "$(t_compose_env_of "$dir" \
+    pherf-agent-0 | sed -n 's/^PX_TRACE_STATEMENT_TEXT=//p')"
+
+  # An untraced render has none of it, and the same render as before the fleet traced.
+  # shellcheck disable=SC2086
+  t_gen --class measurement --cluster trf $tag "${fleet[@]}"
+  t_equals fleet_untraced_agent_is_unchanged "-XX:MaxRAMPercentage=35|yes|1536 537" \
+    "$(t_compose_env_of "$dir" pherf-agent-1 | sed -n 's/^PHERF_JAVA_OPTS=//p')|$(t_flag \
+      'PHERF_ZOOKEEPER' "$(t_h3_block "$dir" pherf-agent-1)")|$(t_trace_service "$dir" \
+      pherf-agent-1)"
+  t_absent fleet_untraced_agent_has_no_memory_file_system tmpfs "$(t_h3_block "$dir" pherf-agent-1)"
+  t_absent fleet_untraced_render_has_no_trace_environment PX_TRACE "$(cat "$dir/compose.yaml")"
+
+  # A pherf image without the agent, or with another version, gives the untraced cluster and the
+  # pherf-image skip code. The skip code and its text come from the staging records.
+  got=""
+  for agent in none 2.10.0 absent; do
+    case "$agent" in
+    absent) rm -f "$precord" ;;
+    *) precord="$(t_fleet_record "$T_A2_OUT" "$ptag" "$agent" "$dir/topology.env")" ;;
+    esac
+    # shellcheck disable=SC2086
+    t_gen --class measurement --cluster trf $tag "${fleet[@]}" -e PX_TRACE=1
+    got="$got|$T_STATUS $(t_env_value "$dir/topology.env" PX_TRACE) $(PX_OUT=$T_A2_OUT PX_PHERF=1 \
+      PX_PHERF_IMAGE_TAG=$ptag px_trace_skip_code "$T_TRACE_TAG")"
+  done
+  t_equals fleet_pherf_image_without_the_agent_gives_the_skip \
+    "|0  pherf-image|0  pherf-image|0  pherf-image" "$got"
+  t_equals fleet_skip_text "the pherf image has no staged trace agent of the same version" \
+    "$(px_trace_skip_text pherf-image)"
+  t_equals fleet_skip_code_follows_the_target_and_the_tier "image image" "$(PX_OUT=$T_A2_OUT \
+    PX_PHERF=0 PX_PHERF_IMAGE_TAG=$ptag px_trace_skip_code "$T_TRACE_TAG") $(PX_OUT=$T_A2_OUT \
+    PX_PHERF=1 PX_PHERF_TARGET=external PX_PHERF_IMAGE_TAG=$ptag px_trace_skip_code \
+    "$T_TRACE_TAG")"
+  # A tree skip keeps the tree code.
+  t_equals fleet_tree_skip_keeps_its_code "tree" "$(t_trace_skip_record "$T_A2_OUT" \
+    "$dir/topology.env" tree >/dev/null && PX_OUT=$T_A2_OUT PX_PHERF=1 \
+    PX_PHERF_IMAGE_TAG=$ptag px_trace_skip_code "$T_TRACE_TAG")"
+  t_trace_record "$T_A2_OUT" "$dir/topology.env" 2.11.0 >/dev/null
+
+  # A bring up with the pherf image skip is not a refusal: it warns and renders untraced.
+  adir="$T_A2_OUT/deploy/a2"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" --cluster a2 --class validation "${T_HOST[@]}" $tag "${fleet[@]}" render
+  t_a2_provision "$adir"
+  # shellcheck disable=SC2086
+  t_a2 "$T_BASH" "$pc" --cluster a2 --class validation "${T_HOST[@]}" $tag "${fleet[@]}" \
+    -e PX_TRACE=1 up --timeout 5
+  t_equals fleet_up_with_the_pherf_image_skip_warns "0 yes yes" "$T_STATUS $(t_flag \
+    'the pherf image has no staged trace agent of the same version, so cluster a2 is untraced' \
+    "$T_STDERR") $(t_flag "PX_TRACE_SKIP='pherf-image'" "$(cat "$adir/render.env" 2>/dev/null)")"
+  t_a2 "$T_BASH" "$pc" --cluster a2 down
+  rm -f "${precord:?}" "${record:?}"
+
+  # The same cases on Kubernetes: a memory volume for each agent pod and the same environment.
+  kdir="$T_K8S_OUT/deploy-k8s/trk"
+  # shellcheck disable=SC2086
+  t_mgen --class measurement --cluster trk $tag "${fleet[@]}"
+  record="$(t_trace_record "$T_K8S_OUT" "$kdir/topology.env" 2.11.0)"
+  precord="$(t_fleet_record "$T_K8S_OUT" "$ptag" 2.11.0 "$kdir/topology.env")"
+  # shellcheck disable=SC2086
+  t_mgen --class measurement --cluster trk $tag "${fleet[@]}" -e PX_TRACE=1
+  env="$(cat "$(t_k8s_role_file "$kdir" pherf-agent)" 2>/dev/null)"
+  t_equals fleet_k8s_agent_has_the_memory_volume "yes yes yes yes yes yes" "$(t_flag \
+    "- name: px-trace" "$env") $(t_flag "medium: Memory" "$env") $(t_flag "sizeLimit: 8Mi" "$env") \
+$(t_flag 'mountPath: /run/px-trace' "$env") $(t_flag 'name: PHERF_CLASSPATH' "$env") \
+$(t_flag '-Dotel.service.name=pherf-agent' "$env")"
+  t_equals fleet_k8s_agent_limit_adds_two_agents "1728 537" "$(t_trace_service "$kdir" \
+    pherf-agent-1)"
+  t_absent fleet_k8s_controller_is_untouched px-trace "$(cat "$(t_k8s_role_file "$kdir" \
+    pherf-controller)" 2>/dev/null)"
+  # shellcheck disable=SC2086
+  t_mgen --class measurement --cluster trk $tag "${fleet[@]}"
+  t_absent fleet_k8s_untraced_agent_has_no_memory_volume px-trace "$(cat \
+    "$(t_k8s_role_file "$kdir" pherf-agent)" 2>/dev/null)"
+  rm -f "${precord:?}" "${record:?}"
+}
+
+# A traced fleet follows the run through the trace collector and through px-run. The fake wrapper
+# of the measurement fake cluster runs the real wrapper for each running agent.
+## @description  Verifies the arm and the disarm of the fleet, the disarm before every run, the
+##               failed disarm and the interrupted run.
+## @return       Records test assertions. Exit 0.
+t_group_trace_fleet_collect() {
+  local dir run log got line
+  printf '# Tracing: the Distributed Pherf fleet in the runs\n'
+  t_trace_collect_fixture
+  mkdir -p "$T_TC/fleet" "$T_TC/untier"
+  cp "$T_TC/deploy"/* "$T_TC/fleet/"
+  printf 'PX_PHERF=1\n' >>"$T_TC/fleet/topology.env"
+  log="$T_A6_STATE/fleet-arm.log"
+
+  # The collector arms each running agent at the ratio of the run, and disarms it at the stop. A
+  # stopped agent gets no call.
+  t_fleet_reset "$T_TC/fleet"
+  t_tc_cycle trace
+  dir=$T_TC_DIR
+  run=${dir##*/}
+  t_equals fleet_collector_arms_and_disarms_the_running_agents \
+    "0 0 PASS|pherf-agent-0 $run 0.01 => 0.01|pherf-agent-1 $run 0.01 => 0.01|pherf-agent-0 \
+$run 0 => 0|pherf-agent-1 $run 0 => 0" "$T_CYCLE $(t_severity_of "$dir" collector.trace)|$(paste \
+    -sd '|' "$log" 2>/dev/null)"
+  t_equals fleet_collector_still_arms_client_0 "client-0 $run 0.01 phoenix-client|client-0 \
+--disarm $run" "$(paste -sd '|' "$T_A6_STATE/trace-arm.log" 2>/dev/null)"
+  # The collector shows no agent without the tier switch.
+  t_fleet_reset "$T_TC/deploy"
+  t_tc_cycle trace
+  t_equals fleet_collector_ignores_the_agents_without_the_tier "no" "$(t_exists "$log")"
+
+  # The ratio of the run reaches the agents.
+  t_fleet_reset "$T_TC/fleet"
+  t_tc_cycle trace PX_TRACE_RATIO=0.5
+  t_equals fleet_collector_arms_at_the_ratio_of_the_run "yes" "$(t_flag " 0.5 => 0.5" \
+    "$(cat "$log" 2>/dev/null)")"
+
+  # A failed arm gives the fail row that names the agents.
+  t_fleet_reset "$T_TC/fleet"
+  : >"$T_A6_STATE/fleet-arm-fails"
+  t_tc_cycle trace
+  dir=$T_TC_DIR
+  t_equals fleet_failed_arm_names_the_agents "yes yes ADVISORY" "$(t_flag \
+    'px-trace-arm failed in pherf-agent-0:exit-1 pherf-agent-1:exit-1' "$(t_tc_row "$dir" arm)") \
+$(t_flag 'pherf-agent-1:exit-1' "$(t_tc_row "$dir" disarm)") \
+$(t_severity_of "$dir" collector.trace)"
+
+  # Every run resets the fleet to ratio 0 first, also a run without the collector. A killed stop
+  # left ratio 0.5, and the run puts it back.
+  t_fleet_reset "$T_TC/fleet"
+  for line in 0 1; do
+    t_run env "IMG_TRACE_RUN_DIR=$T_A6_STATE/trace-run/pherf-agent-$line" \
+      PHERF_AGENT_ID=pherf-agent-$line "$T_BASH" "$PX_HOME/docker/pherf/px-trace-agent-conf" \
+      20260101T000000Z-ab12 0.5
+  done
+  t_tc "$T_BASH" "$T_BIN/px-run" --class measurement "${T_A6_RUN[@]}" --collect host
+  run="$(t_bundle)"
+  t_equals fleet_run_resets_the_agents_to_ratio_0 \
+    "0|pherf-agent-0 ${run##*/} 0 => 0|pherf-agent-1 ${run##*/} 0 => 0|0 0|no" "$T_STATUS|$(paste \
+    -sd '|' "$log" 2>/dev/null)|$(t_fleet_file pherf-agent-0 otel.traces.sampler.arg) \
+$(t_fleet_file pherf-agent-1 otel.traces.sampler.arg)|$(t_flag trace_disarm "$(cat \
+      "$run/run-record.tsv" 2>/dev/null)")"
+  t_equals fleet_run_reset_names_the_run "otel.resource.attributes=px.run.id=${run##*/},\
+service.instance.id=pherf-agent-0" "$(sed -n 2p \
+    "$T_A6_STATE/trace-run/pherf-agent-0/current/agent.properties")"
+  t_absent fleet_clean_run_adds_no_fleet_contamination "the fleet can still sample" \
+    "$(cat "$run/run-record.tsv" 2>/dev/null)"
+  # An untraced cluster, or a traced cluster without the tier, gets no call.
+  for line in plain deploy; do
+    t_fleet_reset "$T_TC/$line"
+    t_tc "$T_BASH" "$T_BIN/px-run" --class measurement "${T_A6_RUN[@]}" --collect host
+    got="$got $T_STATUS $(t_exists "$log")"
+  done
+  t_equals fleet_run_without_the_tier_makes_no_reset " 0 no 0 no" "$got"
+
+  # A failed reset gives the plan row and the trace contamination, for any class of run.
+  t_fleet_reset "$T_TC/fleet"
+  : >"$T_A6_STATE/fleet-arm-fails"
+  t_tc "$T_BASH" "$T_BIN/px-run" --class measurement "${T_A6_RUN[@]}" --collect host
+  run="$(t_bundle)"
+  t_equals fleet_failed_reset_writes_the_plan_row "yes yes" "$(t_flag "$(t_rows 3 plan \
+    trace_disarm fail)" "$(cat "$run/run-record.tsv" 2>/dev/null)") $(t_flag \
+    'the reset of the Pherf fleet to ratio 0 failed in pherf-agent-0:exit-1 pherf-agent-1:exit-1' \
+    "$T_STDERR")"
+  t_contains fleet_failed_reset_contaminates_a_measurement "$(t_rows 3 contamination trace \
+    "server agents and the trace store run on the cluster, the fleet can still sample at the ratio \
+of an earlier run, so a failed time verdict is ADVISORY")" \
+    "$(cat "$run/run-record.tsv" 2>/dev/null)"
+  t_tc "$T_BASH" "$T_BIN/px-run" --class validation "${T_A6_RUN[@]}" --collect host
+  run="$(t_bundle)"
+  t_contains fleet_failed_reset_contaminates_a_validation_run "$(t_rows 3 contamination trace \
+    "the fleet can still sample at the ratio of an earlier run, so a failed time verdict is \
+ADVISORY")" "$(cat "$run/run-record.tsv" 2>/dev/null)"
+
+  # A TERM after the start of the driver disarms every armed agent.
+  t_fleet_reset "$T_TC/fleet"
+  t_run_interrupted TERM env "${T_A6_ENV[@]}" "PATH=$T_TC/bin:$T_A6/bin:$T_SHIM_DIR:$PATH" \
+    "$T_BASH" "$T_BIN/px-run" --class validation "${T_A6_RUN[@]}" --collect trace -- 30
+  run="$(t_bundle)"
+  t_equals fleet_interrupted_run_disarms_every_agent "143 yes yes yes yes" "$T_STATUS $(t_flag \
+    "pherf-agent-0 ${run##*/} 0.01 => 0.01" "$(cat "$log" 2>/dev/null)") $(t_flag \
+    "pherf-agent-1 ${run##*/} 0.01 => 0.01" "$(cat "$log" 2>/dev/null)") $(t_flag \
+    "pherf-agent-0 ${run##*/} 0 => 0" "$(cat "$log" 2>/dev/null)") $(t_flag \
+    "pherf-agent-1 ${run##*/} 0 => 0" "$(cat "$log" 2>/dev/null)")"
+  t_equals fleet_interrupted_run_leaves_ratio_0 "0 0" "$(t_fleet_file pherf-agent-0 \
+    otel.traces.sampler.arg) $(t_fleet_file pherf-agent-1 otel.traces.sampler.arg)"
+
+  # Down resets a kept fleet to ratio 0, so a later cluster does not sample at the old ratio.
+  t_fleet_reset "$T_TC/fleet"
+  for line in 0 1; do
+    t_run env "IMG_TRACE_RUN_DIR=$T_A6_STATE/trace-run/pherf-agent-$line" \
+      PHERF_AGENT_ID=pherf-agent-$line "$T_BASH" "$PX_HOME/docker/pherf/px-trace-agent-conf" \
+      20260101T000000Z-ab12 0.5
+  done
+  t_tc "$T_BASH" "$T_BIN/px-cluster" down --keep
+  t_equals fleet_down_resets_the_agents_to_ratio_0 "0|pherf-agent-0 - 0 => 0|pherf-agent-1 - 0 \
+=> 0|0 0" "$T_STATUS|$(paste -sd '|' "$log" 2>/dev/null)|$(t_fleet_file pherf-agent-0 \
+    otel.traces.sampler.arg) $(t_fleet_file pherf-agent-1 otel.traces.sampler.arg)"
+  # A failed reset only warns, because down must still remove the cluster.
+  t_fleet_reset "$T_TC/fleet"
+  : >"$T_A6_STATE/fleet-arm-fails"
+  t_tc "$T_BASH" "$T_BIN/px-cluster" down --keep
+  t_equals fleet_down_warns_on_a_failed_reset "0 yes" "$T_STATUS $(t_flag \
+    'the reset of the Pherf fleet to ratio 0 failed in pherf-agent-0:exit-' "$T_STDERR")"
+  t_fleet_reset "$T_TC/deploy"
+  rm -rf "$T_A6_STATE/opt-pherf" "$T_A6_STATE/trace-run" "$T_TC/untier"
+  t_tc_reset
+}
+
+# The fleet cases run after the cases of the other tracing parts, because they use the fixtures of
+# the trace collector.
+## @description  Executes the fleet part of the tracing test groups.
+## @return       Records test assertions. Exit 0.
+t_group_trace_fleet() {
+  t_group_trace_fleet_wrapper
+  t_group_trace_fleet_render
+  t_group_trace_fleet_collect
+}
+
+# The tracing groups use the fixtures of the image and generator groups, so they run after those
+# groups. Each part is also a group, so a focus run can name one part.
+## @description  Executes the tracing test groups: the switches, the build, the image, Compose, the
+##               collector, the clean skip, the external store and Kubernetes.
+## @return       Records test assertions. Exit 0.
+t_group_trace() {
+  t_group_trace_switch
+  t_group_trace_build
+  t_group_trace_image
+  t_group_trace_compose
+  t_group_trace_collect
+  t_group_trace_skip
+  t_group_trace_store
+  t_group_trace_k8s
+  t_group_trace_fleet
+}
+
+# ---------------------------------------------------------------------------
 # Command-line option parsing and test suite execution
 # ---------------------------------------------------------------------------
 
@@ -20119,6 +24344,7 @@ t_group_k7_multinode
 t_group_sizing_record
 t_group_host_sizing
 t_group_resources
+t_group_trace
 t_group_tree
 
 t_daemons_stop

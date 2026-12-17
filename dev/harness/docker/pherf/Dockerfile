@@ -22,6 +22,8 @@
 #   the root      Every file from this directory, including this file, healthcheck.sh, and the
 #                 standalone compose.yaml.
 #   dist/         The HBase release archive verified against its declared pin by fetch-dist.sh.
+#                 Under PX_TRACE=1 it also holds the trace tarball, which gives the optional trace
+#                 layer of the image.
 #   phoenix/      The client, Pherf, and distributed JARs from the local Phoenix build, together
 #                 with the bson JAR required by the client.
 #   module/       The bin/ and conf/ directories of phoenix-pherf-distributed, providing the
@@ -48,6 +50,8 @@ ARG PX_STAGED_PHOENIX_CLIENT
 ARG PX_STAGED_PHOENIX_PHERF
 ARG PX_STAGED_PHOENIX_BSON
 ARG PX_STAGED_PHOENIX_DISTRIBUTED
+# The trace tarball is optional. An empty value gives an image without the trace layer.
+ARG PX_STAGED_TRACE=
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -64,7 +68,7 @@ RUN set -eu; \
       PX_STAGED_PHOENIX_BSON PX_STAGED_PHOENIX_DISTRIBUTED; do \
       if [ -z "${!name:-}" ]; then echo "the build argument $name is required" >&2; exit 1; fi; \
     done; \
-    mkdir -p /stage/hbase /out/lib; \
+    mkdir -p /stage/hbase /out/lib /out/px-tools; \
     tar -xzf "/stage/$PX_STAGED_HBASE" -C /stage/hbase --strip-components=1 --wildcards \
       '*/lib/client-facing-thirdparty/*' '*/lib/jdk11/*' '*/lib/commons-codec-*.jar'; \
     shopt -s nullglob; \
@@ -78,7 +82,18 @@ RUN set -eu; \
       PX_STAGED_PHOENIX_DISTRIBUTED; do \
       test -s "/stage/${!name}" || { echo "the staged ${!name} is empty" >&2; exit 1; }; \
       cp "/stage/${!name}" /out/lib/; \
-    done
+    done; \
+    if [ -n "$PX_STAGED_TRACE" ]; then \
+      trace=/out/px-tools/trace; \
+      mkdir -p "$trace"; \
+      tar -xzf "/stage/$PX_STAGED_TRACE" -C "$trace" --strip-components=3; \
+      for link in opentelemetry-javaagent phoenix-tracing-sampler; do \
+        set -- "$trace/$link"-[0-9]*.jar; \
+        if [ "$#" != 1 ] || [ ! -s "$1" ]; then \
+          echo "the trace layer holds no single $link jar" >&2; exit 1; fi; \
+        ln -s "${1##*/}" "$trace/$link.jar"; \
+      done; \
+    fi
 
 FROM ${PX_IMAGE_BASE_JRE17}@sha256:${PX_IMAGE_BASE_JRE17_SHA256} AS runtime
 
@@ -140,14 +155,15 @@ RUN set -eu; \
 # conf/ first on the classpath, allowing a deployment to mount configuration files such as
 # hbase-site.xml into conf/ where the agent and its child Pherf processes will read them.
 COPY --from=unpack /out/lib/ /opt/pherf/lib/
+COPY --from=unpack /out/px-tools/ /opt/px-tools/
 COPY module/bin/ /opt/pherf/bin/
 COPY module/conf/ /opt/pherf/conf/
-COPY healthcheck.sh /opt/pherf/
+COPY healthcheck.sh px-trace-agent-conf /opt/pherf/
 
 # Because a named volume inherits the ownership of its mount point from the image on first use,
 # pre-create the run directory here and assign ownership to the non-root runtime user.
 RUN set -eu; \
-    chmod 0755 /opt/pherf/healthcheck.sh /opt/pherf/bin/*; \
+    chmod 0755 /opt/pherf/healthcheck.sh /opt/pherf/px-trace-agent-conf /opt/pherf/bin/*; \
     mkdir -p /var/lib/pherf/run; \
     chown -R "$PX_UID:$PX_GID" /var/lib/pherf
 
@@ -165,6 +181,8 @@ WORKDIR /var/lib/pherf
 EXPOSE 8780 8790
 
 # No HEALTHCHECK here: the deployment defines a role-specific probe that invokes healthcheck.sh
-# for each service role.
-ENTRYPOINT ["/usr/bin/tini", "--", "/opt/pherf/bin/pherf-distributed.sh"]
+# for each service role. The wrapper px-trace-agent-conf runs first. A traced agent container writes
+# its ratio file there, and any other container goes straight to the launch script.
+ENTRYPOINT ["/usr/bin/tini", "--", "/opt/pherf/px-trace-agent-conf", "start", \
+  "/opt/pherf/bin/pherf-distributed.sh"]
 CMD ["controller", "start"]

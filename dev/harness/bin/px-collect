@@ -14,13 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Front end for telemetry collectors through px-collect start, stop, and list. px-run invokes
-# start on its bundle immediately before the run verb and stop immediately after it; operators can
-# run the same two commands manually. Session collectors (profile, jfr, and jmx) live in
-# lib/collect.sh, while periodic samplers (per-container and host resource sampling, plus jHiccup
-# attached to target JVMs and paired with an idle control JVM in tooling 0) reside here and run in
-# a single background process per start invocation that stop ends with TERM. See "The collectors"
-# in docs/bundle-format.md for the output file layout.
+# Front end for telemetry collectors through px-collect start, stop, and list. px-run invokes start
+# on its bundle immediately before the run verb and stop immediately after it; operators can run the
+# same two commands manually. The session collectors (profile, jfr, jmx, and trace) are in
+# lib/collect.sh. The periodic samplers are here: the container and host resource samplers, and
+# jHiccup in the target JVMs with an idle control JVM in tooling 0. They run in one background
+# process for each start call, and stop ends that process with TERM. See "The collectors" in
+# docs/bundle-format.md for the output file layout.
 #
 # Every collection uses a bundle directory: the explicit BUNDLE operand, the active collection for
 # the cluster, or a new directory $PX_OUT/collect/<run-id> initialized with the services from the
@@ -46,6 +46,7 @@ COLLECT_SUMMARIES=(
   "host load and memory samples to metrics/host.tsv"
   "per-instance processor, memory, network and block samples to TSV"
   "the Phoenix counters of every RegionServer, through client 0, start and stop"
+  "Phoenix traces through the trace server: armed clients, drain and export at stop"
 )
 
 # Remote execution scripts for jHiccup. Each script accepts the target JDK, the output log file or
@@ -123,6 +124,7 @@ exits 1 also means that a target failed; 2 also an unknown collector or one that
 + record or no cluster.
 example px-collect start --collect profile,jfr,jmx --targets regionserver
 example px-collect start --collect host,container -e PX_COLLECT_INTERVAL_S=2
+example px-collect start --collect trace -e PX_TRACE_RATIO=0.05
 example px-collect stop
 sub start [BUNDLE]
 shared --cluster --class --backend
@@ -618,12 +620,13 @@ collect_samplers_stop() {
   done
 }
 
-## @description  Emits the target list recorded in the started row for a collector (name), printing
-##               - for host and jmx (which lack target instances) or COLLECT_TARGETS otherwise.
+# host, jmx and trace have no target instances, so their target list is -.
+## @description  Emits the target list recorded in the started row for a collector (name): - or
+##               COLLECT_TARGETS.
 ## @return       Writes the target field to standard output and exits with code 0.
 collect_targets_of() {
   case "$1" in
-  host | jmx) printf -- '-\n' ;;
+  host | jmx | trace) printf -- '-\n' ;;
   *) printf '%s\n' "$COLLECT_TARGETS" ;;
   esac
 }
@@ -755,10 +758,11 @@ collect_new() {
 # Subcommand handlers for start, stop, and list
 # ---------------------------------------------------------------------------
 
-# Launches collectors in the same sequence as px-run (profile, jfr, the periodic samplers, and then
-# jmx) so that the counter snapshots cover the workload run. Validating and binding the cluster
-# scope before creating any output directory ensures that a failed lookup against an absent cluster
-# never leaves an empty collection directory behind.
+# Launches collectors in the same sequence as px-run: trace first, then profile, jfr, the periodic
+# samplers, and jmx last. Thus the counter snapshots bracket the workload run tightly, and the trace
+# window covers every other collector. The function validates and binds the cluster scope before it
+# makes an output directory. Thus a failed lookup of an absent cluster leaves no empty collection
+# directory.
 ## @description  Starts the collectors listed in PX_COLLECTORS within an explicit bundle, the
 ##               active collection, or a new collection, and prints the collection directory.
 ## @return       Exits 0, 1 when a target fails to start, 2 on usage errors, or 6 as documented.
@@ -770,6 +774,7 @@ collect_start() {
   :) px_die "$PX_EXIT_USAGE" "name the collectors with --collect: PX_COLLECTORS is unset" ;;
   :*) px_die "$PX_EXIT_USAGE" "name the collectors with --collect: none starts no collector" ;;
   esac
+  ! collect_in trace "$names" || px_trace_run_check
   # Resolving the cluster scope first loads the run class from the cluster record, ensuring that a
   # missing cluster is reported before a missing class. Because every emitted sample row carries the
   # run class, collecting without one would produce rows that downstream readers cannot classify.
@@ -812,10 +817,14 @@ collect_start() {
   collect_record_add "$dir"
   CK_TARGETS=$COLLECT_TARGETS
   CK_DURATION=$COLLECT_DURATION
+  if collect_in trace "$names"; then
+    collect_started trace -
+    ck_start trace "$names" || failed=1
+  fi
   for name in $names; do
     if collect_in "$name" "$PB_SAMPLERS"; then
       samplers+=("$name")
-    elif [ "$name" != jmx ]; then
+    elif [ "$name" != jmx ] && [ "$name" != trace ]; then
       collect_started "$name" -
       ck_start "$name" || failed=1
     fi
@@ -831,13 +840,14 @@ collect_start() {
   return "$failed"
 }
 
-# Stops collectors in the reverse order of start: jmx first, followed by the periodic samplers
-# (which share a single background process per start invocation), and finally jfr and profile so
-# that the JVM PID lookup performed by profile and jfr never matches the hiccup control JVM. Each
-# session collector stops with the targets and duration bound recorded in its started row, so stop
-# requires no collector options. A collection with no live collectors is not an error and is left
-# untouched, allowing the exit hooks of px-run and px-cluster down to invoke stop twice while
-# leaving a completed bundle unchanged.
+# Stops collectors in the reverse order of start. jmx stops first, then the periodic samplers,
+# which share one background process per start call. jfr and profile stop next, so their JVM PID
+# lookup never matches the hiccup control JVM. trace stops last. Its drain and its export load the
+# trace store, so this order keeps that load out of the counters, the samples and the profiles.
+# Each session collector stops with the targets and the duration bound of its started row, so stop
+# needs no collector options. A collection with no live collectors is not an error, and stop leaves
+# it as it is. Thus the exit hooks of px-run and px-cluster down can call stop twice, and a
+# completed bundle does not change.
 ## @description  Stops all live collectors in a bundle or the active collection, then prints their
 ##               collector index rows followed by the summary result row.
 ## @return       Exits 0, 1 when a target fails, or 6 when no collection is active.
@@ -871,7 +881,7 @@ collect_stop() {
   fi
   ck_bind "$dir"
   case " $names " in
-  *" profile "* | *" jfr "* | *" jmx "*) ck_scope ;;
+  *" profile "* | *" jfr "* | *" jmx "* | *" trace "*) ck_scope ;;
   esac
   ! collect_in jmx "$names" || collect_session_stop jmx
   for name in $names; do
@@ -881,6 +891,7 @@ collect_stop() {
   for name in jfr profile; do
     ! collect_in "$name" "$names" || collect_session_stop "$name"
   done
+  ! collect_in trace "$names" || collect_session_stop trace
   collect_any_live "$dir" || collect_record_remove "$dir"
   # Emits the collector index rows for the stopped collectors and determines their aggregate status:
   # 0 for ok, 1 when any row reports fail, or 2 when every row is a skip row or no rows exist.
@@ -897,7 +908,7 @@ collect_stop() {
   esac
 }
 
-## @description  Lists all available collectors in start order together with their summaries.
+## @description  Lists all available collectors in list order together with their summaries.
 ## @return       Writes one tab-separated row per collector to standard output and exits 0.
 collect_list() {
   local name at=0
@@ -914,6 +925,9 @@ if [ "$PX_CLI_SUB" = list ]; then
 fi
 px_config_load -- ${PX_CLI_FILES[@]+"${PX_CLI_FILES[@]}"}
 COLLECT_VERB="$(px_int_setting PX_TIMEOUT_VERB 300 1)" || exit "$?"
+# The trace collector in lib/collect.sh sets its export deadline from this verb bound.
+# shellcheck disable=SC2034
+CK_VERB=$COLLECT_VERB
 # Bounds any wait on the background sampler process to half of the verb timeout so that a fallback
 # kill and the writing of closing rows complete within the single-step timeout budget that a caller
 # allocates to start or stop.

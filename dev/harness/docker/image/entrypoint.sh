@@ -39,6 +39,9 @@
 #   - Long-lived roles (client and tooling) render the client configuration, write the ready
 #     marker, and wait for the stop signal so that drivers and collectors can execute inside them
 #     through the substrate contract.
+#   - The trace server role (traceserver) runs the trace server of a traced deployment. It is a
+#     tool of the harness and not a part of the cluster under test. It starts only after its trace
+#     store check passes, and it runs java directly with the classpath of bin/traceserver.py.
 #   - The one-shot role (setup) formats the NameNode metadata directory when no previous format
 #     has completed, and then executes the bootstrap probe. The deployment mounts the NameNode
 #     volume into this role for formatting. Its healthcheck remains unready until the probe writes
@@ -53,6 +56,7 @@ IMG_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 set -euo pipefail
 
 EP_RENDER_ONLY=""
+EP_TRACE_CMD=()
 
 ## @description  Prints the command-line usage and exit code documentation.
 ## @return       Writes the usage message to standard output and returns exit code 0.
@@ -72,14 +76,22 @@ EOF
 }
 
 # Computes the derived values required by each template in the role's template set and renders all
-# templates into the target directory, applying PX_CONF_OVERLAY_DIR last when configured.
+# templates into the target directory. The overlays apply in order. For the traceserver role the
+# trace server fragment comes first, and PX_CONF_OVERLAY_DIR comes last when configured. Thus a
+# plug-in can change the tuning keys of the fragment. The name check keeps the plug-in overlay away
+# from the trace server keys that the harness owns. The trace client fragment turns on the statement
+# text for the client and tooling roles of a traced cluster, unless PX_TRACE_STATEMENT_TEXT is 0.
+# With PX_TRACE_STORE_SITE=1, the operator site files on the store mount apply last, as include
+# elements. The entry point requires the hbase-site.xml of the mount. It runs the name check on the
+# site files first, so the store check never runs on a partial configuration.
 ## @description  Renders the role configuration template set into the specified output directory.
-## @return       Returns 0 on success, 1 if a file cannot be written, or 2 if a value is missing
-##               or an unexpanded placeholder remains.
+## @return       Returns 0 on success, 1 if a file cannot be written, or 2 if a value is missing,
+##               an unexpanded placeholder remains, or an overlay names a refused key.
 ep_render() {
-  local out=$1 name
+  local out=$1 name store
   local -a templates=()
   local -a overlay=()
+  local -a includes=()
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     img_derive_for "$name" "$PX_ROLE" "$PX_INSTANCE_INDEX" || return "$IMG_EXIT_USAGE"
@@ -87,10 +99,40 @@ ep_render() {
   done <<EOF
 $(img_role_templates "$PX_ROLE")
 EOF
-  if [ -n "${PX_CONF_OVERLAY_DIR:-}" ]; then
-    overlay=(--overlay "$PX_CONF_OVERLAY_DIR")
+  if [ "$PX_ROLE" = traceserver ]; then
+    overlay=(--overlay "$IMG_HOME/conf/traceserver")
+    if [ -n "${PX_CONF_OVERLAY_DIR:-}" ]; then
+      img_trace_names "$PX_CONF_OVERLAY_DIR"/*.xml.tmpl || return "$IMG_EXIT_USAGE"
+    fi
+    case "${PX_TRACE_STORE_SITE:-0}" in
+    0) ;;
+    1)
+      store="$(img_trace_store_dir)"
+      if [ ! -f "$store/hbase-site.xml" ]; then
+        img_error "PX_TRACE_STORE_SITE=1, and the store mount $store holds no hbase-site.xml"
+        return "$IMG_EXIT_USAGE"
+      fi
+      img_trace_store_names "$store/hbase-site.xml" "$store/core-site.xml" ||
+        return "$IMG_EXIT_USAGE"
+      includes=(--include "$store/hbase-site.xml")
+      if [ -f "$store/core-site.xml" ]; then
+        includes+=(--include "$store/core-site.xml")
+      fi
+      ;;
+    *)
+      img_error "PX_TRACE_STORE_SITE=$PX_TRACE_STORE_SITE is not 0 or 1"
+      return "$IMG_EXIT_USAGE"
+      ;;
+    esac
   fi
-  "$IMG_HOME/render.sh" -o "$out" ${overlay[@]+"${overlay[@]}"} "${templates[@]}"
+  case "$PX_ROLE:${PX_TRACE:-0}:${PX_TRACE_STATEMENT_TEXT:-0}" in
+  client:1:1 | tooling:1:1) overlay=(--overlay "$IMG_HOME/conf/trace-client") ;;
+  esac
+  if [ -n "${PX_CONF_OVERLAY_DIR:-}" ]; then
+    overlay+=(--overlay "$PX_CONF_OVERLAY_DIR")
+  fi
+  "$IMG_HOME/render.sh" -o "$out" ${overlay[@]+"${overlay[@]}"} ${includes[@]+"${includes[@]}"} \
+    "${templates[@]}"
 }
 
 # Writes each JVM flag to jvm.opts in the target directory, one option per line, so that drivers
@@ -149,6 +191,106 @@ ep_env_hbase() {
   export HBASE_MANAGES_ZK=false
   export HBASE_OPTS="$1 -Dlog4j2.configurationFile=file:$PX_CONF_DIR/log4j2.properties"
   unset HBASE_HEAPSIZE HBASE_OFFHEAPSIZE
+  ep_env_trace_agent
+}
+
+# The HBase Master and the RegionServers of a traced deployment load the OpenTelemetry agent
+# through bin/hbase. The image library exports the agent settings and records them in the log
+# directory, and every other role gets no setting.
+## @description  Applies the agent settings of an HBase server before the daemon starts.
+## @return       Returns 0, or exits the process with 1 when the settings file cannot be written
+##               or with 2 when the port map holds no ingest port of the trace server.
+ep_env_trace_agent() {
+  local status=0
+  img_trace_agent_apply "$PX_ROLE" "$PX_INSTANCE_INDEX" "$PX_LOG_DIR" || status=$?
+  [ "$status" = 0 ] || img_die "$status" "$PX_ROLE $PX_INSTANCE_INDEX cannot apply the trace agent"
+}
+
+# Sets EP_TRACE_JAR to the first jar in a directory that matches a pattern (directory, pattern).
+# bin/traceserver.py selects each single jar of its classpath in the same way.
+## @description  Finds the first jar that matches a file name pattern in a directory.
+## @return       Sets EP_TRACE_JAR and returns 0 on a match, or clears it and returns 1.
+ep_trace_jar() {
+  local jar
+  EP_TRACE_JAR=""
+  for jar in "$1"/$2; do
+    if [ -f "$jar" ]; then
+      EP_TRACE_JAR=$jar
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Builds the trace server classpath with the artifacts of bin/traceserver.py in the same order. The
+# configuration directory of the role takes the place of the HBase and Hadoop configuration
+# directories. The logging and OpenTelemetry jars come from the HBase release of the image, as for
+# every other client role.
+## @description  Writes the classpath of the trace server to stdout.
+## @return       Returns 0, or exits the process with 1 when the trace server jar or the embedded
+##               Phoenix client jar is missing, or with 2 when PX_TOOLS_DIR is unset.
+ep_trace_classpath() {
+  local lib="$PX_HBASE_HOME/lib/client-facing-thirdparty" client="$PX_PHOENIX_HOME/client"
+  local cp="$PX_CONF_DIR" jar pattern
+  [ -n "${PX_TOOLS_DIR:-}" ] ||
+    img_die "$IMG_EXIT_USAGE" "PX_TOOLS_DIR is unset: the image defines it"
+  jar="$PX_TOOLS_DIR/trace/phoenix-trace-server.jar"
+  [ -f "$jar" ] || img_die "$IMG_EXIT_FAIL" "$jar is missing: the image has no trace layer"
+  cp="$cp:$jar"
+  for pattern in 'log4j-slf4j*.jar' 'log4j-core*.jar' 'log4j-api*.jar' 'log4j-1.2-api*.jar' \
+    'jul-to-slf4j*.jar' 'jcl-over-slf4j*.jar'; do
+    if ep_trace_jar "$lib" "$pattern"; then
+      cp="$cp:$EP_TRACE_JAR"
+    fi
+  done
+  for jar in "$lib"/opentelemetry-*.jar; do
+    if [ -f "$jar" ]; then
+      cp="$cp:$jar"
+    fi
+  done
+  if ep_trace_jar "$client" 'bson-*.jar'; then
+    cp="$cp:$EP_TRACE_JAR"
+  fi
+  ep_trace_jar "$client" 'phoenix-client-embedded-hbase-*[!s].jar' ||
+    img_die "$IMG_EXIT_FAIL" "$client has no phoenix-client-embedded jar"
+  printf '%s\n' "$cp:$EP_TRACE_JAR"
+}
+
+# Builds the trace server command in EP_TRACE_CMD (subcommand, arguments...). jvm.opts takes the
+# place of PHOENIX_TRACESERVER_OPTS, and the launcher adds only the two module exports of
+# bin/phoenix_utils.py that the harness set lacks. The two otel flags follow every harness option,
+# so the trace server never traces itself. No command gets --jdbc-url, because the trace server
+# reads its store URL from the configuration, and a URL never appears on a command line. The store
+# flags come before the serve flag. Each flag holds a fixed path on the store mount and no secret,
+# and it is present only when its file exists.
+## @description  Sets EP_TRACE_CMD to the java command of a trace server subcommand.
+## @return       Returns 0, or exits the process with 1 when a jar or jvm.opts is missing.
+ep_trace_cmd() {
+  local sub=$1 opt cp store
+  shift
+  store="$(img_trace_store_dir)"
+  [ -f "$PX_CONF_DIR/jvm.opts" ] || img_die "$IMG_EXIT_FAIL" "$PX_CONF_DIR/jvm.opts is missing"
+  cp="$(ep_trace_classpath)" || exit "$?"
+  EP_TRACE_CMD=("$JAVA_HOME/bin/java")
+  while IFS= read -r opt; do
+    if [ -n "$opt" ]; then
+      EP_TRACE_CMD+=("$opt")
+    fi
+  done <"$PX_CONF_DIR/jvm.opts"
+  EP_TRACE_CMD+=(--add-exports=java.base/sun.net.dns=ALL-UNNAMED
+    --add-exports=java.base/sun.net.util=ALL-UNNAMED -cp "$cp" -Dproc_phoenixtraceserver
+    "-Dlog4j2.configurationFile=file:$PX_CONF_DIR/log4j2.properties")
+  if [ -f "$store/krb5.conf" ]; then
+    EP_TRACE_CMD+=("-Djava.security.krb5.conf=$store/krb5.conf")
+  fi
+  if [ -f "$store/jaas.conf" ]; then
+    EP_TRACE_CMD+=("-Djava.security.auth.login.config=$store/jaas.conf")
+  fi
+  if [ "$sub" = serve ]; then
+    EP_TRACE_CMD+=(-Dlog4j2.shutdownHookEnabled=false)
+  fi
+  EP_TRACE_CMD+=(-Dotel.javaagent.enabled=false -Dotel.sdk.disabled=true
+    org.apache.phoenix.traceserver.TraceServerMain "$sub" "$@")
 }
 
 ## @description  Creates the readiness marker file checked by health probes for server-less roles.
@@ -196,6 +338,20 @@ ep_gate() {
   hbase-master | regionserver) subjects="zookeeper hdfs" ;;
   jobhistory) subjects="hdfs" ;;
   nodemanager) subjects="resourcemanager" ;;
+  # The trace store check runs the idempotent init command of the trace server, because serve
+  # fails closed on a store without the trace tables. The default store is the cluster under test,
+  # so the trace server also waits for its HBase Master.
+  traceserver)
+    case "${PX_TRACE_STORE:-cluster}" in
+    cluster) subjects="hbase-master trace-store" ;;
+    external) subjects="trace-store" ;;
+    *) img_die "$IMG_EXIT_USAGE" "PX_TRACE_STORE=$PX_TRACE_STORE is not cluster or external" ;;
+    esac
+    ep_trace_cmd init --retention-days 1
+    # The trace store check of the image library runs this command.
+    # shellcheck disable=SC2034
+    IMG_TRACE_CHECK=("${EP_TRACE_CMD[@]}")
+    ;;
   esac
   [ -n "$subjects" ] || return 0
   deadline="$(img_deadline)" || exit "$IMG_EXIT_USAGE"
@@ -243,6 +399,12 @@ ep_launch() {
   jobhistory) set -- "$bin/mapred" historyserver ;;
   hbase-master) env=hbase && set -- "$PX_HBASE_HOME/bin/hbase" master start ;;
   regionserver) env=hbase && set -- "$PX_HBASE_HOME/bin/hbase" regionserver start ;;
+  # The trace store check passed, so the launcher replaces itself with the serve command.
+  traceserver)
+    ep_trace_cmd serve
+    img_info "the trace server starts"
+    exec "${EP_TRACE_CMD[@]}"
+    ;;
   esac
   ep_need "$1"
   "ep_env_$env" "$opts"

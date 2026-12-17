@@ -237,6 +237,9 @@ PXK_NAMESPACE=""
 PXK_CLUSTER=""
 PXK_DEPLOY_DIR=""
 PXK_STARTED=""
+# On k3d the harness renders the store Secret under this fixed name. The manifest generator gives
+# the Secret volume of the trace server pod the same name.
+PXK_TRACE_STORE_SECRET=px-trace-store
 
 # The scope identifier alone encodes both the target context and the namespace.
 ## @description  Parses SCOPE and loads the corresponding PXK_* target and state variables.
@@ -731,6 +734,57 @@ px_k8s_preflight_mesh() {
  serves context $PXK_CONTEXT"
 }
 
+# The generator library holds the one store directory check. A subshell keeps the generator
+# functions out of the backend.
+## @description  Runs the store directory check of the render on PX_TRACE_STORE_CONF.
+## @return       Exits with 0 when the directory passes, or 2 at the first failed check.
+px_k8s_trace_store_dir() {
+  (
+    # ShellCheck checks the generator library through the generators that source it, so this
+    # subshell does not follow it.
+    # shellcheck source=/dev/null
+    . "$PX_HOME/lib/deploy.sh" && pxg_trace_store_dir
+  )
+}
+
+# Only a traced render with the site flag mounts a store Secret. On k3d the harness renders the
+# Secret, so the check repeats the store directory check of the render. On another cluster the
+# operator imports the Secret, and the check finds it by name and never reads its data. The backend
+# preflight gets the deployment directory under check from PX_DEPLOYMENT_DIR.
+## @description  Checks the source of the store Secret of the deployment under check.
+## @return       Writes at most one check row to stdout. Exits with 0, 3 when the check row fails,
+##               or 2 when the store directory check refuses the render.
+px_k8s_preflight_trace_store() {
+  local found label
+  px_k8s_trace_site "${PX_DEPLOYMENT_DIR:-}" || return 0
+  if px_k8s_k3d_record; then
+    label="$(px_setting_label PX_TRACE_STORE_CONF)"
+    if [ -z "${PX_TRACE_STORE_CONF:-}" ]; then
+      px_error "the render mounts the store Secret, and $label is unset: on a px-k3d cluster" \
+        "the harness makes the Secret from the store directory of the render"
+      return "$SB_EXIT_USAGE"
+    fi
+    px_k8s_trace_store_dir || return "$SB_EXIT_USAGE"
+    px_tsv_row trace_store ok "$label passes the store directory checks"
+    return 0
+  fi
+  label="$(px_setting_label PX_K8S_TRACE_SECRET)"
+  if [ -z "${PX_K8S_TRACE_SECRET:-}" ]; then
+    px_tsv_row trace_secret fail "the render mounts a store Secret, and $label names none"
+    return "$SB_EXIT_ANOMALY"
+  fi
+  # Query only the secret name so that the harness never reads secret payload data.
+  found="$(px_k8s_call 30 get secret "$PX_K8S_TRACE_SECRET" --ignore-not-found -o name \
+    2>/dev/null)" || found=""
+  if [ -n "$found" ]; then
+    px_tsv_row trace_secret ok "the store Secret of $label is in $PXK_NAMESPACE"
+  else
+    px_tsv_row trace_secret fail "no store Secret of $label in $PXK_NAMESPACE: import it\
+ from the store directory, as docs/backends.md shows"
+    return "$SB_EXIT_ANOMALY"
+  fi
+}
+
 # Executes the target portion of preflight validation: the kubectl binary and its version, API
 # server reachability and version, caller permissions, target deployment state, the configured
 # StorageClass, the image pull secret, the Istio sidecar injector required by PX_K8S_MESH=1, the
@@ -822,6 +876,13 @@ sb_preflight() {
       failed=1
     fi
   fi
+  status=0
+  px_k8s_preflight_trace_store || status=$?
+  case "$status" in
+  0) ;;
+  "$SB_EXIT_ANOMALY") failed=1 ;;
+  *) return "$status" ;;
+  esac
   [ "${PX_K8S_MESH:-0}" = 0 ] || px_k8s_preflight_mesh || failed=1
   [ -z "${PX_K8S_NODE_SELECTOR:-}" ] || select=(-l "$PX_K8S_NODE_SELECTOR")
   nodes='jsonpath={range .items[*]}{.status.allocatable.memory}|'
@@ -996,15 +1057,22 @@ sb_scope_exists() {
 }
 
 # Deletes the scope's ConfigMaps and Services when the namespace was not created by the harness or
-# has no recorded owner, leaving the namespace itself intact.
-## @description  Removes harness-owned ConfigMaps and Services from a retained scope namespace.
+# has no recorded owner, leaving the namespace itself intact. On k3d a traced render with the site
+# flag also has the store Secret, which the harness labels. The label delete removes it, and a
+# Secret that the operator imported has no label, so it stays. On another cluster the harness
+# deletes no Secret.
+## @description  Removes the ConfigMaps and Services of the harness, and the store Secret of k3d,
+##               from a retained scope namespace.
 ## @return       Exits with 0 when no matching objects remain, or 1 otherwise.
 px_k8s_delete_owned() {
-  local timeout=${1:-} selector left
+  local timeout=${1:-} selector left kinds=configmaps,services
   selector="$(px_k8s_selector)"
-  px_k8s_call "$timeout" delete configmaps,services -l "$selector" --ignore-not-found \
+  if px_k8s_trace_site "$PXK_DEPLOY_DIR" && px_k8s_k3d_record; then
+    kinds="$kinds,secrets"
+  fi
+  px_k8s_call "$timeout" delete "$kinds" -l "$selector" --ignore-not-found \
     --wait=true "--timeout=${timeout}s" >&2 || return "$SB_EXIT_FAIL"
-  left="$(px_k8s_call 60 get configmaps,services -l "$selector" -o name)" ||
+  left="$(px_k8s_call 60 get "$kinds" -l "$selector" -o name)" ||
     return "$SB_EXIT_FAIL"
   if [ -n "$left" ]; then
     px_error "objects of $PXK_SCOPE remain: $(px_tsv_clean "$left")"
@@ -1270,23 +1338,115 @@ EOF
 # operation validates all target files via a client-side dry run first; if any dry run fails, no
 # manifest is applied to the cluster.
 
-## @description  Validates each file via a client-side dry run and applies it (TIMEOUT_S FILE...).
-## @return       Exits with 0 on success, 1 if a dry run, apply, or kubectl call fails, or 4 on
-##               timeout expiry.
-px_k8s_apply() {
-  local timeout=$1 file status=0
-  shift
+## @description  Validates each file (FILE...) with a dry run on the client and applies none.
+## @return       Exits with 0 when the dry run accepts every file, or 1 otherwise.
+px_k8s_dry_run() {
+  local file
   for file in "$@"; do
     if ! px_k8s_call 60 apply --dry-run=client -f "$file" >&2; then
       px_error "the client dry run refused $file, so no file is applied"
       return "$SB_EXIT_FAIL"
     fi
   done
+}
+
+# The caller runs one shared dry run of every file before it applies any subset, so a bad file
+# fails before the first apply.
+## @description  Applies the files (TIMEOUT_S FILE...) in order, with no dry run of its own.
+## @return       Exits with 0 on success, 1 if an apply or kubectl call fails, or 4 on timeout
+##               expiry.
+px_k8s_apply_subset() {
+  local timeout=$1 file status=0
+  shift
   for file in "$@"; do
     px_k8s_call "$timeout" apply -f "$file" >&2 || status=$?
     sb_outcome "$status" "$timeout" "the apply of $file" "kubectl could not apply $file" ||
       return $?
   done
+}
+
+## @description  Validates each file via a client-side dry run and applies it (TIMEOUT_S FILE...).
+## @return       Exits with 0 on success, 1 if a dry run, apply, or kubectl call fails, or 4 on
+##               timeout expiry.
+px_k8s_apply() {
+  px_k8s_dry_run "${@:2}" || return $?
+  px_k8s_apply_subset "$@"
+}
+
+# The k3d path of the store Secret serves only a traced render whose operator site files configure
+# the store connection. The topology record of the rendered directory holds both facts.
+## @description  Tells whether a rendered directory (dir) is a traced render with the site flag.
+## @return       Exits with 0 for such a render, or 1 otherwise.
+px_k8s_trace_site() {
+  [ -n "${1:-}" ] && [ -f "$1/topology.env" ] || return 1
+  grep -qx 'PX_TRACE=1' "$1/topology.env" && grep -qx 'PX_TRACE_STORE_SITE=1' "$1/topology.env"
+}
+
+# A px-k3d scope record of the loaded context marks a local cluster that px-k3d created.
+## @description  Tells whether px-k3d created the cluster of the context of the loaded scope.
+## @return       Exits with 0 when the record exists, or 1 otherwise.
+px_k8s_k3d_record() {
+  local record
+  record="$(sb_record_path px-k3d scope "$PXK_CONTEXT" 2>/dev/null)" || return 1
+  [ -n "$record" ] && [ -f "$record" ]
+}
+
+# Each provision renders the store Secret from the store directory, so the Secret follows it.
+# Both modes use one generator, so a bad Secret fails the dry run before the namespace applies.
+## @description  Sends the store Secret of a rendered directory to kubectl (mode, dir, TIMEOUT_S).
+## @return       Exits 0 on success or when no Secret applies, 1 if kubectl refuses it, 2 with no
+##               store directory or a bad mode, or 4 on timeout expiry.
+px_k8s_trace_store_secret_k3d() {
+  px_k8s_trace_site "${2:-}" || return 0
+  px_k8s_k3d_record || return 0
+  local mode=${1:-} timeout=${3:-60} store=${PX_TRACE_STORE_CONF:-} label file status made
+  local -a verb=() codes=()
+  label="$(px_setting_label PX_TRACE_STORE_CONF)"
+  case "$mode" in
+  dry-run) verb=(apply --dry-run=client -f -) ;;
+  apply) verb=(apply --server-side -f -) ;;
+  *)
+    px_error "the store Secret has no mode '$mode': dry-run or apply"
+    return "$SB_EXIT_USAGE"
+    ;;
+  esac
+  if [ -z "$store" ] || [ ! -d "$store" ]; then
+    px_error "the render mounts the store Secret, and $label names no directory: on a px-k3d" \
+      "cluster the harness makes the Secret from the store directory of the render"
+    return "$SB_EXIT_USAGE"
+  fi
+  # A command group writes the document into the pipe, so no variable or file holds the data.
+  # The arguments and the debug log hold no data. A server side apply keeps no data copy.
+  # The base64 text has no line breaks, so the output of GNU and BSD tools agrees.
+  if {
+    set -o pipefail
+    printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\n' \
+      "$PXK_TRACE_STORE_SECRET" "$PXK_NAMESPACE"
+    printf '  labels:\n    %s.cluster: "%s"\ntype: Opaque\ndata:\n' "$(sb_label_prefix)" \
+      "$PXK_CLUSTER"
+    for file in "$store"/* "$store"/.[!.]* "$store"/..?*; do
+      [ -f "$file" ] && [ ! -L "$file" ] || continue
+      printf '  %s: "' "${file##*/}"
+      base64 <"$file" | tr -d '\n' || exit "$SB_EXIT_FAIL"
+      printf '"\n'
+    done
+  } | px_k8s_call "$timeout" "${verb[@]}" >&2; then
+    codes=("${PIPESTATUS[@]}")
+  else
+    codes=("${PIPESTATUS[@]}")
+  fi
+  made=${codes[0]:-1} status=${codes[1]:-1}
+  if [ "$made" != 0 ]; then
+    px_error "$label holds a file that base64 cannot read, so the store Secret is incomplete"
+    return "$SB_EXIT_FAIL"
+  fi
+  if [ "$mode" = dry-run ]; then
+    [ "$status" = 0 ] && return 0
+    px_error "the client dry run refused the store Secret, so no file is applied"
+    return "$SB_EXIT_FAIL"
+  fi
+  sb_outcome "$status" "$timeout" "the apply of the store Secret" \
+    "kubectl could not apply the store Secret"
 }
 
 ## @description  Polls until each expected rendered instance has a pod (TIMEOUT_S, ROLE...).
@@ -1325,7 +1485,7 @@ EOF
 ##               on usage or invalid directory, 3 if an instance terminated, or 4 on timeout.
 sb_provision() {
   local scope=${1:-} dir=${2:-} timeout=${3:-} cluster="" file rows line bad="" status=0 owner
-  local -a files=()
+  local -a files=() first=() rest=()
   if [ -z "$dir" ]; then
     px_error "sb_provision needs a scope and a rendered deployment directory"
     return "$SB_EXIT_USAGE"
@@ -1362,7 +1522,20 @@ sb_provision() {
   if sb_dry_run "provision $scope from $dir"; then
     return 0
   fi
-  px_k8s_apply "$timeout" "${files[@]}" || return $?
+  # One client dry run covers every manifest and the store Secret before any apply. The Secret
+  # applies after the namespace and before the pods that mount it.
+  px_k8s_dry_run "${files[@]}" || return $?
+  px_k8s_trace_store_secret_k3d dry-run "$dir" 60 || return $?
+  for file in "${files[@]}"; do
+    if [ "${file##*/}" = 00-namespace.yaml ]; then
+      first+=("$file")
+    else
+      rest+=("$file")
+    fi
+  done
+  [ "${#first[@]}" = 0 ] || px_k8s_apply_subset "$timeout" "${first[@]}" || return $?
+  px_k8s_trace_store_secret_k3d apply "$dir" "$timeout" || return $?
+  [ "${#rest[@]}" = 0 ] || px_k8s_apply_subset "$timeout" "${rest[@]}" || return $?
   px_k8s_wait_pods "$timeout" || return $?
   rows="$(sb_list "$scope")" || return "$SB_EXIT_FAIL"
   printf '%s\n' "$rows"
@@ -2362,6 +2535,7 @@ sb_endpoint() {
     return "$SB_EXIT_NO_OBJECT"
     ;;
   esac
+  sb_trace_ui_refuse "$PXK_DEPLOY_DIR" "$role" "$port" || return $?
   if ! value="$(px_k8s_port_value "$role" "$port")"; then
     px_error "the port map of the render holds no port $port for $role"
     return "$SB_EXIT_NO_OBJECT"

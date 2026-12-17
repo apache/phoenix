@@ -33,7 +33,8 @@
 #   3. Joining: Compute the overall result as the highest effective severity in the lattice defined
 #      by suites/lib/common.sh. A stream with no rows, or with only SKIP rows, yields INCONCLUSIVE.
 #   4. Output: Emit the effective verdict rows and the closing result row to stdout, and whenever a
-#      bundle was read, write the three generated report files into its report directory.
+#      bundle was read, write the three generated report files into its report directory. A bundle
+#      with a trace index also gets report/traces.tsv, and its rows go to stderr.
 #
 # Resolved bundle operands are collected in the REPORT_BUNDLES array so that the command can be
 # extended to accept multiple bundles without modifying the operand resolver or the result row.
@@ -53,6 +54,9 @@ REPORT_RUN_FIELDS="run_id class backend driver suite test result rows pass skip 
 REPORT_RUN_FIELDS="$REPORT_RUN_FIELDS fail error contamination sizing"
 REPORT_CLUSTER_FIELDS="role index image_id state_pre state_post restarts_pre restarts_post"
 REPORT_CLUSTER_FIELDS="$REPORT_CLUSTER_FIELDS change oom"
+REPORT_TRACE_FIELDS="rank trace_id duration_ms root_name services regionserver"
+# The trace list names the slowest traces of the trace index.
+REPORT_TRACE_COUNT=10
 
 REPORT_RUN=""
 REPORT_BUNDLES=()
@@ -271,6 +275,67 @@ report_cluster_text() {
     }' "$images" "$REPORT_RUN/run-record.tsv"
 }
 
+# The trace index of the trace collector holds every trace of the run window, and the span files
+# hold the slowest and the failed traces. The reader takes only the services array of a span file,
+# so a large file never goes through the JSON reader.
+## @description  Formats the contents of report/traces.tsv with the header line and one row for
+##               each of the slowest traces of traces/index.tsv.
+## @return       Writes the formatted table to stdout and exits 0.
+report_traces_text() {
+  local rank=0 id duration root file services rs
+  printf '%s\n' "$REPORT_TRACE_FIELDS" | tr ' ' '\t'
+  while IFS="$PX_TAB" read -r id duration root; do
+    [ -n "$id" ] || continue
+    rank=$((rank + 1))
+    file="$REPORT_RUN/traces/spans/$id.json"
+    services=-
+    rs=-
+    if [ -f "$file" ]; then
+      services="$(awk '{ t = t $0 }
+        END {
+          i = index(t, "\"services\"")
+          if (!i) exit
+          t = substr(t, i)
+          i = index(t, "]")
+          if (i) t = substr(t, 1, i)
+          while (match(t, /"service"[ \t]*:[ \t]*"[^"]*"/)) {
+            v = substr(t, RSTART, RLENGTH)
+            sub(/^"service"[ \t]*:[ \t]*"/, "", v)
+            sub(/"$/, "", v)
+            s = s (s == "" ? "" : ",") v
+            t = substr(t, RSTART + RLENGTH)
+          }
+          print s
+        }' "$file")"
+      rs=no
+      case ",$services," in
+      *,hbase-regionserver,*) rs=yes ;;
+      esac
+      [ -n "$services" ] || services=-
+    fi
+    px_tsv_row "$rank" "$id" "$duration" "$(px_tsv_clean "${root:--}")" \
+      "$(px_tsv_clean "$services")" "$rs"
+  done <<EOF
+$(awk -F '\t' -v OFS='\t' 'NR > 1 && $1 ~ /^[0-9a-f]+$/ && $3 ~ /^[0-9]+$/ {
+    print $1, sprintf("%.3f", $3 / 1000000), $5 }' "$REPORT_RUN/traces/index.tsv" |
+  sort -t "$PX_TAB" -k 2,2nr -k 1,1 | awk -v n="$REPORT_TRACE_COUNT" 'NR <= n')
+EOF
+}
+
+## @description  Writes report/traces.tsv for a bundle with a trace index, and prints its rows on
+##               stderr. The stdout of px-report keeps only the verdict rows and the result row.
+## @return       Exits 0.
+report_traces() {
+  [ -f "$REPORT_RUN/traces/index.tsv" ] || return 0
+  local rank id duration root services rs
+  report_traces_text | report_put traces.tsv
+  while IFS="$PX_TAB" read -r rank id duration root services rs; do
+    [ "$rank" != rank ] || continue
+    px_info "slowest trace $rank: $id, $duration ms, $root, services $services," \
+      "RegionServer spans $rs"
+  done <"$REPORT_RUN/report/traces.tsv"
+}
+
 ## @description  Emits the effective verdict rows followed by the closing result row, which records
 ##               the resolved bundle path or - when no bundle was read.
 ## @return       Writes the report rows to stdout and exits 0.
@@ -333,6 +398,7 @@ if [ -n "$REPORT_RUN" ]; then
   report_verdicts_text | report_put verdicts.tsv
   report_run_text | report_put run-summary.tsv
   report_cluster_text | report_put cluster-summary.tsv
+  report_traces
 fi
 
 report_print

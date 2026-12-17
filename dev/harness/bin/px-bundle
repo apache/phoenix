@@ -547,6 +547,39 @@ v_collectors() {
   fi
 }
 
+# No harness step copies key material or a site file password into a bundle, so any hit means a
+# leak. The row names the count and the first path, and it never holds the matched text. The name
+# match ignores case, so it covers each password property of the TLS and ZooKeeper settings.
+## @description  Scans every bundle file for the PEM marker of a private key and for a Hadoop site
+##               property whose name holds password.
+## @return       Returns exit code 0.
+v_secrets() {
+  local what pattern flags hits count
+  for what in key password; do
+    if [ "$what" = key ]; then
+      pattern='-----BEGIN [A-Z ]*PRIVATE KEY-----'
+      flags=-l
+    else
+      pattern='<name>[^<]*password[^<]*</name>'
+      flags=-il
+    fi
+    hits="$({ cd "$BUNDLE_RUN" && LC_ALL=C grep -r -a "$flags" -E -e "$pattern" . 2>/dev/null; } ||
+      true)"
+    if [ -z "$hits" ]; then
+      v_row secrets ok "no bundle file holds a $what marker"
+      continue
+    fi
+    count="$(printf '%s\n' "$hits" | awk 'END { print NR }')"
+    hits="$(printf '%s\n' "$hits" | sort | awk 'NR == 1 { sub(/^\.\//, ""); print }')"
+    if [ "$what" = key ]; then
+      v_row secrets fail "$count bundle files hold private key material, first $hits"
+    else
+      v_row secrets fail "$count bundle files hold a site property whose name holds password," \
+        "first $hits"
+    fi
+  done
+}
+
 ## @description  Executes every validation check specified in docs/bundle-format.md, section
 ##               "Validation", against the bundle.
 ## @return       Writes the check rows to stdout. Exits 0 when no check failed, or 1 otherwise.
@@ -570,6 +603,7 @@ bundle_validate() {
   v_metrics "$class"
   v_verdicts
   v_collectors
+  v_secrets
   [ "$FAILED" = 0 ] || return "$PX_EXIT_FAIL"
 }
 

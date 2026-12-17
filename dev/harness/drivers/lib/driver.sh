@@ -76,7 +76,9 @@ DV_END=""
 # Consistent with "hbase classpath", the classpath concludes with HBase's lib/jdk11 directory and
 # commons-codec JAR: JDK 11 removed JAXB, which Pherf requires to read its scenario files, and the
 # commons-csv library bundled in the Pherf JAR depends on commons-codec, which the client JARs
-# package only under a relocated package name.
+# package only under a relocated package name. When the trace collector armed the run, the file
+# trace.opts in the working directory holds the trace options. The JVM gets them after the options
+# of the client configuration. Thus only the JVMs of the armed run trace.
 DV_JAVA_SCRIPT="$(
   cat <<'SCRIPT_EOF'
 cd "$1" || exit 1
@@ -91,8 +93,10 @@ while [ "$count" -gt 0 ]; do
   shift
   count=$((count - 1))
 done
+trace=""
+[ ! -f trace.opts ] || trace=$(cat trace.opts)
 printf '%s\n' "$$" >java.pid
-exec "$PX_JDK_ROOT/$PX_JDK/bin/java" $(cat "$PX_CONF_DIR/jvm.opts") "${opts[@]}" \
+exec "$PX_JDK_ROOT/$PX_JDK/bin/java" $(cat "$PX_CONF_DIR/jvm.opts") $trace "${opts[@]}" \
   -cp "$prefix$PX_CONF_DIR:$PX_PHOENIX_HOME/client/*:$PX_HBASE_HOME/lib/$jars:$codec" "$@"
 SCRIPT_EOF
 )"

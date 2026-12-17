@@ -726,13 +726,16 @@ px_compose_port_free() {
 
 # Execute the backend-specific portion of host preflight validation: container runtime binary,
 # daemon responsiveness, client authorization, engine and Compose version floors, engine memory and
-# processor count, and loopback port availability from the generated port map.
+# processor count, and loopback port availability from the generated port map. The port probe
+# covers only the ports that the deployment publishes. Under PX_TRACE_UI=0 the UI port of the trace
+# server stays inside its container. Thus a busy host port of that number does not stop the start.
 ## @description  Run engine preflight checks: runtime, versions, memory, processors, and free ports.
 ## @param        scope_id: the scope ID whose generated port map is inspected for port availability
 ## @return       Write check TSV rows to stdout and exit 0 when no check fails, exit 3 when any
 ##               check fails, or exit 2 on invalid usage or a port-map line rejected by the loader.
 sb_preflight() {
   local scope=${1:-} failed=0 server compose memory cpus busy="" names name port status=0
+  local dir ui=""
   px_compose_ports_load "$scope" || return $?
   if px_compose_resolve_engine; then
     px_tsv_row engine_binary ok "$_PXC_ENGINE"
@@ -805,8 +808,12 @@ sb_preflight() {
     px_tsv_row port_availability warn \
       "no generated port map is loaded, px-cluster render writes it"
   else
+    # The topology record of the deployment holds the UI switch of a traced render.
+    dir=${PX_COMPOSE_DEPLOY_DIR:-${PX_DEPLOYMENT_DIR:-}}
+    [ -z "$dir" ] || ui="$(sed -n 's/^PX_TRACE_UI=//p' "$dir/topology.env" 2>/dev/null)"
     while IFS= read -r name; do
       [ -n "$name" ] || continue
+      [ "$name $ui" != "PX_PORT_TRACESERVER_HTTP 0" ] || continue
       port="${!name:-}"
       px_compose_port_free "$port" || busy="$busy $port"
     done <<EOF
@@ -2100,6 +2107,7 @@ sb_endpoint() {
   fi
   px_compose_instance "$scope" "$role" "$index" || return $?
   px_compose_ports_load "$scope" || return $?
+  sb_trace_ui_refuse "$PX_COMPOSE_DEPLOY_DIR" "$role" "$port" || return $?
   if ! value="$(px_compose_port_value "$role" "$port" "$index")"; then
     if [ -z "$(px_compose_port_names)" ]; then
       px_error "no generated port map is loaded, so there is no port for" \

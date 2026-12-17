@@ -474,6 +474,83 @@ pc_render_record() {
   fi
 }
 
+# A PX_TRACE=1 render is untraced when the image has no staged trace agent. That skip is not an
+# error, so px-cluster infers it from the render and makes it visible. The warning goes to stderr,
+# and the reason code goes into render.env and the cluster record as PX_TRACE_SKIP. The preflight
+# reads that pair and writes its trace row.
+## @description  Tells whether PX_TRACE=1 applies and a deployment (dir) is untraced.
+## @return       Exits 0 for a skip, or 1 otherwise.
+pc_trace_untraced() {
+  [ "${PX_TRACE:-0}" = 1 ] && [ "$(pb_env_value PX_TRACE "$1/topology.env")" != 1 ]
+}
+
+## @description  Warns about a skipped PX_TRACE=1 for a deployment (dir), with a known reason code
+##               (code) or the code from the staging record.
+## @return       Writes the reason code to stdout, or nothing when no skip occurs. Exits 0.
+pc_trace_skip() {
+  local code=${2:-}
+  pc_trace_untraced "$1" || return 0
+  [ -n "$code" ] || code="$(px_trace_skip_code "${PX_IMAGE_TAG:-}")"
+  px_warn "PX_TRACE=1 skipped: $(px_trace_skip_text "$code"), so cluster $PX_CLUSTER_ID is" \
+    "untraced"
+  printf '%s\n' "$code"
+}
+
+# The record keeps PX_TRACE=1 also when it comes from a stage that the record omits, so a scale
+# knows the request of the bring-up.
+## @description  Writes render.env for a fresh render (dir), with the skip pair of PX_TRACE=1 when
+##               the render is untraced.
+## @return       Exits with 0, or exits with 1 if render.env cannot be written.
+pc_render_save() {
+  local code
+  code="$(pc_trace_skip "$1")"
+  if [ -n "$code" ]; then
+    pc_render_record "$1" PX_TRACE=1 "PX_TRACE_SKIP=$code"
+  elif [ "${PX_TRACE:-0}" = 1 ]; then
+    pc_render_record "$1" PX_TRACE=1
+  else
+    pc_render_record "$1"
+  fi
+}
+
+# A deployment directory from the command line can have a render.env without the skip pair, or
+# none at all. The skip pair then goes into that file before the preflight reads it. A pair that
+# render.env already holds comes from the render, so it stays. An untraced render of an image with
+# a staged trace agent is not a skip, because only a new render gives the traced cluster. The
+# exception is a cluster whose Pherf image lacks the same agent, because no render can trace it.
+## @description  Records the skip pair of PX_TRACE=1 in render.env of an untraced deployment (dir).
+## @return       Exits with 0, exits with 1 if render.env cannot be written, or exits with 2 for an
+##               untraced render of an image with a trace agent.
+pc_render_skip() {
+  local file="$1/render.env" kept="" agent code name status
+  pc_trace_untraced "$1" || return 0
+  [ ! -f "$file" ] || kept="$(px_config_peek "$file" PX_TRACE_SKIP)"
+  if [ -z "$kept" ]; then
+    agent="$(px_image_stage_value "${PX_IMAGE_TAG:-}" trace_agent)"
+    case "$agent" in
+    '' | none) ;;
+    *)
+      [ "$(px_trace_skip_code "${PX_IMAGE_TAG:-}")" = pherf-image ] ||
+        px_die "$PX_EXIT_USAGE" "the deployment $1 was rendered without PX_TRACE=1, and the" \
+          "image ${PX_IMAGE_TAG:-} has the staged trace agent $agent: render it again with" \
+          "PX_TRACE=1, or bring it up with PX_TRACE=0"
+      ;;
+    esac
+  fi
+  code="$(pc_trace_skip "$1" "$kept")"
+  [ -z "$kept" ] || return 0
+  ! px_is_dry_run || return 0
+  if [ ! -f "$file" ]; then
+    pc_render_record "$1" PX_TRACE=1 "PX_TRACE_SKIP=$code"
+    return 0
+  fi
+  for name in PX_TRACE=1 "PX_TRACE_SKIP=$code"; do
+    status=0
+    pc_record_set "$file" "${name%%=*}" "${name#*=}" || status=$?
+    [ "$status" = 0 ] || px_die "$PX_EXIT_FAIL" "cannot write $file"
+  done
+}
+
 ## @description  Deletes the cluster record file, logging an INFO line prefixed with the supplied
 ##               message (message) or a DEBUG line when no message is provided.
 ## @return       Exits with 0.
@@ -947,7 +1024,7 @@ pc_up_plan() {
 ## @description  Provisions a cluster from a rendered deployment directory and waits for readiness.
 ## @return       Exits 0, 1 fail, 2 usage, 3 conflict/preflight/exit, 4 timeout, 6 no image.
 pc_up() {
-  local dir timeout ready scope rows status=0
+  local dir timeout ready scope rows rendered="" status=0
   dir=${1:-${PX_DEPLOYMENT_DIR:-}}
   if [ -z "$dir" ] && [ -z "${PX_RUN_CLASS:-}" ]; then
     px_die "$PX_EXIT_USAGE" "name a rendered deployment directory, set PX_DEPLOYMENT_DIR, or" \
@@ -971,9 +1048,12 @@ pc_up() {
     PC_PLAN_DIR="$(px_run_dir plan)" || exit $?
     dir="$(pc_render -e PX_DRY_RUN=0 --out "$PC_PLAN_DIR")" ||
       px_die "$?" "the render of the $PX_RUN_CLASS deployment failed"
+    pc_render_save "$dir"
+    rendered=1
   elif [ -z "$dir" ]; then
     dir="$(pc_render)" || exit $?
-    pc_render_record "$dir"
+    pc_render_save "$dir"
+    rendered=1
   fi
   [ -d "$dir" ] || px_die "$PX_EXIT_USAGE" "no such deployment directory: $dir"
   dir="$(px_realpath "$dir")" ||
@@ -981,6 +1061,7 @@ pc_up() {
   # The configuration loader only reads the port map from PX_DEPLOYMENT_DIR automatically; when a
   # deployment directory is supplied as a positional argument, load its port map explicitly here.
   px_config_load_ports "$dir"
+  [ -n "$rendered" ] || pc_render_skip "$dir"
   if px_is_dry_run; then
     if [ -n "$PC_PLAN_DIR" ]; then
       pc_up_plan "<render>" "$timeout" "$ready"
@@ -1034,10 +1115,35 @@ $rows
 EOF
   if [ "$status" != 0 ]; then
     px_error "readiness: $(sb_exit_name "$status")"
+    pc_trace_unready "$dir" "$rows"
     pc_up_failed "$scope"
   fi
   PC_UP_SCOPE=""
   exit "$status"
+}
+
+# A configured trace server that does not become ready is not a skip. The Master and the
+# RegionServers already run with the agent, so only a new render gives the untraced cluster. The
+# message therefore names the trace server, its log and the two remedies.
+## @description  Explains a failed readiness wait of a traced deployment (dir, ready rows) when the
+##               trace server is not ready.
+## @return       Writes the error line to stderr and exits 0.
+pc_trace_unready() {
+  local role_col index_col ready_col row index
+  [ "$(pb_env_value PX_TRACE "$1/topology.env")" = 1 ] || return 0
+  role_col="$(sb_schema_index ready role)" || return 0
+  index_col="$(sb_schema_index ready index)" || return 0
+  ready_col="$(sb_schema_index ready ready)" || return 0
+  while IFS= read -r row; do
+    [ "$(px_tsv_field "$role_col" "$row" 2>/dev/null)" = traceserver ] || continue
+    [ "$(px_tsv_field "$ready_col" "$row" 2>/dev/null)" != ready ] || continue
+    index="$(px_tsv_field "$index_col" "$row" 2>/dev/null)" || index=0
+    px_error "the trace server traceserver $index did not become ready, see its log with" \
+      "px-cluster logs traceserver $index: fix the cause, such as the store URL or the store" \
+      "settings, or deploy again with PX_TRACE=0"
+  done <<EOF
+$2
+EOF
 }
 
 # Stops every recorded telemetry collection before teardown (even with --keep or no scope) so
@@ -1064,6 +1170,22 @@ pc_collect_stop() {
   px_is_dry_run || rm -f "$record"
 }
 
+# A traced Pherf fleet keeps a sampling ratio in each running agent. Down and scale reset it to 0,
+# so a kept or redeployed cluster does not sample at the ratio of the last run. The test reads the
+# rendered topology file and not the cluster record. A failed reset only warns.
+## @description  Resets the running Pherf agents of a scope (scope) to ratio 0 when the deployment
+##               renders a traced fleet.
+## @return       Exits 0.
+pc_trace_disarm() {
+  local dir failed="" status=0
+  px_is_dry_run && return 0
+  dir="$(sb_deployment_record "${PX_CLUSTER_ID:-}" 2>/dev/null)" && [ -f "$dir" ] &&
+    IFS= read -r dir <"$dir" || return 0
+  pb_trace_tier "$dir/topology.env" || return 0
+  failed="$(pb_trace_tier_set "$1" - 0 /dev/null 60)" || status=$?
+  [ "$status" = 0 ] || px_warn "the reset of the Pherf fleet to ratio 0 failed in $failed"
+}
+
 # Teardown is idempotent: if no scope is recorded for the cluster, down exits with 0, and any stale
 # cluster record left behind without a corresponding scope record is cleaned up as well.
 ## @description  Removes all cluster instances and deletes the enclosing scope so no orphaned state
@@ -1077,6 +1199,7 @@ pc_down() {
   pc_label_check "$keep"
   pc_collect_stop
   scope="$(sb_scope_resolve || exit "$?")" || status=$?
+  [ "$status" != 0 ] || pc_trace_disarm "$scope"
   case "$status" in
   0) ;;
   "$PX_EXIT_NO_OBJECT")
@@ -1306,6 +1429,15 @@ pc_scale() {
     pc_scale_restore "$dir" "$backup"
     px_die "$status" "the render of $role=$count failed, so nothing changed"
   fi
+  # A scale never changes the trace store, and it never adds or drops the store site files.
+  for name in PX_TRACE_STORE PX_TRACE_STORE_SITE; do
+    if [ "$(pb_env_value "$name" "$dir/topology.env")" != \
+      "$(pb_env_value "$name" "$backup/topology.env")" ]; then
+      pc_scale_restore "$dir" "$backup"
+      px_die "$PX_EXIT_USAGE" "the render changes $name, and a scale keeps the trace store of" \
+        "the bring-up: give this command the store settings of the bring-up"
+    fi
+  done
   # Rendering with a different configuration would produce definitions that diverge from the running
   # cluster; only the instances added or removed by the new replica count may change.
   kept="$(awk -F '\t' -v r="$role" '$2 == r { n++ } END { print n + 0 }' \
@@ -1336,6 +1468,9 @@ EOF
   if [ "$status" != 0 ]; then
     px_die "$status" "scale of $role to $count failed"
   fi
+  # A scale redeploys the cluster. The kept Pherf agents can still hold the ratio of the last run,
+  # so the scale resets them as down does.
+  pc_trace_disarm "$scope"
   # A cluster that was not recorded by up, such as one targeted directly via PX_SCOPE_ID, has no
   # cluster record to update. Because the re-render derived its configuration from the cluster
   # record, the updated cluster record is also written out as the deployment's new render.env.
@@ -1363,12 +1498,14 @@ EOF
 # stage-artifacts.sh as child processes, and also runs stage-artifacts.sh --image pherf when
 # PX_PHERF=1 is enabled. Container images are always built on the local container engine; when the
 # Kubernetes backend is active, the build subsequently imports the resulting images into the local
-# px-k3d cluster for the configured context.
+# px-k3d cluster for the configured context. Under PX_TRACE=1, the dry run also names the trace
+# server parts that the tree lacks, because the build then skips the trace layer. The dry run warns
+# about that skip, as the build does.
 ## @description  Builds the container images via build-phoenix.sh, build-jhiccup.sh, and
 ##               stage-artifacts.sh (twice when PX_PHERF=1), then imports them into px-k3d on k8s.
 ## @return       Exits with 0, 2 on usage or an invalid version set, or the failed step's status.
 pc_build() {
-  local files=() tree=() file status=0 jhiccup="" pherf=""
+  local files=() tree=() file status=0 jhiccup="" pherf="" missing=""
   for file in ${PX_CLI_FILES[@]+"${PX_CLI_FILES[@]}"}; do
     files+=(--config "$file")
   done
@@ -1384,6 +1521,14 @@ pc_build() {
     # version combination under the same rules as a live build.
     px_versions_check
     px_plan build scripts/build-phoenix.sh ${files[@]+"${files[@]}"} ${tree[@]+"${tree[@]}"}
+    if px_is_true "${PX_TRACE:-0}" && [ -n "${PC_TREE:-$PX_TREE_ROOT}" ]; then
+      missing="$(px_trace_tree_missing "${PC_TREE:-$PX_TREE_ROOT}")"
+      if [ -n "$missing" ]; then
+        px_warn "PX_TRACE=1 skipped: $(px_trace_skip_text tree), the tree lacks $missing." \
+          "The build gives an image without the trace layer."
+        px_plan trace_skip "tree $missing"
+      fi
+    fi
     [ -z "$jhiccup" ] || px_plan build scripts/build-jhiccup.sh ${files[@]+"${files[@]}"}
     px_plan stage scripts/stage-artifacts.sh ${files[@]+"${files[@]}"}
     [ -z "$pherf" ] || px_plan stage scripts/stage-artifacts.sh ${files[@]+"${files[@]}"} \
@@ -1826,6 +1971,25 @@ EOF
   printf '%s\n' "$dir"
 }
 
+# The escaped colon of the store URL exists only in the operator input. px-cluster checks and
+# converts the value in its own process, before the render, render.env and the cluster record. The
+# converted form with = is valid only from the cluster record or from the render.env of the
+# deployment directory, because the harness wrote both.
+## @description  Checks PX_TRACE_STORE_URL by its origin and exports the converted form, with the
+##               render.env of the deployment directory (path, or empty) as a harness origin.
+## @return       Exits 0, or exits 2 for a value outside the grammar of its origin.
+pc_trace_store_url() {
+  local origin mode=operator url
+  [ -n "${PX_TRACE_STORE_URL:-}" ] || return 0
+  origin="$(px_config_origin PX_TRACE_STORE_URL || true)"
+  if [ "$origin" = cluster ] || { [ -n "$1" ] && [ "$origin" = "$1" ]; }; then
+    mode=any
+  fi
+  url="$(px_trace_store_url "$PX_TRACE_STORE_URL" "$mode")" || exit $?
+  printf -v PX_TRACE_STORE_URL '%s' "$url"
+  export PX_TRACE_STORE_URL
+}
+
 ## @description  Parses command-line arguments, loads the layered configuration, and dispatches the
 ##               selected subcommand with its positional operands.
 ## @return       Exits with the status of the subcommand, or exits with 2 on a usage error.
@@ -1859,6 +2023,9 @@ pc_main() {
         "${PX_K8S_TARGET:-the default target}: render it again"
     fi
   fi
+  case "$PX_CLI_SUB" in
+  up | render | scale) pc_trace_store_url "$render" ;;
+  esac
   pc_config_init
   # Every subcommand that operates on a cluster binds the substrate backend here. The render and
   # config subcommands leave the backend unbound, as verified by an empty runtime invocation log;
@@ -1879,7 +2046,7 @@ pc_main() {
       pc_render ${args[@]+"${args[@]}"} --check || exit $?
     else
       dir="$(pc_render ${args[@]+"${args[@]}"})" || exit $?
-      pc_render_record "$dir"
+      pc_render_save "$dir"
       printf '%s\n' "$dir"
     fi
     ;;

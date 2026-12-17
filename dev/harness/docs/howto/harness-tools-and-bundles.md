@@ -121,14 +121,14 @@ Diagnostic log lines go to stderr while the bundle path goes to stdout, and the 
 | Path | What it holds |
 |---|---|
 | `manifest.json` | identity, run class, result, versions, images, sizing digest, contamination, and the `anomaly` member when an instance changed with no planned action |
-| `report/` | the effective verdicts (`verdicts.tsv`), the run summary and the cluster summary, written by `px-report` |
+| `report/` | the effective verdicts (`verdicts.tsv`), the run summary and the cluster summary, written by `px-report`, and `traces.tsv` (the ten slowest traces) when the trace collector ran |
 | `verdicts.tsv` | the raw verdict stream from the driver, the checks and the plug-ins |
 | `metrics/aggregate.tsv` and `metrics/timeline.tsv` | every metric record, with its run class and contamination tags |
 | `thresholds.properties` | the check thresholds this run used |
 | `cluster/` | `topology.env` (versions and topology), `sizing.tsv` (the sizing record), `images.tsv`, `services.tsv` |
 | `drivers/<name>/` | the driver's own files, for example `drivers/pherf/results_HDR/` with `LATENCY_run.json` and `VERDICT_run.tsv` |
 | `logs/` | `<verb>.log` for each driver verb, `px-run.log`, `instance/<role>-<index>.log` daemon logs, `gc/` |
-| `profiles/`, `jfr/`, `metrics/hiccup/`, `jmx/counters.tsv`, `breach.tsv` | optional collector files when collectors ran, and `breach.tsv` after a host-monitor teardown |
+| `profiles/`, `jfr/`, `metrics/hiccup/`, `jmx/counters.tsv`, `traces/`, `breach.tsv` | optional collector files when collectors ran, including the trace export in `traces/`, and `breach.tsv` after a host-monitor teardown |
 
 Inspect a bundle through `px-bundle metrics` and `px-bundle verdicts` (which support shell globs on anchors, keys, and check names) rather than parsing its files directly; the only files you open directly are specific artifacts that have no reader subcommand, such as `jmx/counters.tsv`, a psql `drivers/psql/out/run-N.out`, `logs/*.log`, and the `anomaly` member of `manifest.json`. See [the result bundle reference](../bundle-format.md#layout) for the full specification of every path, column, and key.
 

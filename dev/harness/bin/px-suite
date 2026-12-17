@@ -1304,6 +1304,8 @@ OPT_SUITE=${PX_CLI_ARGS[0]}
 # the configuration loader runs, because the selected run class determines which class file the
 # loader reads.
 px_config_load -- ${PX_CLI_FILES[@]+"${PX_CLI_FILES[@]}"}
+# A bad trace run option stops the session before any test starts a JVM.
+px_trace_run_check
 # A run class supplied via --class or -e PX_RUN_CLASS, or otherwise the class persisted in the
 # cluster record file, applies to every test and overrides any class declared by the suite; the
 # suite's own class declaration takes effect only when no cluster run class is established. The

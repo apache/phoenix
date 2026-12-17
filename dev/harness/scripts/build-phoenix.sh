@@ -30,6 +30,11 @@
 # execution classpath for Pherf, which combines the built pherf JAR with the dependency classpath
 # generated for phoenix-pherf by the root POM with all test JARs excluded.
 #
+# Setting PX_TRACE=1 also compiles the trace sampler, the trace server and the assembly when the
+# tree has them. The build record then names the trace tarball and the trace server jar. A tree
+# without them gives the row trace_skip tree and no trace artifact rows. A missing part is a skip,
+# not an error.
+#
 # The PX_PHOENIX_HBASE_PROFILE setting governs the active HBase build profile passed to Maven via
 # -Dhbase.profile. That profile determines the compatibility module as well as the specific HBase
 # and Hadoop versions against which Phoenix compiles. This script extracts those three values from
@@ -62,6 +67,7 @@ set -euo pipefail
 # Define the default Maven modules to build, specified as paths relative to the source tree root.
 BP_MODULES="phoenix-server,phoenix-client-parent/phoenix-client-embedded,phoenix-pherf"
 BP_DISTRIBUTED_MODULE=phoenix-pherf-distributed
+BP_TRACE_MODULES="phoenix-tracing-sampler,phoenix-trace-server,phoenix-assembly"
 
 BP_TREE=""
 BP_PROFILE=""
@@ -77,6 +83,9 @@ about Cleans and builds phoenix-server, phoenix-client-embedded and phoenix-pher
 + tests, and records the jars, the bson jar that the client needs, the class path
 + of Pherf, the JDK home, the profile, its compatibility module and the HBase and
 + Hadoop that Phoenix compiles against in $PX_OUT/build/phoenix/build.tsv.
+about PX_TRACE=1 also builds the trace sampler, the trace server and the assembly,
++ and records the trace tarball and the trace server jar. A tree without them
++ builds the rest and records the row trace_skip tree.
 about The clean empties target/ of every module that the build selects, the
 + dependencies included.
 opt --tree DIR BP_TREE | the source tree, default the tree that holds the
@@ -180,6 +189,21 @@ if px_is_true "${PX_PHERF:-0}"; then
   fi
   BP_LIST="$BP_LIST,$BP_DISTRIBUTED_MODULE"
 fi
+# Under PX_TRACE=1, build the trace modules only when the tree has all of their parts. The missing
+# parts stay in BP_TRACE_MISSING, and the record then holds the skip row instead of the artifacts.
+# The warning names the missing parts, because the skip is not an error.
+BP_TRACE=""
+BP_TRACE_MISSING=""
+if px_is_true "${PX_TRACE:-0}"; then
+  BP_TRACE_MISSING="$(px_trace_tree_missing "$BP_TREE")"
+  if [ -z "$BP_TRACE_MISSING" ]; then
+    BP_TRACE=1
+    BP_LIST="$BP_LIST,$BP_TRACE_MODULES"
+  else
+    px_warn "PX_TRACE=1 skipped: $(px_trace_skip_text tree), the tree $BP_TREE lacks" \
+      "$BP_TRACE_MISSING. The build gives an image without the trace layer."
+  fi
+fi
 
 # Verify that the requested HBase profile is recognized by the harness and that the project POM maps
 # it to the exact compatibility module recorded in the harness profile table. Enforcing this
@@ -207,6 +231,7 @@ if px_is_dry_run; then
   printf -v BP_LINE 'JAVA_HOME=%q mvn' "$PX_BUILD_HOME"
   printf -v BP_LINE '%s%s' "$BP_LINE" "$(printf ' %q' "${BP_ARGS[@]}")"
   px_plan maven "$BP_LINE"
+  [ -z "$BP_TRACE_MISSING" ] || px_plan trace_skip "tree $BP_TRACE_MISSING"
   exit 0
 fi
 
@@ -235,6 +260,17 @@ BP_DIST_JAR=""
 if px_is_true "${PX_PHERF:-0}"; then
   BP_DIST_JAR="$BP_TREE/$BP_DISTRIBUTED_MODULE/target/$BP_DISTRIBUTED_MODULE-$BP_POM_VERSION.jar"
   BP_JARS+=("$BP_DIST_JAR")
+fi
+# The assembly names the trace tarball after the HBase profile and the project version. The trace
+# server jar is the runnable jar of its module.
+BP_TRACE_TARBALL=""
+BP_TRACESERVER_JAR=""
+if [ -n "$BP_TRACE" ]; then
+  BP_TRACE_TARBALL="$BP_TREE/phoenix-assembly/target/"
+  BP_TRACE_TARBALL="${BP_TRACE_TARBALL}phoenix-hbase-$BP_PROFILE-$BP_POM_VERSION-trace.tar.gz"
+  BP_TRACESERVER_JAR="$BP_TREE/phoenix-trace-server/target/"
+  BP_TRACESERVER_JAR="${BP_TRACESERVER_JAR}phoenix-trace-server-$BP_POM_VERSION-runnable.jar"
+  BP_JARS+=("$BP_TRACE_TARBALL" "$BP_TRACESERVER_JAR")
 fi
 for BP_JAR in "${BP_JARS[@]}"; do
   if [ ! -s "$BP_JAR" ]; then
@@ -287,6 +323,12 @@ px_on_exit "rm -f $(printf '%q' "$BP_TMP")"
   px_tsv_row pherf_classpath "$BP_PHERF_JAR:$BP_PHERF_CP"
   if [ -n "$BP_DIST_JAR" ]; then
     px_tsv_row distributed_jar "$BP_DIST_JAR"
+  fi
+  if [ -n "$BP_TRACE" ]; then
+    px_tsv_row trace_tarball "$BP_TRACE_TARBALL"
+    px_tsv_row traceserver_jar "$BP_TRACESERVER_JAR"
+  elif px_is_true "${PX_TRACE:-0}"; then
+    px_tsv_row trace_skip tree
   fi
 } >"$BP_TMP" || px_die "$PX_EXIT_FAIL" "cannot write the build record $BP_RECORD"
 mv -f "$BP_TMP" "$BP_RECORD" || px_die "$PX_EXIT_FAIL" "cannot write $BP_RECORD"

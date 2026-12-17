@@ -17,7 +17,7 @@ limitations under the License.
 
 # Find hot code with flamegraphs
 
-When queries consume excessive RegionServer CPU and a server-side execution path (such as a scanner, filter, or expression) is being investigated or modified, CPU profiling identifies where on-CPU time is spent and what share of that time the target path accounts for before and after a change. This guide covers profiling every RegionServer, rendering CPU and allocation flamegraphs, and converting a stack frame into both a percentage share and an absolute on-CPU duration. To investigate thread wait times instead, see [Root-cause a missed SLA or a latency regression](root-cause-a-latency-miss.md); to run statistical replicates, see [A/B test a code or configuration change](ab-test-a-change.md).
+When queries consume excessive RegionServer CPU and a server-side execution path (such as a scanner, filter, or expression) is being investigated or modified, CPU profiling identifies where on-CPU time is spent and what share of that time the target path accounts for before and after a change. This guide covers profiling every RegionServer, rendering CPU and allocation flamegraphs, and converting a stack frame into both a percentage share and an absolute on-CPU duration. To investigate thread wait times instead, see [Root-cause a missed SLA or a latency regression](root-cause-a-latency-miss.md); to run statistical replicates, see [A/B test a code or configuration change](ab-test-a-change.md). To follow single requests across the client and the servers, see [Trace a workload](trace-a-workload.md). Profile and trace in separate runs, because the samples of a traced run include the tracer overhead.
 
 ## What you need
 

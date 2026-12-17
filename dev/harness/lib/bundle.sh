@@ -102,12 +102,17 @@ PB_REQUIRED_CLUSTER="cluster/topology.env cluster/services.tsv"
 # instance after the run finishes.
 PB_REQUIRED_DAEMON="logs/instance/"
 PB_OPTIONAL="breach.tsv tables.tsv thresholds.properties cluster/plugins/ cluster/sizing.tsv
-logs/gc/ metrics/index.tsv collect/started.tsv profiles/ jfr/ jmx/ oplog/ meta/"
+logs/gc/ metrics/index.tsv collect/started.tsv profiles/ jfr/ jmx/ traces/ oplog/ meta/"
 
-# Telemetry collectors started by px-run around the run verb, listed in their startup order. They
-# are implemented by lib/collect.sh and bin/px-collect, and the "The collectors" section of
-# docs/bundle-format.md specifies the underlying tool and output files for each collector.
-PB_COLLECTORS="profile jfr hiccup host container jmx"
+# Telemetry collectors that px-run starts around the run verb. The list gives the order of the
+# parsed names and of px-collect list. It does not give the start or stop order, because
+# bin/px-collect starts trace first and jmx last, and stops them in reverse order. lib/collect.sh
+# and bin/px-collect implement the collectors, and "The collectors" in docs/bundle-format.md gives
+# the tool and the output files of each one.
+PB_COLLECTORS="profile jfr hiccup host container jmx trace"
+# The telemetry collectors that the token all selects. Tracing is not in this list, so all never
+# mixes profiles with traces.
+PB_COLLECTORS_ALL="profile jfr hiccup host container jmx"
 # The sampler collectors share a single background process for each invocation of px-collect start,
 # allowing them to start and stop as a single step, whereas each remaining collector is a session
 # collector that executes as its own individual step.
@@ -235,7 +240,8 @@ pb_collect_record() {
 }
 
 # Accepts the literal token none, the literal token all, or a comma- or space-delimited list of
-# collector names, and outputs the selected collectors space-separated in PB_COLLECTORS order.
+# collector names, and outputs the selected collectors space-separated in PB_COLLECTORS order. The
+# token all selects the names of PB_COLLECTORS_ALL.
 ## @description  Parses and normalizes a collector specification (value) into PB_COLLECTORS order.
 ## @return       Writes the space-separated names to stdout and exits 0, or exits 2 if an unknown
 ##               collector name is supplied or if none or all is combined with any other name.
@@ -254,7 +260,7 @@ pb_collectors_parse() {
   case "$given" in
   " none ") return 0 ;;
   " all ")
-    printf '%s\n' "$PB_COLLECTORS"
+    printf '%s\n' "$PB_COLLECTORS_ALL"
     return 0
     ;;
   *" none "* | *" all "*)
@@ -271,7 +277,8 @@ pb_collectors_parse() {
 
 # The timeout bound of a px-collect invocation allocates one verb timeout bound per synchronous
 # step: one for each session collector plus one shared step for the sampler background process
-# during start.
+# during start. The trace collector counts as two steps, because its stop drains the trace server
+# and then exports the traces.
 ## @description  Computes the number of synchronous steps required for a px-collect invocation over
 ##               a space-separated collector list (names).
 ## @return       Writes the step count to stdout and exits 0.
@@ -282,6 +289,7 @@ pb_collect_steps() {
     *" $name "*) sampler=1 ;;
     *) steps=$((steps + 1)) ;;
     esac
+    [ "$name" != trace ] || steps=$((steps + 1))
   done
   printf '%s\n' "$((steps + sampler))"
 }
@@ -939,6 +947,61 @@ pb_env_value() {
   [ -f "${2:-}" ] || return 0
   awk -v k="${1:-}" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { print v }' \
     "$2"
+}
+
+# The pherf image holds the wrapper that sets the sampling ratio of the Pherf fleet. The fleet is a
+# traced tier only when the rendered topology holds both switches.
+PB_TRACE_AGENT_CONF=/opt/pherf/px-trace-agent-conf
+
+## @description  Tells whether a topology file (file) renders a traced Pherf fleet.
+## @return       Exits 0 when the file holds PX_TRACE=1 and PX_PHERF=1, or 1 otherwise.
+pb_trace_tier() {
+  [ "$(pb_env_value PX_TRACE "${1:-}")" = 1 ] && [ "$(pb_env_value PX_PHERF "${1:-}")" = 1 ]
+}
+
+## @description  Lists the running Pherf agent instances of a scope (scope) as role and index rows.
+## @return       Writes the rows to stdout and exits 0, or returns the sb_list status.
+pb_trace_tier_rows() {
+  local state_col index_col row status=0 rows
+  state_col="$(sb_schema_index instance state)" || return "$?"
+  index_col="$(sb_schema_index instance index)" || return "$?"
+  rows="$(sb_list "${1:-}" pherf-agent)" || status=$?
+  [ "$status" = 0 ] || return "$status"
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    [ "$(px_tsv_field "$state_col" "$row" 2>/dev/null)" = running ] || continue
+    printf 'pherf-agent\t%s\n' "$(px_tsv_field "$index_col" "$row")"
+  done <<ROWS_EOF
+$rows
+ROWS_EOF
+}
+
+# A stopped agent has no ratio file, and its next start writes ratio 0. Thus only running agents
+# need a call. The call output goes to the log (log) and the status of each failed agent goes to
+# stdout.
+## @description  Sets the sampling ratio (ratio) of the running Pherf agents of a scope (scope) for
+##               a run (run id), with output to a log file (log) and a timeout (seconds).
+## @return       Writes the failed role-index names to stdout. Exits 0, or 1 after any failure.
+pb_trace_tier_set() {
+  local scope=$1 run=$2 ratio=$3 log=$4 bound=${5:-60} role index failed="" rows status=0
+  rows="$(pb_trace_tier_rows "$scope")" || status=$?
+  if [ "$status" != 0 ]; then
+    printf 'pherf-agent-list:exit-%s\n' "$status"
+    return 1
+  fi
+  while IFS="$PX_TAB" read -r role index; do
+    [ -n "$role" ] || continue
+    status=0
+    sb_exec "$scope" "$role" "$index" "$bound" -- "$PB_TRACE_AGENT_CONF" "$run" "$ratio" \
+      </dev/null >>"$log" 2>&1 || status=$?
+    [ "$status" = 0 ] || failed="$failed $role-$index:exit-$status"
+  done <<ROWS_EOF
+$rows
+ROWS_EOF
+  [ -z "$failed" ] || {
+    printf '%s\n' "${failed# }"
+    return 1
+  }
 }
 
 ## @description  Checks whether a bundle artifact path (bundle, path) is present as an existing

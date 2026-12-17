@@ -18,15 +18,16 @@
 # either phase, it rejects any HBase release that falls outside the version range supported by the
 # compatibility module of the active profile.
 #
-# During the fast phase, the script delegates all engine-level queries to the backend preflight
-# entrypoint, sb_preflight, which verifies that the engine is present and responsive, that the
-# client is authorized, that component versions meet their minimum floors, and that every port
-# published by the deployment, meaning every port in the rendered port map, is free on 127.0.0.1 of
-# the host. This script emits those result rows unchanged and adds no engine logic of its own, so
-# it never names a container runtime. The backend stops at the first engine fault, and the first
-# failed row determines the exit code: 1 when the engine does not answer, 5 when it refuses the
-# client, and 3 for any other refusal. Any refusal during the fast phase terminates the preflight
-# before the memory phase begins.
+# During the fast phase, the script delegates all queries to the container engine to sb_preflight of
+# the backend. The backend checks that the engine is present and responsive, and that the client has
+# the necessary rights. It also checks that component versions meet their minimum floors. Last, it
+# checks that every port that the deployment publishes is free on 127.0.0.1 of the host. The
+# published ports are the ports of the rendered port map. The one exception is the UI port of the
+# trace server under PX_TRACE_UI=0, which stays inside its container. This script emits those result
+# rows unchanged and adds no engine logic of its own, so it never names a container runtime. The
+# backend stops at the first engine fault, and the first failed row determines the exit code: 1 when
+# the engine does not answer, 5 when it refuses the client, and 3 for any other refusal. Any refusal
+# during the fast phase terminates the preflight before the memory phase begins.
 #
 # During the memory phase, the script sums the container memory limits declared across the rendered
 # deployment and compares that total against the memory reported by the engine minus a host
@@ -46,6 +47,10 @@
 # refused upfront before its first container starts. Because engine conditions can change between
 # initial startup and a later group activation, px-cluster runs the memory phase again before each
 # group start through px_memory_recheck.
+#
+# A traced deployment holds the trace server, and the container limit of each traced JVM includes
+# the memory of the trace agent. The memory sum therefore counts both, with no rule of its own.
+# When a traced deployment does not fit, the refusal also names PX_TRACE=0 as a remedy.
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=SCRIPTDIR/../lib/common.sh
@@ -243,7 +248,7 @@ pf_host_advice() {
 ##               with 2 or 1 when pf_scan, pf_backend, or pf_disk terminates the process.
 pf_phase_memory() {
   local dir file at n mem bytes heap total=0 roles=() role_total=() role_count=()
-  local role_each=() role_note=() role j found note engine budget line
+  local role_each=() role_note=() role j found note engine budget line traced=0
   dir=$PF_DEPLOY
   file="$dir/compose.yaml"
   if [ ! -f "$file" ]; then
@@ -259,6 +264,7 @@ pf_phase_memory() {
   fi
   for ((at = 0; at < n; at++)); do
     role=${PF_S_ROLE[at]:-${PF_S_NAME[at]}}
+    [ "$role" != traceserver ] || traced=1
     if [ -z "${PF_S_MEM[at]:-}" ]; then
       pf_unmeasured memory_limits "service ${PF_S_NAME[at]} ($role) has no memory limit"
       continue
@@ -343,6 +349,10 @@ pf_phase_memory() {
             "$(pf_mib "${role_total[j]}")${role_note[j]}"
         done
         pf_host_advice "$dir"
+        if [ "$traced" = 1 ]; then
+          px_error "the trace server and the trace agents add to these limits: deploy with" \
+            "PX_TRACE=0 to drop them"
+        fi
       else
         pf_check memory_fit ok "the limits $(pf_size "$total") fit the budget with" \
           "$(pf_size $((budget - total))) to spare; $line"
@@ -392,8 +402,16 @@ if [ -d "$PF_DEPLOY" ]; then
   px_config_load_ports "$PF_DEPLOY"
 fi
 
+# On Compose the store directory mounts directly, and no Kubernetes Secret exists. The switch of the
+# imported Secret has no effect here, so the preflight refuses it. No message holds a value.
+if [ -n "${PX_K8S_TRACE_SECRET:-}" ]; then
+  px_die "$PX_EXIT_USAGE" "$(px_setting_label PX_K8S_TRACE_SECRET) applies only on a Kubernetes" \
+    "cluster that px-k3d did not create: on Compose the trace server mounts PX_TRACE_STORE_CONF"
+fi
+
 if pf_phase_wanted fast; then
   pf_phase_fast
+  pf_trace_skip
 fi
 # Because the memory phase is slower, any refusal during the fast phase terminates the preflight
 # early so that an absent engine or a busy port is reported immediately.

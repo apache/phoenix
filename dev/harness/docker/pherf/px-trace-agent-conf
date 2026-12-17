@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Sets the trace sampling of a pherf agent container. The container has the trace agent when the
+# environment holds PX_TRACE_STATEMENT_TEXT. The wrapper is self contained and loads no library.
+#
+# Start mode runs as the entry point of the container. It writes the ratio file at ratio 0, so the
+# file always exists and the resident agent never starts a trace. It also writes the hbase-site.xml
+# of the client configuration, which holds the statement text switch. Then it runs the real command.
+# Without PX_TRACE_STATEMENT_TEXT the mode only runs the command.
+#
+# Arm mode writes the ratio and the run id of a run into the ratio file. The agent of each Pherf JVM
+# reads the file when the JVM starts. A child JVM therefore samples at the ratio of its start. Arm
+# mode with ratio 0 disarms the container.
+#
+# A new file replaces an old one in one rename. Thus a JVM that starts during a change reads the
+# full old file or the full new file. The files hold no secret.
+
+set -euo pipefail
+
+# The memory file system of the container. IMG_TRACE_RUN_DIR names another directory for the self
+# test.
+TA_ROOT=${IMG_TRACE_RUN_DIR:-/run/px-trace}
+
+# The grammars of the run id, the ratio and the instance id. The run id and the ratio match those of
+# px-trace-arm.
+TA_RUN_RE='^[0-9]{8}T[0-9]{6}Z-[0-9a-z]{4}$'
+TA_RATIO_RE='^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$'
+TA_ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$'
+
+## @description  Prints the command-line usage summary of the wrapper.
+## @return       Writes the usage text to stdout and exits 0.
+usage() {
+  cat <<'USAGE'
+Usage: px-trace-agent-conf start COMMAND [ARGUMENT...]
+       px-trace-agent-conf RUN_ID RATIO
+
+The start mode writes the ratio file at ratio 0 and the client configuration,
+then runs COMMAND. The arm mode writes the ratio and the run id of a run.
+RATIO is the baseline ratio of the phoenix sampler, from 0 to 1 with at most
+six decimal places. A ratio of 0 disarms the container. The pair "- 0" disarms
+it without a run id.
+
+Exit codes: 0 done, 1 a file could not be written, 2 usage or an unset
+environment.
+USAGE
+}
+
+## @description  Refuses a usage error with a message (text).
+## @return       Writes the message and the usage text to stderr and exits 2.
+ta_usage_error() {
+  printf 'px-trace-agent-conf: %s\n' "$1" >&2
+  usage >&2
+  exit 2
+}
+
+## @description  Prints a message (text) and exits with a status (status).
+## @return       Writes the message to stderr and exits with the status.
+ta_die() {
+  printf 'px-trace-agent-conf: %s\n' "$2" >&2
+  exit "$1"
+}
+
+# The agent puts this instance id on each span. The id comes from the pod name on Kubernetes and
+# from the host name on Compose. The id goes into a properties file, so its grammar refuses the
+# characters that the file or the attribute list uses as syntax.
+## @description  Prints the instance id of the container to stdout.
+## @return       Exits 0, or exits 2 when the id is not a name.
+ta_instance() {
+  local id=${PHERF_AGENT_ID:-}
+  [ -n "$id" ] || id="$(hostname)"
+  [[ $id =~ $TA_ID_RE ]] || ta_usage_error "the instance id '$id' is not a name"
+  printf '%s\n' "$id"
+}
+
+## @description  Writes a file (path) from stdin through a temporary file in the same directory.
+## @return       Exits 0, or exits 1 when the file cannot be written.
+ta_replace() {
+  local file=$1
+  if ! { mkdir -p "${file%/*}" && cat >"$file.tmp" && mv -f "$file.tmp" "$file"; }; then
+    rm -f "$file.tmp"
+    ta_die 1 "cannot write $file"
+  fi
+}
+
+# The JVM flags set neither the sampler argument nor the resource attributes. This file is the only
+# source of both. The attribute list holds the run id only when a run is armed.
+## @description  Writes the ratio file for a ratio (ratio) and a run id (run id, may be empty).
+## @return       Exits 0, or exits 1 when the file cannot be written.
+ta_ratio_file() {
+  local attributes
+  attributes="service.instance.id=$(ta_instance)"
+  [ -z "$2" ] || attributes="px.run.id=$2,$attributes"
+  printf '%s\n' "otel.traces.sampler.arg=$1" "otel.resource.attributes=$attributes" |
+    ta_replace "$TA_ROOT/current/agent.properties"
+}
+
+# The directory of this file comes first on the classpath of the Pherf JVMs. Phoenix then reads the
+# switch from it. The switch is the value of PX_TRACE_STATEMENT_TEXT at the bring up of the cluster.
+## @description  Writes the client configuration for a statement text switch (0 or 1).
+## @return       Exits 0, or exits 1 when the file cannot be written.
+ta_client_conf() {
+  local value=false
+  [ "$1" != 1 ] || value=true
+  printf '%s\n' '<?xml version="1.0"?>' '<configuration>' '  <property>' \
+    '    <name>phoenix.trace.statement.text.enabled</name>' "    <value>$value</value>" \
+    '  </property>' '</configuration>' | ta_replace "$TA_ROOT/conf/hbase-site.xml"
+}
+
+case "${1:-}" in
+-h | --help)
+  usage
+  exit 0
+  ;;
+start)
+  [ "$#" -ge 2 ] || ta_usage_error "start needs a command"
+  if [ -n "${PX_TRACE_STATEMENT_TEXT:-}" ]; then
+    case "$PX_TRACE_STATEMENT_TEXT" in
+    0 | 1) ;;
+    *) ta_usage_error "PX_TRACE_STATEMENT_TEXT='$PX_TRACE_STATEMENT_TEXT' is not 0 or 1" ;;
+    esac
+    ta_ratio_file 0 ""
+    ta_client_conf "$PX_TRACE_STATEMENT_TEXT"
+  fi
+  shift
+  exec "$@"
+  ;;
+esac
+[ "$#" -eq 2 ] || ta_usage_error "name RUN_ID and RATIO"
+if [ "$1" = - ] && [ "$2" = 0 ]; then
+  ta_ratio_file 0 ""
+  printf 'px-trace-agent-conf: disarmed\n'
+  exit 0
+fi
+[[ $1 =~ $TA_RUN_RE ]] || ta_usage_error "RUN_ID '$1' is not a run id"
+[[ $2 =~ $TA_RATIO_RE ]] || ta_usage_error "RATIO '$2' is not a ratio from 0 to 1"
+ta_ratio_file "$2" "$1"
+printf 'px-trace-agent-conf: armed run %s at ratio %s\n' "$1" "$2"

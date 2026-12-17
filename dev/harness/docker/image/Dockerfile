@@ -25,6 +25,8 @@
 #     verified them against their pins, together with the jHiccup JAR built by build-jhiccup.sh.
 #   - The phoenix/ directory holds the JAR artifacts produced by the local Phoenix build, together
 #     with the bson JAR required by the client.
+#   - Under PX_TRACE=1, dist/ also holds the trace tarball and phoenix/ the trace server JAR, when
+#     the tree has the trace server.
 # Each staged file is passed into the build via a PX_STAGED_* build argument naming its relative
 # path in the build context, so this file contains no hardcoded artifact version numbers or file
 # names.
@@ -51,12 +53,14 @@ FROM ${PX_IMAGE_BASE_JDK21}@sha256:${PX_IMAGE_BASE_JDK21_SHA256} AS jdk21
 FROM ${PX_IMAGE_BASE_JDK17}@sha256:${PX_IMAGE_BASE_JDK17_SHA256} AS unpack
 
 # Declare the build arguments that specify each staged artifact as a path relative to the build
-# context. The profiling tool arguments are optional, while all remaining artifact arguments are
-# required.
+# context. The profiling tool and trace layer arguments are optional, while all remaining artifact
+# arguments are required. The trace layer needs both of its arguments or neither.
 ARG PX_STAGED_HADOOP
 ARG PX_STAGED_HBASE
 ARG PX_STAGED_ASYNC_PROFILER=
 ARG PX_STAGED_JHICCUP=
+ARG PX_STAGED_TRACE=
+ARG PX_STAGED_TRACESERVER=
 ARG PX_STAGED_PHOENIX_SERVER
 ARG PX_STAGED_PHOENIX_CLIENT
 ARG PX_STAGED_PHOENIX_PHERF
@@ -80,7 +84,8 @@ COPY phoenix/ /stage/phoenix/
 # bundled release version may differ from the ZooKeeper client version against which Phoenix is
 # compiled. The profiling tools are installed at the well-known paths
 # /opt/px-tools/async-profiler/bin/asprof and /opt/px-tools/jhiccup/jHiccup.jar, where the harness
-# collectors locate them.
+# collectors locate them. The trace layer goes to /opt/px-tools/trace. Links with fixed names point
+# to its versioned jars, so the launch scripts need no version.
 RUN set -eu; \
     for name in PX_STAGED_HADOOP PX_STAGED_HBASE PX_STAGED_PHOENIX_SERVER \
       PX_STAGED_PHOENIX_CLIENT PX_STAGED_PHOENIX_PHERF PX_STAGED_PHOENIX_BSON \
@@ -102,6 +107,23 @@ RUN set -eu; \
       mkdir -p /out/px-tools/jhiccup; \
       cp "/stage/$PX_STAGED_JHICCUP" /out/px-tools/jhiccup/jHiccup.jar; \
       test -s /out/px-tools/jhiccup/jHiccup.jar; fi; \
+    if [ -n "$PX_STAGED_TRACE" ] || [ -n "$PX_STAGED_TRACESERVER" ]; then \
+      if [ -z "$PX_STAGED_TRACE" ] || [ -z "$PX_STAGED_TRACESERVER" ]; then \
+        echo "the trace layer needs PX_STAGED_TRACE and PX_STAGED_TRACESERVER" >&2; exit 1; fi; \
+      trace=/out/px-tools/trace; \
+      mkdir -p "$trace"; \
+      tar -xzf "/stage/$PX_STAGED_TRACE" -C "$trace" --strip-components=3; \
+      cp "/stage/$PX_STAGED_TRACESERVER" "$trace/"; \
+      for link in opentelemetry-javaagent phoenix-tracing-sampler; do \
+        set -- "$trace/$link"-[0-9]*.jar; \
+        if [ "$#" != 1 ] || [ ! -s "$1" ]; then \
+          echo "the trace layer holds no single $link jar" >&2; exit 1; fi; \
+        ln -s "${1##*/}" "$trace/$link.jar"; \
+      done; \
+      ln -s "${PX_STAGED_TRACESERVER##*/}" "$trace/phoenix-trace-server.jar"; \
+      test -s "$trace/opentelemetry-javaagent.jar"; \
+      test -s "$trace/phoenix-tracing-sampler.jar"; \
+      test -s "$trace/phoenix-trace-server.jar"; fi; \
     test -x /out/hadoop/bin/hdfs; \
     test -f "/out/hadoop/share/hadoop/common/hadoop-common-$PX_HADOOP_VERSION.jar" || \
       { echo "the staged Hadoop is not $PX_HADOOP_VERSION" >&2; exit 1; }; \

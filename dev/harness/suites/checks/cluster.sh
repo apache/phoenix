@@ -15,7 +15,7 @@
 # limitations under the License.
 
 # Built-in cluster health checks, invoked once per run by suites/check-cluster.sh
-# after combining the active thresholds. Each of the eight check subjects writes
+# after combining the active thresholds. Each of the nine check subjects writes
 # one verdict row keyed as cluster.<subject> with source check:cluster:
 #
 #   wrapper        Evaluates driver verbs that px-run stopped at a time limit or
@@ -26,6 +26,8 @@
 #                  against the configured limit.
 #   log            Scans instance logs of the run for ERROR, FATAL, and WARN
 #                  lines.
+#   trace          Verifies the trace agent settings and the agent of each
+#                  HBase server on a traced cluster.
 #   gc             Measures the longest garbage-collection pause recorded during
 #                  the run across each JVM instance.
 #   resources      Detects memory, heap, or CPU shortfalls within the timed
@@ -71,9 +73,9 @@ CK_VALUE=""
 CK_PEAK=""
 
 px_cli_spec <<'EOF'
-about Runs the eight built-in cluster subjects against the run that PX_RUN_DIR
-+ names, with the thresholds of PX_THRESHOLDS_FILE. suites/check-cluster.sh calls
-+ it; a direct call needs both names.
+about Runs the nine cluster subjects of the harness against the run that
++ PX_RUN_DIR names, with the thresholds of PX_THRESHOLDS_FILE.
++ suites/check-cluster.sh calls it, and a direct call needs both names.
 exits 2 also means an unset PX_RUN_DIR or PX_THRESHOLDS_FILE.
 EOF
 
@@ -349,7 +351,7 @@ ck_log() {
   local role index state ready since="-" file status counts errors=0 warnings=0 seen=0
   local error_list="" skipped="" gaps="" first="" e w x line err_max warn_max windows=""
   local excused=0 injected recovered low allow hbase hadoop allowed=0 allowed_ids="" id
-  local over_ids="" tier="" loader=""
+  local over_ids="" tier="" loader="" tracer=""
   ck_live log || return 0
   if [[ $CK_START_MS =~ $PX_RE_INT ]]; then
     since=$((($(px_epoch_ms) - CK_START_MS) / 1000 + 2))
@@ -398,6 +400,12 @@ EOF
       continue
       ;;
     esac
+    # The trace server is a harness service and not part of the cluster under test. The trace
+    # collector reads its log for store failures, so its lines are excluded from the tally.
+    if [ "$role" = traceserver ]; then
+      tracer="$tracer $role/$index"
+      continue
+    fi
     # The bundle still archives the log of an instance covered by a planned action, but its log
     # lines are excluded from the tally because a planned kill intentionally induces error output.
     if [[ $CK_START_MS =~ $PX_RE_INT ]] &&
@@ -513,6 +521,7 @@ $CK_INV
 EOF
   [ -z "$skipped" ] || skipped="; planned action, kept and not counted:$skipped"
   [ -z "$loader" ] || skipped="$skipped; load generator, kept and not counted:$loader"
+  [ -z "$tracer" ] || skipped="$skipped; trace server, kept and not counted:$tracer"
   [ "$excused" = 0 ] || skipped="$skipped; $excused lines in a recovery window, not counted"
   [ -z "$gaps" ] || gaps="; unreadable:$gaps"
   if [ "$seen" = 0 ]; then
@@ -586,6 +595,73 @@ ck_gc_lines() {
       t = substr($0, 2, 19)
       for (k = 1; k < n; k += 2) if (t >= b[k] && t <= b[k + 1]) { print; next }
     }' "$@"
+}
+
+# bin/hbase falls back to the agent in its own lib/trace when the configured agent path does not
+# exist. Thus the check reads both the recorded agent settings and the JVM arguments that HBase logs
+# at startup. The settings file comes from the log directory through sb_copy_out, so the check
+# starts no process in a daemon instance. A bad PX_TIMEOUT_VERB stops the check with exit 2.
+## @description  Evaluates the trace subject from the trace-agent.env file and the daemon log of
+##               each HBase server on a cluster whose topology.env holds PX_TRACE=1.
+## @return       Returns 0, exits 1 when it cannot create logs/trace-agent/, or exits 2.
+ck_trace() {
+  local role index state ready bound logdir file status service text bad="" found=0
+  local agent=/opt/px-tools/trace/opentelemetry-javaagent.jar
+  if [ "$(pb_env_value PX_TRACE "$CK_RUN/cluster/topology.env")" != 1 ]; then
+    sx_verdict_row cluster.trace SKIP count "the cluster is not traced, topology.env holds no" \
+      "PX_TRACE=1"
+    return 0
+  fi
+  ck_live trace || return 0
+  bound="$(px_int_setting PX_TIMEOUT_VERB 300 1)" || exit $?
+  status=0
+  logdir="$(sb_exec "$PX_SCOPE_ID" client 0 "$bound" -- printenv PX_LOG_DIR </dev/null ||
+    exit "$?")" || status=$?
+  if [ "$status" != 0 ] || [ -z "$logdir" ]; then
+    sx_verdict_row cluster.trace SKIP count "client/0 reports no PX_LOG_DIR: exit $status"
+    return 0
+  fi
+  mkdir -p "$CK_RUN/logs/trace-agent" ||
+    px_die "$PX_EXIT_FAIL" "cannot create $CK_RUN/logs/trace-agent"
+  while IFS="$PX_TAB" read -r role index state ready; do
+    case "$role" in
+    hbase-master) service='hbase-master' ;;
+    regionserver) service='hbase-regionserver' ;;
+    *) continue ;;
+    esac
+    found=$((found + 1))
+    file="$CK_RUN/logs/trace-agent/$role-$index.env"
+    status=0
+    sb_copy_out "$PX_SCOPE_ID" "$role" "$index" "$logdir/trace-agent.env" "$file" \
+      2>/dev/null || status=$?
+    if [ "$status" != 0 ] || [ ! -f "$file" ]; then
+      rm -f "${file:?}"
+      bad="$bad $role/$index:no-trace-agent.env"
+    else
+      grep -qx 'OTEL_TRACES_SAMPLER=parentbased_always_off' "$file" ||
+        bad="$bad $role/$index:sampler"
+      grep -qx 'OTEL_INSTRUMENTATION_EXECUTORS_ENABLED=true' "$file" ||
+        bad="$bad $role/$index:executors"
+      grep -qxF "OPENTELEMETRY_JAVAAGENT_PATH=$agent" "$file" ||
+        bad="$bad $role/$index:agent-path"
+      grep -qx "OTEL_SERVICE_NAME=$service" "$file" || bad="$bad $role/$index:service-name"
+    fi
+    text="$(sb_logs "$PX_SCOPE_ID" "$role" "$index" 2>/dev/null || true)"
+    case "$text" in
+    *"-javaagent:$agent"*) ;;
+    *) bad="$bad $role/$index:no-javaagent-in-log" ;;
+    esac
+  done <<EOF
+$CK_INV
+EOF
+  if [ "$found" = 0 ]; then
+    sx_verdict_row cluster.trace SKIP count "the inventory holds no HBase server"
+  elif [ -n "$bad" ]; then
+    sx_verdict_row cluster.trace FAIL count "the trace agent settings are wrong:$bad"
+  else
+    sx_verdict_row cluster.trace PASS count "$found HBase servers load $agent with the sampler" \
+      "parentbased_always_off"
+  fi
 }
 
 # Copies the unified GC log written by the image for each JVM instance into logs/gc/ using
@@ -1030,7 +1106,8 @@ px_cli_parse "$@"
   px_die "$PX_EXIT_USAGE" "PX_THRESHOLDS_FILE is unset: suites/check-cluster.sh merges and names it"
 CK_RUN="$(px_out_resolve "$PX_RUN_DIR")" || exit $?
 [ -d "$CK_RUN" ] || px_die "$PX_EXIT_USAGE" "PX_RUN_DIR names no directory: $CK_RUN"
-px_plan check wrapper restart oom log gc resources recovery post_recovery && exit "$PX_EXIT_OK"
+px_plan check wrapper restart oom log trace gc resources recovery post_recovery &&
+  exit "$PX_EXIT_OK"
 CK_REC="$CK_RUN/run-record.tsv"
 export PX_RUN_DIR="$CK_RUN" PX_RECORD_SOURCE=check:cluster
 # As recorded in the run manifest, the run start timestamp is the first stage timestamp emitted by
@@ -1042,6 +1119,7 @@ ck_wrapper
 ck_restart
 ck_oom
 ck_log
+ck_trace
 ck_gc
 ck_resources
 ck_recovery
