@@ -43,6 +43,7 @@ import java.util.stream.Stream;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.regionserver.BloomType;
 import org.apache.hadoop.hbase.util.Bytes;
+import org.apache.hadoop.hbase.util.VersionInfo;
 import org.apache.phoenix.coprocessor.PagingRegionScanner;
 import org.apache.phoenix.hbase.index.IndexRegionObserver;
 import org.apache.phoenix.jdbc.PhoenixConnection;
@@ -65,6 +66,10 @@ import org.apache.phoenix.thirdparty.com.google.common.collect.Maps;
 @Category(NeedsOwnMiniClusterTest.class)
 public class ServerPagingIT extends ParallelStatsDisabledIT {
   private static final Random RAND = new Random(11);
+  private static final boolean IS_HBASE_3_OR_ABOVE =
+          VersionInfo.compareVersion(VersionInfo.getVersion(), "3.0.0") >= 0;
+  // HBase 3.0 sends an initial MVCC probe dummy RPC and reopens the scanner (+2 RPCs per scan).
+  private static final int MVCC_PROBE_OVERHEAD_RPCS = IS_HBASE_3_OR_ABOVE ? 2 : 0;
 
   @BeforeClass
   public static synchronized void doSetup() throws Exception {
@@ -270,7 +275,7 @@ public class ServerPagingIT extends ParallelStatsDisabledIT {
         assertEquals(6, numRows);
         long numRpcs = getMetricValue(metrics, MetricType.COUNT_RPC_CALLS);
         // 3 regions * (2 rows per region + 1 scanner open with page timeout set to 0 ms)
-        assertEquals(9, numRpcs);
+        assertEquals(3 * (3 + MVCC_PROBE_OVERHEAD_RPCS), numRpcs);
       }
     }
   }
@@ -709,7 +714,7 @@ public class ServerPagingIT extends ParallelStatsDisabledIT {
     long numRpc = getMetricValue(metrics, MetricType.COUNT_RPC_CALLS);
     // with 0ms page timeout every row whether it is valid or a delete marker will generate a page
     // timeout so the number of rpcs will be row count + 1
-    assertEquals(rowCount + 1, numRpc);
+    assertEquals(rowCount + 1 + MVCC_PROBE_OVERHEAD_RPCS, numRpc);
 
     // aggregate query
     rs = stmt.executeQuery("SELECT count(*) FROM " + tableName);
@@ -718,7 +723,7 @@ public class ServerPagingIT extends ParallelStatsDisabledIT {
     assertFalse(rs.next());
     metrics = PhoenixRuntime.getRequestReadMetricInfo(rs);
     numRpc = getMetricValue(metrics, MetricType.COUNT_RPC_CALLS);
-    assertEquals(rowCount + 1, numRpc);
+    assertEquals(rowCount + 1 + MVCC_PROBE_OVERHEAD_RPCS, numRpc);
 
     // aggregate query with a filter
     rs = stmt.executeQuery("SELECT count(*) FROM " + tableName + " where Z % 4 = 0");
@@ -727,7 +732,7 @@ public class ServerPagingIT extends ParallelStatsDisabledIT {
     assertFalse(rs.next());
     metrics = PhoenixRuntime.getRequestReadMetricInfo(rs);
     numRpc = getMetricValue(metrics, MetricType.COUNT_RPC_CALLS);
-    assertEquals(rowCount + 1, numRpc);
+    assertEquals(rowCount + 1 + MVCC_PROBE_OVERHEAD_RPCS, numRpc);
   }
 
   @Test

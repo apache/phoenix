@@ -147,6 +147,7 @@ public class ScanningResultIterator implements ResultIterator {
     try {
       Result result = scanner.next();
       while (result != null && (result.isEmpty() || isDummy(result))) {
+        boolean isMvccProbeDummy = false;
         if (isDummy(result) && CompatUtil.getMvccReadPoint(scan) < 0) {
           Cell cell = result.rawCells()[0];
           if (cell.getValueLength() == Bytes.SIZEOF_LONG) {
@@ -154,13 +155,16 @@ public class ScanningResultIterator implements ResultIterator {
                     Bytes.toLong(cell.getValueArray(), cell.getValueOffset(), cell.getValueLength());
             CompatUtil.setMvccReadPoint(scan, mvccReadPoint);
             if (htable != null && mvccReadPoint >= 0) {
+              isMvccProbeDummy = true;
               scanner.close();
               populateProbeScannerMetrics();
               scanner = htable.getScanner(scan);
             }
           }
         }
-        dummyRowCounter += 1;
+        if (!isMvccProbeDummy) {
+          dummyRowCounter += 1;
+        }
         long timeOutForScan = maxQueryEndTime - EnvironmentEdgeManager.currentTimeMillis();
         if (!context.getHasFirstValidResult() && timeOutForScan < 0) {
           throw new SQLExceptionInfo.Builder(OPERATION_TIMED_OUT)
