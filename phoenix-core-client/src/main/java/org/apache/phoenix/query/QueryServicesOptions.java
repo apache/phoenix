@@ -145,7 +145,6 @@ import org.apache.phoenix.schema.PIndexState;
 import org.apache.phoenix.schema.PTable.ImmutableStorageScheme;
 import org.apache.phoenix.schema.PTable.QualifierEncodingScheme;
 import org.apache.phoenix.schema.PTableRefFactory;
-import org.apache.phoenix.trace.util.Tracing;
 import org.apache.phoenix.transaction.TransactionFactory;
 import org.apache.phoenix.util.DateUtil;
 import org.apache.phoenix.util.ReadOnlyProps;
@@ -295,7 +294,7 @@ public class QueryServicesOptions {
    * Configuration key to overwrite the tablename that should be used as the target table
    */
   public static final String DEFAULT_TRACING_STATS_TABLE_NAME = "SYSTEM.TRACING_STATS";
-  public static final String DEFAULT_TRACING_FREQ = Tracing.Frequency.NEVER.getKey();
+  public static final String DEFAULT_TRACING_FREQ = "never";
   public static final double DEFAULT_TRACING_PROBABILITY_THRESHOLD = 0.05;
 
   public static final int DEFAULT_STATS_UPDATE_FREQ_MS = 15 * 60000; // 15min
@@ -515,7 +514,7 @@ public class QueryServicesOptions {
   public static final Boolean DEFAULT_CQSI_THREAD_POOL_ALLOW_CORE_THREAD_TIMEOUT = true;
   public static final Boolean DEFAULT_CQSI_THREAD_POOL_METRICS_ENABLED = false;
   public static final int DEFAULT_CDC_TTL_MUTATION_MAX_RETRIES = 5;
-  public static final int DEFAULT_CDC_TTL_MUTATION_BATCH_SIZE = 50;
+  public static final int DEFAULT_CDC_TTL_MUTATION_BATCH_SIZE = 500;
   public static final int DEFAULT_CDC_TTL_SHARED_CACHE_EXPIRY_SECONDS = 1200;
 
   public static final long DEFAULT_PHOENIX_CDC_STREAM_PARTITION_EXPIRY_MIN_AGE_MS =

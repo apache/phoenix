@@ -232,7 +232,7 @@ import org.apache.phoenix.schema.types.PUnsignedTime;
 import org.apache.phoenix.schema.types.PUnsignedTimestamp;
 import org.apache.phoenix.util.SchemaUtil;
 import org.apache.phoenix.parse.LikeParseNode.LikeType;
-import org.apache.phoenix.trace.util.Tracing;
+import org.apache.phoenix.trace.PhoenixTracing;
 import org.apache.phoenix.parse.AddJarsStatement;
 import org.apache.phoenix.parse.ExplainOptions;
 }
@@ -667,8 +667,9 @@ create_cdc_node returns [CreateCDCStatement ret]
     :   CREATE CDC (IF NOT ex=EXISTS)? o=cdc_name ON t=from_table_name
         (INCLUDE LPAREN v=cdc_change_scopes RPAREN)?
         (p=fam_properties)?
+        (SPLIT ON s=value_expression_list)?
         {
-            ret = factory.createCDC(o, t, v, p, ex != null, getBindCount());
+            ret = factory.createCDC(o, t, v, p, s, ex != null, getBindCount());
         }
     ;
 
@@ -803,7 +804,7 @@ alter_index_node returns [AlterIndexStatement ret]
 // Parse a trace statement.
 trace_node returns [TraceStatement ret]
     :   TRACE ((flag = ON  ( WITH SAMPLING s = sampling_rate)?) | flag = OFF)
-       {ret = factory.trace(Tracing.isTraceOn(flag.getText()), s == null ? Tracing.isTraceOn(flag.getText()) ? 1.0 : 0.0 : (((BigDecimal)s.getValue())).doubleValue());}
+       {ret = factory.trace(PhoenixTracing.isTraceOn(flag.getText()), s == null ? PhoenixTracing.isTraceOn(flag.getText()) ? 1.0 : 0.0 : (((BigDecimal)s.getValue())).doubleValue());}
     ;
 
 // Parse a create function statement.
