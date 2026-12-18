@@ -39,6 +39,7 @@ import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.commons.lang3.RandomUtils;
+import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.client.RetriesExhaustedException;
 import org.apache.phoenix.end2end.NeedsOwnMiniClusterTest;
 import org.apache.phoenix.exception.PhoenixIOException;
@@ -480,9 +481,13 @@ public class HighAvailabilityGroupIT extends HABaseIT {
     CLUSTERS.createTableOnClusterPair(haGroup, tableName);
 
     final String jdbcUrlToCluster1 = CLUSTERS.getJdbcUrl1(haGroup);
+    // With the default retries, the connection to the stopped master retries for longer than the
+    // test timeout. Few retries make the expected failure fast.
+    final Properties fewRetriesProps = new Properties();
+    fewRetriesProps.setProperty(HConstants.HBASE_CLIENT_RETRIES_NUMBER, "1");
     CLUSTERS.doTestWhenOneZKDown(CLUSTERS.getHBaseCluster1(), () -> {
       try {
-        DriverManager.getConnection(jdbcUrlToCluster1);
+        DriverManager.getConnection(jdbcUrlToCluster1, fewRetriesProps);
       } catch (SQLException e) {
         LOG.info("Got expected IOException when creating Phoenix connection", e);
       }
