@@ -589,20 +589,40 @@ public class PhoenixSyncTableMapperTest {
   }
 
   @Test
-  public void testPointKeyOfRecoversTheKeyFromItsPointRange() {
+  public void testInclusiveEndOfRecoversTheEndOfAClosedRange() {
     byte[] key = { 'a', 0x00, (byte) 0xFF };
-    KeyRange pointRange = KeyRange.getKeyRange(key, Bytes.add(key, new byte[] { 0 }));
-    assertArrayEquals(key, PhoenixSyncTableMapper.pointKeyOf(pointRange));
+    assertArrayEquals("A key is the range [K, K]", key,
+      PhoenixSyncTableMapper.inclusiveEndOf(closedRange(key, key)));
+
+    byte[] lo = Bytes.toBytes("b");
+    byte[] hi = Bytes.toBytes("f");
+    assertArrayEquals(hi, PhoenixSyncTableMapper.inclusiveEndOf(closedRange(lo, hi)));
+
+    byte[] hiEndingInZero = { 'f', 0x00 };
+    assertArrayEquals("Only the one appended 0x00 is stripped", hiEndingInZero,
+      PhoenixSyncTableMapper.inclusiveEndOf(closedRange(lo, hiEndingInZero)));
   }
 
   @Test
-  public void testPointKeyOfRejectsARangeThatIsNotAPoint() {
+  public void testInclusiveEndOfRejectsARangeThatIsNotClosed() {
+    byte[] a = Bytes.toBytes("a");
+    byte[] z = Bytes.toBytes("z");
+    assertRejected("A region window [a, zz) does not end in 0x00",
+      KeyRange.getKeyRange(a, Bytes.toBytes("zz")));
+    assertRejected("An unbounded lower end is not a row-key range",
+      KeyRange.getKeyRange(HConstants.EMPTY_START_ROW, Bytes.add(z, new byte[] { 0 })));
+  }
+
+  private static KeyRange closedRange(byte[] lo, byte[] hi) {
+    return KeyRange.getKeyRange(lo, Bytes.add(hi, new byte[] { 0 }));
+  }
+
+  private static void assertRejected(String why, KeyRange keyRange) {
     try {
-      PhoenixSyncTableMapper
-        .pointKeyOf(KeyRange.getKeyRange(Bytes.toBytes("a"), Bytes.toBytes("z")));
-      fail("Expected a window range to be rejected");
+      PhoenixSyncTableMapper.inclusiveEndOf(keyRange);
+      fail(why);
     } catch (IllegalStateException e) {
-      assertTrue(e.getMessage(), e.getMessage().contains("point range"));
+      assertTrue(e.getMessage(), e.getMessage().contains("hi + 0x00"));
     }
   }
 }

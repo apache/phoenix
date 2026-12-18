@@ -168,8 +168,8 @@ public class PhoenixSyncTableMapper
     }
 
     if (isRowKeyMode) {
-      LOGGER.info("Mapper processing split with {} row keys for table {}", regionKeyRanges.size(),
-        tableName);
+      LOGGER.info("Mapper processing split with {} row keys or ranges for table {}",
+        regionKeyRanges.size(), tableName);
     } else if (split.isCoalesced()) {
       LOGGER.info("Mapper processing coalesced split with {} regions for table {}",
         regionKeyRanges.size(), tableName);
@@ -203,8 +203,8 @@ public class PhoenixSyncTableMapper
    * processed chunks from checkpoint table, resumes from check pointed progress and records final
    * status for chunks & mapper (VERIFIED/MISMATCHED).
    * <p>
-   * In row-key mode each record is one operator-supplied row key instead of a region, and is
-   * handled by {@link #processRowKey}.
+   * In row-key mode each record is one operator-supplied row key or range instead of a region, and
+   * is handled by {@link #processRowRange}.
    */
   @Override
   protected void map(NullWritable key, DBInputFormat.NullDBWritable value, Context context)
@@ -218,7 +218,7 @@ public class PhoenixSyncTableMapper
     try {
       KeyRange keyRange = regionKeyRanges.get(currentRangeIndex++);
       if (isRowKeyMode) {
-        processRowKey(pointKeyOf(keyRange), context);
+        processRowRange(keyRange.getLowerRange(), inclusiveEndOf(keyRange), context);
         logKeyProgress();
         return;
       }
@@ -889,19 +889,21 @@ public class PhoenixSyncTableMapper
   }
 
   /**
-   * Recovers the row key from a row-key-mode split range. The input format scans key K as the point
-   * range {@code [K, K + 0x00)}, because {@code KeyRange.getKeyRange(K, K)} would collapse to the
-   * empty range, so K is the lower bound. Anything else means the split was not built by row-key
-   * mode, and repairing only its lower bound would silently leave the rest of the range unchecked.
+   * Recovers the inclusive end of a row-key-mode split range. The input format scans the closed
+   * range [lo, hi] as {@code [lo, hi + 0x00)}, the HBase form of an inclusive stop, so hi is the
+   * upper bound minus its last byte. A single key K is the range [K, K]. Anything else was not
+   * built by row-key mode, and repairing it would silently check the wrong rows. An inverted pair
+   * never gets here: {@code KeyRange} turns it into the empty range, which fails the same check.
    */
-  static byte[] pointKeyOf(KeyRange keyRange) {
-    byte[] key = keyRange.getLowerRange();
-    if (!Bytes.equals(keyRange.getUpperRange(), Bytes.add(key, new byte[] { 0 }))) {
+  static byte[] inclusiveEndOf(KeyRange keyRange) {
+    byte[] lower = keyRange.getLowerRange();
+    byte[] upper = keyRange.getUpperRange();
+    if (lower.length == 0 || upper.length == 0 || upper[upper.length - 1] != 0) {
       throw new IllegalStateException(
-        String.format("Row-key mode expected the point range [K, K+0x00) but got [%s, %s)",
-          Bytes.toStringBinary(key), Bytes.toStringBinary(keyRange.getUpperRange())));
+        String.format("Row-key mode expected a range [lo, hi + 0x00) but got [%s, %s)",
+          Bytes.toStringBinary(lower), Bytes.toStringBinary(upper)));
     }
-    return key;
+    return Bytes.head(upper, upper.length - 1);
   }
 
   /**
@@ -956,18 +958,20 @@ public class PhoenixSyncTableMapper
   }
 
   /**
-   * Compares and repairs one row key as a single-row chunk: {@code repair()} scans [K, K] on both
-   * clusters, so one side may return no row and the other one. The result is classified, its drift
-   * is added to the job counters, and a {@code Type.ROW} checkpoint with START=END=K is written
-   * (see {@link #shouldWriteKeyCheckpoint}). The checkpoint COUNTERS string carries 0 source and
-   * target rows, since no chunk hash is taken in this mode.
-   * @param key     The row key, as recovered by {@link #pointKeyOf}
+   * Compares and repairs one row key or key range as a single chunk, inclusive at both ends:
+   * {@code repair()} scans [start, end] on both clusters, so one side may return no row and the
+   * other one. A key is the range [K, K]. The result is classified, its drift is added to the job
+   * counters, and a {@code Type.ROW} checkpoint with START=start and END=end is written (see
+   * {@link #shouldWriteKeyCheckpoint}). The checkpoint COUNTERS string carries 0 source and target
+   * rows, since no chunk hash is taken in this mode.
+   * @param start   First row key of the range
+   * @param end     Last row key of the range, included
    * @param context Mapper context for counters and progress
    */
-  private void processRowKey(byte[] key, Context context) throws SQLException {
+  private void processRowRange(byte[] start, byte[] end, Context context) throws SQLException {
     Timestamp startTime = new Timestamp(System.currentTimeMillis());
     ChunkRepairRequest request =
-      new ChunkRepairRequest(key, key, key, key, true, true, 0L, 0L, startTime, isDryRun);
+      new ChunkRepairRequest(start, end, start, end, true, true, 0L, 0L, startTime, isDryRun);
     ChunkRepairResult result = chunkRepairer.repair(request, context::progress);
     DriftCounters drift = result.drift;
     addDriftToCounters(drift, context);
@@ -976,9 +980,9 @@ public class PhoenixSyncTableMapper
     SyncCounters outcomeCounter = keyCounter(status);
     if (!shouldWriteKeyCheckpoint(status, isDryRun)) {
       LOGGER.warn(
-        "Dry-run read failed for row key {} on table {}. No checkpoint is written, so a re-run "
-          + "reads it again.",
-        Bytes.toStringBinary(key), tableName);
+        "Dry-run read failed for row range [{}, {}] on table {}. No checkpoint is written, so a "
+          + "re-run reads it again.",
+        Bytes.toStringBinary(start), Bytes.toStringBinary(end), tableName);
       context.getCounter(outcomeCounter).increment(1);
       return;
     }
@@ -990,7 +994,7 @@ public class PhoenixSyncTableMapper
       new PhoenixSyncTableCheckpointOutputRow.Builder().setTableName(tableName)
         .setTargetCluster(targetZkQuorum).setType(PhoenixSyncTableCheckpointOutputRow.Type.ROW)
         .setFromTime(fromTime).setToTime(toTime).setTenantId(tenantId).setIsDryRun(isDryRun)
-        .setStartRowKey(key).setEndRowKey(key).setStatus(status).setExecutionStartTime(startTime)
+        .setStartRowKey(start).setEndRowKey(end).setStatus(status).setExecutionStartTime(startTime)
         .setExecutionEndTime(result.endTime).setCounters(counters).build(),
       outcomeCounter, context);
   }
@@ -1009,15 +1013,15 @@ public class PhoenixSyncTableMapper
   }
 
   /**
-   * Logs how many keys of this split are done, every {@link #KEY_PROGRESS_LOG_INTERVAL} keys and at
-   * the last one. Row-key mode demotes the per-call repair lines to DEBUG, so this is the INFO
-   * progress signal.
+   * Logs how many keys or ranges of this split are done, every {@link #KEY_PROGRESS_LOG_INTERVAL}
+   * and at the last one. Row-key mode demotes the per-call repair lines to DEBUG, so this is the
+   * INFO progress signal.
    */
   private void logKeyProgress() {
     int total = regionKeyRanges.size();
     if (currentRangeIndex % KEY_PROGRESS_LOG_INTERVAL == 0 || currentRangeIndex == total) {
-      LOGGER.info("Processed {}/{} row keys from split for table {}", currentRangeIndex, total,
-        tableName);
+      LOGGER.info("Processed {}/{} row keys or ranges from split for table {}", currentRangeIndex,
+        total, tableName);
     }
   }
 

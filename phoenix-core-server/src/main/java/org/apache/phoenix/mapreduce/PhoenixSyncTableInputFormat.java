@@ -25,7 +25,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeSet;
+import java.util.TreeMap;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.HRegionLocation;
@@ -54,8 +54,8 @@ import org.slf4j.LoggerFactory;
  * split).
  * <p>
  * In row-key mode (see {@link PhoenixSyncTableTool#isPhoenixSyncTableRowKeyMode}) the splits are
- * built from the operator's row keys instead of region boundaries: every key becomes a one-row
- * range, and the same record reader then runs {@code map()} once per key.
+ * built from the operator's row keys and ranges instead of region boundaries: every key or range
+ * becomes one scan, and the same record reader then runs {@code map()} once per scan.
  */
 public class PhoenixSyncTableInputFormat extends PhoenixInputFormat<DBWritable> {
 
@@ -67,6 +67,8 @@ public class PhoenixSyncTableInputFormat extends PhoenixInputFormat<DBWritable> 
   // rather than failing the job, since split coalescing is an optimisation, not a correctness
   // requirement.
   static final String UNKNOWN_SERVER = "UNKNOWN_SERVER";
+
+  private static final byte[] ZERO_BYTE = { 0 };
 
   public PhoenixSyncTableInputFormat() {
     super();
@@ -370,14 +372,15 @@ public class PhoenixSyncTableInputFormat extends PhoenixInputFormat<DBWritable> 
   }
 
   /**
-   * Row-key mode: builds splits from the operator's row keys instead of region boundaries. Keys
-   * already checkpointed by an earlier run are dropped, the rest are grouped by the RegionServer
-   * that hosts them, and each group is cut into splits of at most
-   * {@link PhoenixSyncTableTool#PHOENIX_SYNC_TABLE_ROW_KEYS_PER_SPLIT} keys.
+   * Row-key mode: builds splits from the operator's row keys and ranges instead of region
+   * boundaries. Overlapping inputs are merged and those already checkpointed by an earlier run are
+   * dropped. The rest are grouped by the RegionServer that hosts their first row. Row keys are cut
+   * into splits of at most {@link PhoenixSyncTableTool#PHOENIX_SYNC_TABLE_ROW_KEYS_PER_SPLIT}, and
+   * every range of more than one key gets a split of its own.
    * <p>
    * The query plan, SCN, snapshot and region-size work of {@code super.getSplits} is skipped: the
    * mapper only reads the key ranges from the split and everything else from the configuration.
-   * @return Splits to run, empty if every key was already processed
+   * @return Splits to run, empty if every key and range was already processed
    */
   private List<InputSplit> getRowKeySplits(Configuration conf) throws IOException {
     String tableName = PhoenixSyncTableTool.getPhoenixSyncTableName(conf);
@@ -387,26 +390,26 @@ public class PhoenixSyncTableInputFormat extends PhoenixInputFormat<DBWritable> 
     boolean isDryRun = PhoenixSyncTableTool.getPhoenixSyncTableDryRun(conf);
     String tenantId = PhoenixConfigurationUtil.getTenantId(conf);
 
-    List<byte[]> requestedKeys = sortAndDedup(RowKeyParser.readKeys(conf));
-    LOGGER.info("Row-key mode for table {}: {} distinct row keys requested", tableName,
-      requestedKeys.size());
+    List<RowKeyRange> requested = normalizeRanges(RowKeyParser.readRanges(conf));
+    LOGGER.info("Row-key mode for table {}: {} row keys or ranges requested", tableName,
+      requested.size());
     try (Connection conn = ConnectionUtil.getInputConnection(conf)) {
       PhoenixSyncTableOutputRepository repository = new PhoenixSyncTableOutputRepository(conn);
-      List<byte[]> processedKeys = repository.getProcessedRowKeys(tableName, targetZkQuorum,
+      List<RowKeyRange> processed = repository.getProcessedRowRanges(tableName, targetZkQuorum,
         fromTime, toTime, tenantId, isDryRun);
-      List<byte[]> pendingKeys = dropCheckpointedKeys(requestedKeys, processedKeys);
-      LOGGER.info("Row-key mode for table {}: {} of {} keys already checkpointed, {} remaining",
-        tableName, requestedKeys.size() - pendingKeys.size(), requestedKeys.size(),
-        pendingKeys.size());
-      if (pendingKeys.isEmpty()) {
+      List<RowKeyRange> pending = dropContained(requested, processed);
+      LOGGER.info(
+        "Row-key mode for table {}: {} of {} row keys or ranges already checkpointed, {} remaining",
+        tableName, requested.size() - pending.size(), requested.size(), pending.size());
+      if (pending.isEmpty()) {
         return new ArrayList<>();
       }
       PhoenixConnection pConn = conn.unwrap(PhoenixConnection.class);
       byte[] physicalTableName = pConn.getTable(tableName).getPhysicalName().getBytes();
       List<InputSplit> splits =
-        buildKeySplits(conf, pendingKeys, pConn.getQueryServices(), physicalTableName);
-      LOGGER.info("Row-key mode for table {}: {} keys in {} splits", tableName, pendingKeys.size(),
-        splits.size());
+        buildKeySplits(conf, pending, pConn.getQueryServices(), physicalTableName);
+      LOGGER.info("Row-key mode for table {}: {} row keys or ranges in {} splits", tableName,
+        pending.size(), splits.size());
       return splits;
     } catch (SQLException e) {
       throw new IOException(
@@ -416,62 +419,94 @@ public class PhoenixSyncTableInputFormat extends PhoenixInputFormat<DBWritable> 
   }
 
   /**
-   * Sorts keys in unsigned byte order, the order HBase stores rows in, and collapses duplicates.
+   * Sorts ranges by start in unsigned byte order, the order HBase stores rows in, and merges ranges
+   * that overlap or touch, so that every row is handled by one range only. A key inside a range
+   * disappears into it and duplicates collapse. Two ranges touch when the second starts right where
+   * the first ends, at {@code end + 0x00}.
    */
-  static List<byte[]> sortAndDedup(List<byte[]> keys) {
-    TreeSet<byte[]> sorted = new TreeSet<>(Bytes.BYTES_COMPARATOR);
-    sorted.addAll(keys);
-    return new ArrayList<>(sorted);
+  static List<RowKeyRange> normalizeRanges(List<RowKeyRange> ranges) {
+    List<RowKeyRange> sorted = new ArrayList<>(ranges);
+    sorted.sort((a, b) -> Bytes.compareTo(a.getStart(), b.getStart()));
+    List<RowKeyRange> merged = new ArrayList<>(sorted.size());
+    for (RowKeyRange range : sorted) {
+      int last = merged.size() - 1;
+      if (
+        last >= 0
+          && Bytes.compareTo(range.getStart(), Bytes.add(merged.get(last).getEnd(), ZERO_BYTE)) <= 0
+      ) {
+        if (Bytes.compareTo(range.getEnd(), merged.get(last).getEnd()) > 0) {
+          merged.set(last, RowKeyRange.of(merged.get(last).getStart(), range.getEnd()));
+        }
+      } else {
+        merged.add(range);
+      }
+    }
+    return merged;
   }
 
   /**
-   * Removes the keys that already have a checkpoint, keeping the order of {@code keys}.
-   * @param keys         Requested keys
-   * @param checkpointed Keys from the checkpoint table, in any order
-   * @return The keys that still need processing
+   * Removes the requested ranges that checkpoints already cover, keeping the order of
+   * {@code requested}. A range is covered if the checkpointed ranges together contain all of it. A
+   * range that is only partly covered is kept whole, and so processed again, which is safe because
+   * repair is idempotent.
+   * @param requested    Requested ranges, as returned by {@link #normalizeRanges}
+   * @param checkpointed Checkpointed ranges, in any order, possibly overlapping
+   * @return The ranges that still need processing
    */
-  static List<byte[]> dropCheckpointedKeys(List<byte[]> keys, List<byte[]> checkpointed) {
-    TreeSet<byte[]> done = new TreeSet<>(Bytes.BYTES_COMPARATOR);
-    done.addAll(checkpointed);
-    List<byte[]> pending = new ArrayList<>(keys.size());
-    for (byte[] key : keys) {
-      if (!done.contains(key)) {
-        pending.add(key);
+  static List<RowKeyRange> dropContained(List<RowKeyRange> requested,
+    List<RowKeyRange> checkpointed) {
+    TreeMap<byte[], RowKeyRange> doneByStart = new TreeMap<>(Bytes.BYTES_COMPARATOR);
+    for (RowKeyRange done : normalizeRanges(checkpointed)) {
+      doneByStart.put(done.getStart(), done);
+    }
+    List<RowKeyRange> pending = new ArrayList<>(requested.size());
+    for (RowKeyRange range : requested) {
+      // The checkpointed ranges are disjoint, so only the last one starting at or before this
+      // range can contain it
+      Map.Entry<byte[], RowKeyRange> candidate = doneByStart.floorEntry(range.getStart());
+      if (candidate == null || !candidate.getValue().contains(range)) {
+        pending.add(range);
       }
     }
     return pending;
   }
 
   /**
-   * The scan for exactly one row: {@code [key, key + 0x00)}. A scan with start equal to stop is not
-   * used because {@code KeyRange.getKeyRange(k, k)} collapses it to the empty range, which would
-   * lose the key. The mapper reads the key back from the lower bound of the range.
+   * The scan for a closed range: {@code [start, end + 0x00)}, the HBase form of "up to and
+   * including end". A scan with start equal to stop is not used for a single key because
+   * {@code KeyRange.getKeyRange(k, k)} collapses it to the empty range, which would lose the key.
+   * The mapper reads the bounds back from the split (see
+   * {@link PhoenixSyncTableMapper#inclusiveEndOf}).
    */
-  static Scan pointScan(byte[] key) {
-    return new Scan().withStartRow(key, true).withStopRow(Bytes.add(key, new byte[] { 0 }), false);
+  static Scan rangeScan(RowKeyRange range) {
+    return new Scan().withStartRow(range.getStart(), true)
+      .withStopRow(Bytes.add(range.getEnd(), ZERO_BYTE), false);
   }
 
   /**
-   * Groups sorted keys by hosting RegionServer and cuts each group into splits. Region lookups are
-   * made once per region, not once per key: because the keys are sorted, the region found for one
-   * key is reused until a key falls outside it.
+   * Groups sorted ranges by the RegionServer that hosts their first row and builds the splits.
+   * Region lookups are made once per region, not once per range: because the ranges are sorted, the
+   * region found for one start is reused until a start falls outside it. A range that crosses
+   * regions is read by one mapper, from the server of its first row.
    * @param conf              Job configuration, for the keys-per-split cap and split ordering
-   * @param sortedKeys        Distinct keys in ascending unsigned order
+   * @param sortedRanges      Disjoint ranges in ascending unsigned order
    * @param queryServices     ConnectionQueryServices for querying region locations
    * @param physicalTableName Physical HBase table name
-   * @return Splits holding one point scan per key, at most the configured number of keys each
+   * @return Splits holding one scan per range, with at most the configured number of single keys
+   *         per split and every longer range alone
    */
-  List<InputSplit> buildKeySplits(Configuration conf, List<byte[]> sortedKeys,
+  List<InputSplit> buildKeySplits(Configuration conf, List<RowKeyRange> sortedRanges,
     ConnectionQueryServices queryServices, byte[] physicalTableName)
     throws IOException, SQLException {
     int keysPerSplit = PhoenixSyncTableTool.getPhoenixSyncTableRowKeysPerSplit(conf);
 
-    Map<String, List<byte[]>> keysByServer = new LinkedHashMap<>();
-    // The region the previous key landed in. Not cached when the lookup gave no region info.
+    Map<String, List<RowKeyRange>> rangesByServer = new LinkedHashMap<>();
+    // The region the previous range started in. Not cached when the lookup gave no region info.
     byte[] regionStart = null;
     byte[] regionEnd = null;
     String regionServer = null;
-    for (byte[] key : sortedKeys) {
+    for (RowKeyRange range : sortedRanges) {
+      byte[] key = range.getStart();
       if (regionServer == null || !isInRegion(key, regionStart, regionEnd)) {
         HRegionLocation location = queryServices.getTableRegionLocation(physicalTableName, key);
         String serverName = resolveServerName(location, key);
@@ -483,25 +518,32 @@ public class PhoenixSyncTableInputFormat extends PhoenixInputFormat<DBWritable> 
           regionEnd = region.getEndKey();
           regionServer = serverName;
         }
-        keysByServer.computeIfAbsent(serverName, k -> new ArrayList<>()).add(key);
+        rangesByServer.computeIfAbsent(serverName, k -> new ArrayList<>()).add(range);
       } else {
-        keysByServer.get(regionServer).add(key);
+        rangesByServer.get(regionServer).add(range);
       }
     }
 
     List<InputSplit> splits = new ArrayList<>();
-    for (Map.Entry<String, List<byte[]>> entry : keysByServer.entrySet()) {
-      List<byte[]> serverKeys = entry.getValue();
+    for (Map.Entry<String, List<RowKeyRange>> entry : rangesByServer.entrySet()) {
       String locationHint = locationHint(entry.getKey());
-      for (int from = 0; from < serverKeys.size(); from += keysPerSplit) {
-        List<byte[]> chunk =
-          serverKeys.subList(from, Math.min(from + keysPerSplit, serverKeys.size()));
-        List<Scan> scans = new ArrayList<>(chunk.size());
-        for (byte[] key : chunk) {
-          scans.add(pointScan(key));
+      List<Scan> keyScans = new ArrayList<>();
+      for (RowKeyRange range : entry.getValue()) {
+        if (range.isPoint()) {
+          keyScans.add(rangeScan(range));
+          if (keyScans.size() == keysPerSplit) {
+            splits.add(new PhoenixInputSplit(keyScans, keyScans.size(), locationHint));
+            keyScans = new ArrayList<>();
+          }
+        } else {
+          List<Scan> scans = new ArrayList<>(1);
+          scans.add(rangeScan(range));
+          splits.add(new PhoenixInputSplit(scans, 1, locationHint));
         }
+      }
+      if (!keyScans.isEmpty()) {
         // The length is only a weight for scheduling, so the number of keys will do
-        splits.add(new PhoenixInputSplit(scans, chunk.size(), locationHint));
+        splits.add(new PhoenixInputSplit(keyScans, keyScans.size(), locationHint));
       }
     }
     if (PhoenixConfigurationUtil.isMRRandomizeMapperExecutionOrder(conf)) {

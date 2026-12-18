@@ -34,6 +34,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.HRegionLocation;
@@ -639,12 +641,38 @@ public class PhoenixSyncTableInputFormatTest {
     return keys;
   }
 
-  private static List<byte[]> keys(String... values) {
-    List<byte[]> keys = new ArrayList<>();
+  private static RowKeyRange range(String start, String end) {
+    return RowKeyRange.of(Bytes.toBytes(start), Bytes.toBytes(end));
+  }
+
+  private static List<RowKeyRange> points(String... values) {
+    List<RowKeyRange> points = new ArrayList<>();
     for (String value : values) {
-      keys.add(Bytes.toBytes(value));
+      points.add(RowKeyRange.point(Bytes.toBytes(value)));
     }
-    return keys;
+    return points;
+  }
+
+  private static void assertRanges(List<RowKeyRange> actual, String... expected) {
+    List<String> strings = new ArrayList<>();
+    for (RowKeyRange range : actual) {
+      strings.add(range.toString());
+    }
+    assertEquals(Arrays.asList(expected), strings);
+  }
+
+  /** Each scan of the split as "start..stop", with the stop row exactly as scanned */
+  private static Set<String> scanBoundsOf(List<InputSplit> splits) {
+    Set<String> bounds = new TreeSet<>();
+    for (InputSplit split : splits) {
+      List<String> scans = new ArrayList<>();
+      for (Scan scan : ((PhoenixInputSplit) split).getScans()) {
+        scans.add(Bytes.toStringBinary(scan.getStartRow()) + ".."
+          + Bytes.toStringBinary(scan.getStopRow()));
+      }
+      bounds.add(String.join(",", scans));
+    }
+    return bounds;
   }
 
   private static void assertKeys(List<byte[]> actual, String... expected) {
@@ -666,43 +694,110 @@ public class PhoenixSyncTableInputFormatTest {
   }
 
   @Test
-  public void testSortAndDedupUsesUnsignedOrderAndCollapsesDuplicates() {
-    List<byte[]> input = new ArrayList<>();
-    input.add(new byte[] { (byte) 0x80 });
-    input.add(new byte[] { 0x7F });
-    input.add(new byte[] { 0x01, 0x00 });
-    input.add(new byte[] { 0x01 });
-    input.add(new byte[] { 0x7F });
+  public void testNormalizeRangesUsesUnsignedOrderAndCollapsesDuplicates() {
+    List<RowKeyRange> input = new ArrayList<>();
+    for (byte[] key : new byte[][] { { (byte) 0x80 }, { 0x7F }, { 0x01, 0x00 }, { 0x01 },
+      { 0x7F } }) {
+      input.add(RowKeyRange.point(key));
+    }
 
-    List<byte[]> result = PhoenixSyncTableInputFormat.sortAndDedup(input);
+    List<RowKeyRange> result = PhoenixSyncTableInputFormat.normalizeRanges(input);
 
-    // 0x80 sorts after 0x7F because bytes compare as unsigned, as HBase stores rows
-    assertEquals(Arrays.asList("\\x01", "\\x01\\x00", "\\x7F", "\\x80"), toStrings(result));
+    // 0x80 sorts after 0x7F because bytes compare as unsigned, as HBase stores rows. \x01 and
+    // \x01\x00 are neighbours, so they merge.
+    assertRanges(result, "[\\x01, \\x01\\x00]", "[\\x7F, \\x7F]", "[\\x80, \\x80]");
   }
 
   @Test
-  public void testDropCheckpointedKeysKeepsOrderAndIgnoresCheckpointOrder() {
-    List<byte[]> requested = keys("a", "b", "c", "d");
+  public void testNormalizeRangesMergesOverlappingRangesAndAbsorbsKeysInside() {
+    List<RowKeyRange> input = new ArrayList<>();
+    input.add(range("m", "p"));
+    input.add(range("a", "d"));
+    input.add(range("c", "f"));
+    input.add(RowKeyRange.point(Bytes.toBytes("e")));
+    input.add(RowKeyRange.point(Bytes.toBytes("n")));
+    input.add(range("b", "c"));
+    input.add(RowKeyRange.point(Bytes.toBytes("z")));
 
-    assertKeys(PhoenixSyncTableInputFormat.dropCheckpointedKeys(requested, keys("d", "b", "x")),
-      "a", "c");
-    assertKeys(PhoenixSyncTableInputFormat.dropCheckpointedKeys(requested, keys()), "a", "b", "c",
-      "d");
-    assertTrue("Nothing is left when every key is checkpointed", PhoenixSyncTableInputFormat
-      .dropCheckpointedKeys(requested, keys("d", "c", "b", "a")).isEmpty());
+    assertRanges(PhoenixSyncTableInputFormat.normalizeRanges(input), "[a, f]", "[m, p]", "[z, z]");
   }
 
   @Test
-  public void testPointScanCoversExactlyOneRow() {
+  public void testNormalizeRangesMergesOnlyRangesThatTouch() {
+    byte[] b = Bytes.toBytes("b");
+    List<RowKeyRange> touching = new ArrayList<>();
+    touching.add(range("a", "b"));
+    // b\x00 is the very next row after b, so nothing lies between the two ranges
+    touching.add(RowKeyRange.of(Bytes.add(b, new byte[] { 0 }), Bytes.toBytes("c")));
+    assertRanges(PhoenixSyncTableInputFormat.normalizeRanges(touching), "[a, c]");
+
+    List<RowKeyRange> apart = new ArrayList<>();
+    apart.add(range("a", "b"));
+    // b\x00\x00 is not in either range, so the ranges must stay two
+    apart.add(RowKeyRange.of(Bytes.add(b, new byte[] { 0, 0 }), Bytes.toBytes("c")));
+    assertEquals(2, PhoenixSyncTableInputFormat.normalizeRanges(apart).size());
+  }
+
+  @Test
+  public void testDropContainedKeepsOrderAndIgnoresCheckpointOrder() {
+    List<RowKeyRange> requested = points("a", "b", "c", "d");
+
+    assertRanges(PhoenixSyncTableInputFormat.dropContained(requested, points("d", "b", "x")),
+      "[a, a]", "[c, c]");
+    assertRanges(PhoenixSyncTableInputFormat.dropContained(requested, points()), "[a, a]", "[b, b]",
+      "[c, c]", "[d, d]");
+    assertTrue("Nothing is left when every key is checkpointed",
+      PhoenixSyncTableInputFormat.dropContained(requested, points("d", "c", "b", "a")).isEmpty());
+  }
+
+  @Test
+  public void testDropContainedDropsOnlyWhatACheckpointFullyCovers() {
+    List<RowKeyRange> checkpointed = new ArrayList<>();
+    checkpointed.add(range("a", "f"));
+    checkpointed.add(RowKeyRange.point(Bytes.toBytes("m")));
+
+    List<RowKeyRange> requested = new ArrayList<>();
+    requested.add(range("b", "d"));
+    requested.add(range("a", "f"));
+    requested.add(range("d", "g"));
+    requested.add(RowKeyRange.point(Bytes.toBytes("f")));
+    requested.add(range("m", "n"));
+    requested.add(RowKeyRange.point(Bytes.toBytes("m")));
+
+    // [d, g] runs past the checkpoint and [m, n] past the one key checkpointed at m, so those two
+    // are processed again, whole
+    assertRanges(PhoenixSyncTableInputFormat.dropContained(requested, checkpointed), "[d, g]",
+      "[m, n]");
+  }
+
+  @Test
+  public void testDropContainedCountsCheckpointsThatTogetherCoverARange() {
+    List<RowKeyRange> checkpointed = new ArrayList<>();
+    checkpointed.add(range("a", "f"));
+    checkpointed.add(range("e", "k"));
+
+    assertTrue("[a, f] and [e, k] overlap, so together they cover [c, j]",
+      PhoenixSyncTableInputFormat.dropContained(Arrays.asList(range("c", "j")), checkpointed)
+        .isEmpty());
+  }
+
+  @Test
+  public void testRangeScanIsClosedAtBothEnds() {
     byte[] key = { 'k', 0x00, (byte) 0xFF };
 
-    Scan scan = PhoenixSyncTableInputFormat.pointScan(key);
+    Scan point = PhoenixSyncTableInputFormat.rangeScan(RowKeyRange.point(key));
 
-    assertArrayEquals(key, scan.getStartRow());
-    assertTrue(scan.includeStartRow());
-    assertArrayEquals("Stop row is the key followed by a zero byte",
-      new byte[] { 'k', 0x00, (byte) 0xFF, 0x00 }, scan.getStopRow());
-    assertFalse(scan.includeStopRow());
+    assertArrayEquals(key, point.getStartRow());
+    assertTrue(point.includeStartRow());
+    assertArrayEquals("Stop row is the last key followed by a zero byte",
+      new byte[] { 'k', 0x00, (byte) 0xFF, 0x00 }, point.getStopRow());
+    assertFalse(point.includeStopRow());
+
+    Scan range = PhoenixSyncTableInputFormat.rangeScan(range("b", "f"));
+
+    assertArrayEquals(Bytes.toBytes("b"), range.getStartRow());
+    assertArrayEquals("The last key is part of the range", new byte[] { 'f', 0x00 },
+      range.getStopRow());
   }
 
   @Test
@@ -713,7 +808,7 @@ public class PhoenixSyncTableInputFormatTest {
       .thenReturn(location);
 
     List<InputSplit> splits = inputFormat.buildKeySplits(keySplitConf(2),
-      keys("a", "b", "c", "d", "e"), mockQueryServices, physicalTableName);
+      points("a", "b", "c", "d", "e"), mockQueryServices, physicalTableName);
 
     assertEquals(3, splits.size());
     assertKeys(keysOf(splits.get(0)), "a", "b");
@@ -734,7 +829,7 @@ public class PhoenixSyncTableInputFormatTest {
       new byte[][] { Bytes.toBytes("c"), Bytes.toBytes("e"), Bytes.toBytes("") });
 
     List<InputSplit> splits = inputFormat.buildKeySplits(keySplitConf(3),
-      keys("a", "b", "c", "d", "e", "f"), mockQueryServices, physicalTableName);
+      points("a", "b", "c", "d", "e", "f"), mockQueryServices, physicalTableName);
 
     assertEquals(3, splits.size());
     assertKeys(keysOf(splits.get(0)), "a", "b", "e");
@@ -746,13 +841,57 @@ public class PhoenixSyncTableInputFormatTest {
   }
 
   @Test
+  public void testBuildKeySplitsGivesEachRangeASplitOfItsOwn() throws Exception {
+    HRegionLocation location = createMockRegionLocation("server1:16020", Bytes.toBytes("a"));
+    when(mockQueryServices.getTableRegionLocation(any(byte[].class), any(byte[].class)))
+      .thenReturn(location);
+    List<RowKeyRange> input = new ArrayList<>();
+    input.add(RowKeyRange.point(Bytes.toBytes("a")));
+    input.add(range("b", "d"));
+    input.add(RowKeyRange.point(Bytes.toBytes("e")));
+    input.add(RowKeyRange.point(Bytes.toBytes("f")));
+    input.add(RowKeyRange.point(Bytes.toBytes("g")));
+
+    List<InputSplit> splits =
+      inputFormat.buildKeySplits(keySplitConf(2), input, mockQueryServices, physicalTableName);
+
+    // The range is not packed with keys, and the keys either side of it are packed as before
+    assertEquals(3, splits.size());
+    assertEquals(
+      new TreeSet<>(Arrays.asList("b..d\\x00", "a..a\\x00,e..e\\x00", "f..f\\x00,g..g\\x00")),
+      scanBoundsOf(splits));
+  }
+
+  @Test
+  public void testBuildKeySplitsPlacesARangeOnTheServerOfItsFirstRow() throws Exception {
+    mockRegions(new String[] { "server1:16020", "server2:16020" },
+      new byte[][] { Bytes.toBytes(""), Bytes.toBytes("m") },
+      new byte[][] { Bytes.toBytes("m"), Bytes.toBytes("") });
+    List<RowKeyRange> input = new ArrayList<>();
+    input.add(range("k", "p"));
+    input.add(RowKeyRange.point(Bytes.toBytes("q")));
+
+    List<InputSplit> splits =
+      inputFormat.buildKeySplits(keySplitConf(10), input, mockQueryServices, physicalTableName);
+
+    assertEquals(2, splits.size());
+    assertEquals("The range starts in the first region and runs into the second", "server1",
+      splits.get(0).getLocations()[0]);
+    assertEquals(new TreeSet<>(Arrays.asList("k..p\\x00")),
+      scanBoundsOf(Arrays.asList(splits.get(0))));
+    assertEquals("server2", splits.get(1).getLocations()[0]);
+    verify(mockQueryServices, times(2)).getTableRegionLocation(any(byte[].class),
+      any(byte[].class));
+  }
+
+  @Test
   public void testBuildKeySplitsLooksUpEachRegionOnce() throws Exception {
     mockRegions(new String[] { "server1:16020", "server2:16020" },
       new byte[][] { Bytes.toBytes(""), Bytes.toBytes("m") },
       new byte[][] { Bytes.toBytes("m"), Bytes.toBytes("") });
 
     List<InputSplit> splits = inputFormat.buildKeySplits(keySplitConf(100),
-      keys("a", "b", "c", "n", "o", "p"), mockQueryServices, physicalTableName);
+      points("a", "b", "c", "n", "o", "p"), mockQueryServices, physicalTableName);
 
     assertEquals(2, splits.size());
     verify(mockQueryServices, times(2)).getTableRegionLocation(any(byte[].class),
@@ -764,7 +903,7 @@ public class PhoenixSyncTableInputFormatTest {
     when(mockQueryServices.getTableRegionLocation(any(byte[].class), any(byte[].class)))
       .thenReturn(null);
 
-    List<InputSplit> splits = inputFormat.buildKeySplits(keySplitConf(10), keys("a", "b"),
+    List<InputSplit> splits = inputFormat.buildKeySplits(keySplitConf(10), points("a", "b"),
       mockQueryServices, physicalTableName);
 
     assertEquals("Keys with no known server still get a split", 1, splits.size());
@@ -779,7 +918,8 @@ public class PhoenixSyncTableInputFormatTest {
       .thenThrow(new SQLException("Simulated RegionServer communication failure"));
 
     try {
-      inputFormat.buildKeySplits(keySplitConf(10), keys("a"), mockQueryServices, physicalTableName);
+      inputFormat.buildKeySplits(keySplitConf(10), points("a"), mockQueryServices,
+        physicalTableName);
       fail("Expected SQLException to be thrown for a genuine cluster error");
     } catch (SQLException e) {
       assertTrue(e.getMessage().contains("Simulated RegionServer communication failure"));
@@ -789,7 +929,8 @@ public class PhoenixSyncTableInputFormatTest {
   @Test
   public void testBuildKeySplitsRejectsKeysPerSplitBelowOne() throws Exception {
     try {
-      inputFormat.buildKeySplits(keySplitConf(0), keys("a"), mockQueryServices, physicalTableName);
+      inputFormat.buildKeySplits(keySplitConf(0), points("a"), mockQueryServices,
+        physicalTableName);
       fail("A cap of 0 can never make progress");
     } catch (IllegalArgumentException e) {
       assertTrue(e.getMessage(),
@@ -800,7 +941,7 @@ public class PhoenixSyncTableInputFormatTest {
   @Test
   public void testBuildKeySplitsWithNoKeysReturnsNoSplits() throws Exception {
     assertTrue(inputFormat
-      .buildKeySplits(keySplitConf(10), keys(), mockQueryServices, physicalTableName).isEmpty());
+      .buildKeySplits(keySplitConf(10), points(), mockQueryServices, physicalTableName).isEmpty());
   }
 
   @Test
@@ -808,9 +949,9 @@ public class PhoenixSyncTableInputFormatTest {
     HRegionLocation location = createMockRegionLocation("server1:16020", Bytes.toBytes("a"));
     when(mockQueryServices.getTableRegionLocation(any(byte[].class), any(byte[].class)))
       .thenReturn(location);
-    List<byte[]> manyKeys = new ArrayList<>();
+    List<RowKeyRange> manyKeys = new ArrayList<>();
     for (int i = 0; i < 20; i++) {
-      manyKeys.add(new byte[] { (byte) i });
+      manyKeys.add(RowKeyRange.point(new byte[] { (byte) i }));
     }
 
     // Off by default: the length is the number of keys, one per split here

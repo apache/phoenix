@@ -3113,6 +3113,162 @@ public class PhoenixSyncTableToolIT {
           "--run-foreground", "--row-key", "\\x80\\x00\\x00\\x4", "--to-time", toTime }));
   }
 
+  /**
+   * A range is repaired as one unit and includes both of its ends. Rows inside it that are missing
+   * on the target, extra on the target, or different are fixed, including the row at the last key.
+   * The rows just before the first key and just after the last key differ too, and stay as they
+   * are. One range is one map() call, one KEYS_REPAIRED, and one checkpoint row.
+   */
+  @Test
+  public void testRowKeyModeRepairsARangeIncludingItsLastKey() throws Exception {
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long ts = base + 1L;
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (1, 'before')");
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (2, 'first')");
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (3, 'alice')");
+    upsertAtScnTarget(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (3, 'bob')");
+    upsertAtScnTarget(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (4, 'extra')");
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (5, 'last')");
+    upsertAtScnSource(ts, "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (6, 'after')");
+    long toTime = waitUntilWallClockPasses(ts);
+
+    Job job = runSyncToolWithRowKeys(uniqueTableName, "--row-keys-file",
+      writeKeyLines(rangeLine(2, 5)), "--from-time", "0", "--to-time", String.valueOf(toTime));
+
+    SyncCountersResult counters = getSyncCounters(job);
+    assertEquals("One map() call for the whole range", 1, counters.taskCreated);
+    assertKeyCounters(counters, 0, 0, 1, 0, 0);
+    assertEquals("ROWS_MISSING_ON_TARGET", 2, counters.rowsMissingOnTarget);
+    assertEquals("ROWS_EXTRA_ON_TARGET", 1, counters.rowsExtraOnTarget);
+    assertEquals("ROWS_CANNOT_REPAIR", 0, counters.rowsCannotRepair);
+
+    assertTargetName(uniqueTableName, 2, "first");
+    assertTargetName(uniqueTableName, 3, "alice");
+    assertTargetRowAbsent(uniqueTableName, 4);
+    assertTargetName(uniqueTableName, 5, "last");
+    assertTargetRowAbsent(uniqueTableName, 1);
+    assertTargetRowAbsent(uniqueTableName, 6);
+
+    Map<List<Integer>, Status> expected = new LinkedHashMap<>();
+    expected.put(Arrays.asList(2, 5), Status.REPAIRED);
+    assertEquals(expected, rowRangeCheckpoints(uniqueTableName));
+  }
+
+  /**
+   * A re-run with the same window skips a range that is already REPAIRED, and also a key or range
+   * that lies inside it. A range that reaches past it is not skipped: it is processed again as a
+   * whole and gets a checkpoint of its own.
+   */
+  @Test
+  public void testRowKeyModeRangeResume() throws Exception {
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long ts = base + 1L;
+    for (int id = 2; id <= 6; id++) {
+      upsertAtScnSource(ts,
+        "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (" + id + ", 'name-" + id + "')");
+    }
+    String toTime = String.valueOf(waitUntilWallClockPasses(ts));
+    String[] window = { "--from-time", "0", "--to-time", toTime };
+
+    SyncCountersResult first = runRowKeyLines(window, rangeLine(2, 5));
+    assertEquals(1, first.taskCreated);
+    assertKeyCounters(first, 0, 0, 1, 0, 0);
+    assertEquals("ROWS_MISSING_ON_TARGET", 4, first.rowsMissingOnTarget);
+    assertTargetRowAbsent(uniqueTableName, 6);
+
+    SyncCountersResult identical = runRowKeyLines(window, rangeLine(2, 5));
+    assertEquals("The same range is skipped", 0, identical.taskCreated);
+    assertKeyCounters(identical, 0, 0, 0, 0, 0);
+
+    SyncCountersResult inside =
+      runRowKeyLines(window, Bytes.toStringBinary(integerRowKey(3)), rangeLine(4, 5));
+    assertEquals("A key and a range inside the done range are skipped", 0, inside.taskCreated);
+    assertKeyCounters(inside, 0, 0, 0, 0, 0);
+
+    SyncCountersResult reachesPast = runRowKeyLines(window, rangeLine(4, 6));
+    assertEquals("A range that reaches past the done range is processed", 1,
+      reachesPast.taskCreated);
+    assertKeyCounters(reachesPast, 0, 0, 1, 0, 0);
+    assertEquals("Only row 6 was missing", 1, reachesPast.rowsMissingOnTarget);
+    assertTargetName(uniqueTableName, 6, "name-6");
+
+    Map<List<Integer>, Status> expected = new LinkedHashMap<>();
+    expected.put(Arrays.asList(2, 5), Status.REPAIRED);
+    expected.put(Arrays.asList(4, 6), Status.REPAIRED);
+    assertEquals(expected, rowRangeCheckpoints(uniqueTableName));
+  }
+
+  /**
+   * A key, a range that contains it, and a second range that overlaps the first are merged into one
+   * range before the job runs: one map() call, one KEYS_REPAIRED, and one checkpoint row for the
+   * merged range. The row after it is left alone.
+   */
+  @Test
+  public void testRowKeyModeOverlappingRangesRunAsOneUnit() throws Exception {
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long ts = base + 1L;
+    for (int id = 2; id <= 9; id++) {
+      upsertAtScnSource(ts,
+        "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (" + id + ", 'name-" + id + "')");
+    }
+    long toTime = waitUntilWallClockPasses(ts);
+
+    String keyFile =
+      writeKeyLines(Bytes.toStringBinary(integerRowKey(4)), rangeLine(2, 5), rangeLine(4, 8));
+    Job job = runSyncToolWithRowKeys(uniqueTableName, "--row-keys-file", keyFile, "--from-time",
+      "0", "--to-time", String.valueOf(toTime));
+
+    SyncCountersResult counters = getSyncCounters(job);
+    assertEquals("The three entries run as one unit", 1, counters.taskCreated);
+    assertKeyCounters(counters, 0, 0, 1, 0, 0);
+    assertEquals("ROWS_MISSING_ON_TARGET", 7, counters.rowsMissingOnTarget);
+    for (int id = 2; id <= 8; id++) {
+      assertTargetName(uniqueTableName, id, "name-" + id);
+    }
+    assertTargetRowAbsent(uniqueTableName, 9);
+
+    Map<List<Integer>, Status> expected = new LinkedHashMap<>();
+    expected.put(Arrays.asList(2, 8), Status.REPAIRED);
+    assertEquals(expected, rowRangeCheckpoints(uniqueTableName));
+  }
+
+  /**
+   * A range that spans the region boundaries at ids 3 and 7 is not cut: it is one map() call, one
+   * KEYS_REPAIRED and one checkpoint row. In the splits it is alone, and the two keys listed beside
+   * it share a split.
+   */
+  @Test
+  public void testRowKeyModeRangeAcrossRegionsIsOneUnit() throws Exception {
+    long base = createRepairTestTableOnBothClusters(uniqueTableName, 1, "3, 7");
+    final long ts = base + 1L;
+    for (int id = 1; id <= 10; id++) {
+      upsertAtScnSource(ts,
+        "UPSERT INTO " + uniqueTableName + " (ID, NAME) VALUES (" + id + ", 'name-" + id + "')");
+    }
+    String toTime = String.valueOf(waitUntilWallClockPasses(ts));
+
+    String keyFile = writeKeyLines(Bytes.toStringBinary(integerRowKey(10)), rangeLine(2, 9),
+      Bytes.toStringBinary(integerRowKey(1)));
+    Job job = runSyncToolWithRowKeys(uniqueTableName, "--row-keys-file", keyFile, "--from-time",
+      "0", "--to-time", toTime);
+
+    SyncCountersResult counters = getSyncCounters(job);
+    assertEquals("Two keys and one range", 3, counters.taskCreated);
+    assertKeyCounters(counters, 0, 0, 3, 0, 0);
+    assertEquals("ROWS_MISSING_ON_TARGET", 10, counters.rowsMissingOnTarget);
+    verifyDataIdentical(sourceConnection, targetConnection, uniqueTableName);
+
+    Map<List<Integer>, Status> expected = new LinkedHashMap<>();
+    expected.put(Arrays.asList(1, 1), Status.REPAIRED);
+    expected.put(Arrays.asList(2, 9), Status.REPAIRED);
+    expected.put(Arrays.asList(10, 10), Status.REPAIRED);
+    assertEquals(expected, rowRangeCheckpoints(uniqueTableName));
+
+    // Last, because it clears the checkpoints to rebuild the splits
+    assertEquals("The range has a split of its own, and the two keys share one",
+      Arrays.asList(Arrays.asList(1, 10), Arrays.asList(2)), rowKeySplitIds(job));
+  }
+
   private enum SourceTombstone {
     POINT_DELETE,
     DELETE_FAMILY,
@@ -4895,6 +5051,41 @@ public class PhoenixSyncTableToolIT {
       assertTrue("A ROW checkpoint has the same start and end key",
         Bytes.equals(entry.getStartRowKey(), entry.getEndRowKey()));
       statuses.put((Integer) PInteger.INSTANCE.toObject(entry.getStartRowKey()), entry.getStatus());
+    }
+    return statuses;
+  }
+
+  /**
+   * Runs the tool in row-key mode over a new keys file made of {@code lines}, with the window
+   * options in {@code window}, and returns the job counters.
+   */
+  private SyncCountersResult runRowKeyLines(String[] window, String... lines) throws Exception {
+    String[] args = new String[window.length + 2];
+    args[0] = "--row-keys-file";
+    args[1] = writeKeyLines(lines);
+    System.arraycopy(window, 0, args, 2, window.length);
+    return getSyncCounters(runSyncToolWithRowKeys(uniqueTableName, args));
+  }
+
+  /** One line of a keys file for the range from the key of {@code startId} to that of endId. */
+  private static String rangeLine(int startId, int endId) {
+    return Bytes.toStringBinary(integerRowKey(startId)) + "\t"
+      + Bytes.toStringBinary(integerRowKey(endId));
+  }
+
+  /**
+   * Reads the checkpoint table and returns the status of each ROW entry by the ids in its start and
+   * end row keys. The sibling of {@link #rowCheckpointStatuses}, which requires start and end to be
+   * equal and so cannot be used once a range was checkpointed.
+   */
+  private Map<List<Integer>, Status> rowRangeCheckpoints(String tableName) throws SQLException {
+    Map<List<Integer>, Status> statuses = new LinkedHashMap<>();
+    for (PhoenixSyncTableCheckpointOutputRow entry : queryCheckpointTable(sourceConnection,
+      tableName, targetZkQuorum, null)) {
+      assertEquals("Row-key mode must only write ROW checkpoints",
+        PhoenixSyncTableCheckpointOutputRow.Type.ROW, entry.getType());
+      statuses.put(Arrays.asList((Integer) PInteger.INSTANCE.toObject(entry.getStartRowKey()),
+        (Integer) PInteger.INSTANCE.toObject(entry.getEndRowKey())), entry.getStatus());
     }
     return statuses;
   }

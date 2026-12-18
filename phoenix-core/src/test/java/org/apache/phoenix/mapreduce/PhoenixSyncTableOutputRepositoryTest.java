@@ -1296,21 +1296,30 @@ public class PhoenixSyncTableOutputRepositoryTest extends BaseTest {
   /** Writes a ROW checkpoint the way row-key mode does: start and end are both the key. */
   private void checkpointRowKey(String tableName, long fromTime, long toTime, String tenantId,
     byte[] key, Status status, boolean isDryRun) throws Exception {
+    checkpointRowRange(tableName, fromTime, toTime, tenantId, key, key, status, isDryRun);
+  }
+
+  private void checkpointRowRange(String tableName, long fromTime, long toTime, String tenantId,
+    byte[] start, byte[] end, Status status, boolean isDryRun) throws Exception {
     Timestamp timestamp = new Timestamp(System.currentTimeMillis());
     repository.checkpointSyncTableResult(
       new PhoenixSyncTableCheckpointOutputRow.Builder().setTableName(tableName)
         .setTargetCluster(targetCluster).setType(Type.ROW).setFromTime(fromTime).setToTime(toTime)
-        .setTenantId(tenantId).setIsDryRun(isDryRun).setStartRowKey(key).setEndRowKey(key)
+        .setTenantId(tenantId).setIsDryRun(isDryRun).setStartRowKey(start).setEndRowKey(end)
         .setStatus(status).setExecutionStartTime(timestamp).setExecutionEndTime(timestamp).build());
   }
 
-  /** Keys come back in no particular order, so compare them as a set of printable strings. */
-  private static Set<String> toKeySet(List<byte[]> keys) {
+  /**
+   * Keys come back in no particular order, so compare them as a set of printable strings. Every one
+   * must be a single key, which is how {@link #checkpointRowKey} writes them.
+   */
+  private static Set<String> toKeySet(List<RowKeyRange> ranges) {
     Set<String> result = new HashSet<>();
-    for (byte[] key : keys) {
-      result.add(Bytes.toStringBinary(key));
+    for (RowKeyRange range : ranges) {
+      assertTrue("Expected a single key but got " + range, range.isPoint());
+      result.add(Bytes.toStringBinary(range.getStart()));
     }
-    assertEquals("Duplicate keys were returned", keys.size(), result.size());
+    assertEquals("Duplicate keys were returned", ranges.size(), result.size());
     return result;
   }
 
@@ -1326,12 +1335,12 @@ public class PhoenixSyncTableOutputRepositoryTest extends BaseTest {
   }
 
   @Test
-  public void testGetProcessedRowKeysRepairModeReturnsOnlyVerifiedAndRepaired() throws Exception {
+  public void testGetProcessedRowRangesRepairModeReturnsOnlyVerifiedAndRepaired() throws Exception {
     String tableName = generateUniqueName();
     seedRowKeysOfEveryStatus(tableName);
 
-    List<byte[]> results =
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false);
+    List<RowKeyRange> results =
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, null, false);
 
     Set<String> expected = new HashSet<>();
     expected.add("key-VERIFIED");
@@ -1341,12 +1350,12 @@ public class PhoenixSyncTableOutputRepositoryTest extends BaseTest {
   }
 
   @Test
-  public void testGetProcessedRowKeysDryRunReturnsEveryCheckpointedKey() throws Exception {
+  public void testGetProcessedRowRangesDryRunReturnsEveryCheckpointedKey() throws Exception {
     String tableName = generateUniqueName();
     byte[][] keys = seedRowKeysOfEveryStatus(tableName);
 
-    List<byte[]> results =
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, true);
+    List<RowKeyRange> results =
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, null, true);
 
     Set<String> expected = new HashSet<>();
     for (byte[] key : keys) {
@@ -1357,7 +1366,7 @@ public class PhoenixSyncTableOutputRepositoryTest extends BaseTest {
   }
 
   @Test
-  public void testGetProcessedRowKeysIgnoresChunkAndRegionRows() throws Exception {
+  public void testGetProcessedRowRangesIgnoresChunkAndRegionRows() throws Exception {
     String tableName = generateUniqueName();
     Timestamp timestamp = new Timestamp(System.currentTimeMillis());
     byte[] rowKey = Bytes.toBytes("row-key");
@@ -1373,11 +1382,11 @@ public class PhoenixSyncTableOutputRepositoryTest extends BaseTest {
       .setExecutionStartTime(timestamp).setExecutionEndTime(timestamp).build());
     checkpointRowKey(tableName, 0L, 1000L, null, rowKey, Status.VERIFIED, false);
 
-    List<byte[]> results =
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, true);
+    List<RowKeyRange> results =
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, null, true);
 
     assertEquals("Only the ROW checkpoint should be returned", 1, results.size());
-    assertArrayEquals(rowKey, results.get(0));
+    assertArrayEquals(rowKey, results.get(0).getStart());
   }
 
   @Test
@@ -1410,22 +1419,22 @@ public class PhoenixSyncTableOutputRepositoryTest extends BaseTest {
   }
 
   @Test
-  public void testGetProcessedRowKeysFiltersByExactTimeWindow() throws Exception {
+  public void testGetProcessedRowRangesFiltersByExactTimeWindow() throws Exception {
     String tableName = generateUniqueName();
     checkpointRowKey(tableName, 0L, 1000L, null, Bytes.toBytes("in-window"), Status.VERIFIED,
       false);
     checkpointRowKey(tableName, 1000L, 2000L, null, Bytes.toBytes("later-window"), Status.VERIFIED,
       false);
 
-    List<byte[]> results =
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false);
+    List<RowKeyRange> results =
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, null, false);
 
     assertEquals("Only the [0, 1000) key should match", 1, results.size());
-    assertArrayEquals(Bytes.toBytes("in-window"), results.get(0));
+    assertArrayEquals(Bytes.toBytes("in-window"), results.get(0).getStart());
   }
 
   @Test
-  public void testGetProcessedRowKeysTenantIsolation() throws Exception {
+  public void testGetProcessedRowRangesTenantIsolation() throws Exception {
     String tableName = generateUniqueName();
     checkpointRowKey(tableName, 0L, 1000L, "TENANT_001", Bytes.toBytes("key-1"), Status.VERIFIED,
       false);
@@ -1433,24 +1442,24 @@ public class PhoenixSyncTableOutputRepositoryTest extends BaseTest {
       false);
     checkpointRowKey(tableName, 0L, 1000L, null, Bytes.toBytes("key-null"), Status.VERIFIED, false);
 
-    List<byte[]> tenant1 =
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, "TENANT_001", false);
+    List<RowKeyRange> tenant1 =
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, "TENANT_001", false);
     assertEquals(1, tenant1.size());
-    assertArrayEquals(Bytes.toBytes("key-1"), tenant1.get(0));
+    assertArrayEquals(Bytes.toBytes("key-1"), tenant1.get(0).getStart());
 
-    List<byte[]> tenant2 =
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, "TENANT_002", false);
+    List<RowKeyRange> tenant2 =
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, "TENANT_002", false);
     assertEquals(1, tenant2.size());
-    assertArrayEquals(Bytes.toBytes("key-2"), tenant2.get(0));
+    assertArrayEquals(Bytes.toBytes("key-2"), tenant2.get(0).getStart());
 
-    List<byte[]> noTenant =
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false);
+    List<RowKeyRange> noTenant =
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, null, false);
     assertEquals("Null-tenant query must not return tenant rows", 1, noTenant.size());
-    assertArrayEquals(Bytes.toBytes("key-null"), noTenant.get(0));
+    assertArrayEquals(Bytes.toBytes("key-null"), noTenant.get(0).getStart());
   }
 
   @Test
-  public void testGetProcessedRowKeysBinaryKeysRoundTrip() throws Exception {
+  public void testGetProcessedRowRangesBinaryKeysRoundTrip() throws Exception {
     String tableName = generateUniqueName();
     byte[][] keys = { { 0x00, (byte) 0xFF, 0x00 }, { 0x01, 0x00 }, { (byte) 0xFF }, { 0x0A } };
     Set<String> expected = new HashSet<>();
@@ -1459,11 +1468,28 @@ public class PhoenixSyncTableOutputRepositoryTest extends BaseTest {
       expected.add(Bytes.toStringBinary(key));
     }
 
-    List<byte[]> results =
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false);
+    List<RowKeyRange> results =
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, null, false);
 
     assertEquals("Keys with embedded or trailing 0x00 must come back byte for byte", expected,
       toKeySet(results));
+  }
+
+  @Test
+  public void testGetProcessedRowRangesReturnsBothEndsOfARange() throws Exception {
+    String tableName = generateUniqueName();
+    byte[] start = { 0x00, (byte) 0xFF, 'a' };
+    byte[] end = { (byte) 0xFF, 0x00 };
+    checkpointRowRange(tableName, 0L, 1000L, null, start, end, Status.REPAIRED, false);
+    checkpointRowKey(tableName, 0L, 1000L, null, Bytes.toBytes("key"), Status.VERIFIED, false);
+
+    List<RowKeyRange> results =
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, null, false);
+
+    assertEquals(2, results.size());
+    assertTrue("The range and the single key both come back",
+      results.contains(RowKeyRange.of(start, end))
+        && results.contains(RowKeyRange.point(Bytes.toBytes("key"))));
   }
 
   @Test
@@ -1474,15 +1500,15 @@ public class PhoenixSyncTableOutputRepositoryTest extends BaseTest {
     // A dry-run records MISMATCHED, then a repair run over the same window overwrites it.
     checkpointRowKey(tableName, 0L, 1000L, null, key, Status.MISMATCHED, true);
     assertTrue("MISMATCHED key is not done in repair mode",
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false).isEmpty());
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, null, false).isEmpty());
 
     checkpointRowKey(tableName, 0L, 1000L, null, key, Status.REPAIRED, false);
 
-    List<byte[]> repairMode =
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, false);
+    List<RowKeyRange> repairMode =
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, null, false);
     assertEquals(1, repairMode.size());
-    assertArrayEquals(key, repairMode.get(0));
+    assertArrayEquals(key, repairMode.get(0).getStart());
     assertEquals("Same primary key must stay a single row", 1,
-      repository.getProcessedRowKeys(tableName, targetCluster, 0L, 1000L, null, true).size());
+      repository.getProcessedRowRanges(tableName, targetCluster, 0L, 1000L, null, true).size());
   }
 }

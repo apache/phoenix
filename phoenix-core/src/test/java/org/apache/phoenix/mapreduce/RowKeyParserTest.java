@@ -52,7 +52,26 @@ public class RowKeyParserTest {
     }
   }
 
-  private static List<byte[]> parse(String text) throws IOException {
+  private static void assertPoint(byte[] expected, RowKeyRange actual) {
+    assertPoint("Expected a single key", expected, actual);
+  }
+
+  private static void assertPoint(String message, byte[] expected, RowKeyRange actual) {
+    assertTrue(message + ", but got " + actual, actual.isPoint());
+    assertArrayEquals(message, expected, actual.getStart());
+  }
+
+  private static void assertRangeRejected(String line, String expectedMessagePart) {
+    try {
+      RowKeyParser.parseRange(line);
+      fail("Expected the range to be rejected: " + line);
+    } catch (IllegalArgumentException e) {
+      assertTrue("Message should contain '" + expectedMessagePart + "' but was: " + e.getMessage(),
+        e.getMessage().contains(expectedMessagePart));
+    }
+  }
+
+  private static List<RowKeyRange> parse(String text) throws IOException {
     return RowKeyParser.parse(new StringReader(text), "test source");
   }
 
@@ -123,21 +142,76 @@ public class RowKeyParserTest {
   }
 
   @Test
+  public void testParseRangeReadsALineWithoutATabAsOneKey() {
+    assertPoint(Bytes.toBytes("abc"), RowKeyParser.parseRange("abc"));
+  }
+
+  @Test
+  public void testParseRangeReadsTwoKeysSeparatedByATab() {
+    RowKeyRange range = RowKeyParser.parseRange("\\x00a\tm z");
+
+    assertArrayEquals(new byte[] { 0x00, 'a' }, range.getStart());
+    assertArrayEquals(Bytes.toBytes("m z"), range.getEnd());
+    assertTrue("Equal ends are the range of one key", RowKeyParser.parseRange("a\ta").isPoint());
+  }
+
+  @Test
+  public void testParseRangeRejectsMoreThanOneTab() {
+    assertRangeRejected("a\tb\tc", "exactly one tab");
+    assertRangeRejected("a\t\tb", "exactly one tab");
+  }
+
+  @Test
+  public void testParseRangeRejectsAnEmptyOrMalformedEndAndNamesIt() {
+    assertRangeRejected("\ta", "start key: row key is empty");
+    assertRangeRejected("a\t", "end key: row key is empty");
+    assertRangeRejected("a\tb\\x4", "end key: column 2");
+    assertRangeRejected("a\\xZZ\tb", "start key: column 2");
+  }
+
+  @Test
+  public void testParseRangeRejectsAStartAfterItsEnd() {
+    assertRangeRejected("b\ta", "after");
+    // 0x80 sorts after 0x7F because bytes compare as unsigned, as HBase stores rows
+    assertRangeRejected("\\x80\t\\x7F", "after");
+    assertTrue(RowKeyParser.parseRange("\\x7F\t\\x80")
+      .contains(RowKeyRange.point(new byte[] { 0x7F, 0x01 })));
+  }
+
+  @Test
+  public void testParseKeepsKeysAndRangesInOrderAndNamesTheLineOfABadRange() throws Exception {
+    List<RowKeyRange> mixed = parse("a\nb\tf\n\n \n\\x00\tc\r\nz\n");
+
+    assertEquals(4, mixed.size());
+    assertPoint(Bytes.toBytes("a"), mixed.get(0));
+    assertEquals(RowKeyRange.of(Bytes.toBytes("b"), Bytes.toBytes("f")), mixed.get(1));
+    assertEquals(RowKeyRange.of(new byte[] { 0x00 }, Bytes.toBytes("c")), mixed.get(2));
+    assertPoint(Bytes.toBytes("z"), mixed.get(3));
+
+    try {
+      parse("a\nb\tc\nd\te\tf\n");
+      fail("Expected the line with two tabs to be rejected");
+    } catch (IOException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("line 3"));
+    }
+  }
+
+  @Test
   public void testParseSplitsOnAnyLineTerminatorAndKeepsOrder() throws Exception {
-    List<byte[]> keys = parse("a\nb\r\nc\rd\n");
+    List<RowKeyRange> keys = parse("a\nb\r\nc\rd\n");
     assertEquals(4, keys.size());
-    assertArrayEquals(Bytes.toBytes("a"), keys.get(0));
-    assertArrayEquals(Bytes.toBytes("b"), keys.get(1));
-    assertArrayEquals(Bytes.toBytes("c"), keys.get(2));
-    assertArrayEquals(Bytes.toBytes("d"), keys.get(3));
+    assertPoint(Bytes.toBytes("a"), keys.get(0));
+    assertPoint(Bytes.toBytes("b"), keys.get(1));
+    assertPoint(Bytes.toBytes("c"), keys.get(2));
+    assertPoint(Bytes.toBytes("d"), keys.get(3));
   }
 
   @Test
   public void testParseSkipsBlankLinesAndKeepsEdgeSpaces() throws Exception {
-    List<byte[]> keys = parse("a\n\n   \n\t\n b \n");
+    List<RowKeyRange> keys = parse("a\n\n   \n\t\n b \n");
     assertEquals(2, keys.size());
-    assertArrayEquals(Bytes.toBytes("a"), keys.get(0));
-    assertArrayEquals("Spaces around a key are part of the key", Bytes.toBytes(" b "), keys.get(1));
+    assertPoint(Bytes.toBytes("a"), keys.get(0));
+    assertPoint("Spaces around a key are part of the key", Bytes.toBytes(" b "), keys.get(1));
   }
 
   @Test
@@ -165,47 +239,47 @@ public class RowKeyParserTest {
         parse(text);
         fail("Expected no keys to be an error for: '" + text + "'");
       } catch (IOException e) {
-        assertTrue(e.getMessage(), e.getMessage().contains("No row keys"));
+        assertTrue(e.getMessage(), e.getMessage().contains("No row keys or ranges"));
         assertTrue(e.getMessage(), e.getMessage().contains("test source"));
       }
     }
   }
 
   @Test
-  public void testReadKeysFromInlineValueDoesNotExpandVariables() throws Exception {
+  public void testReadRangesFromInlineValueDoesNotExpandVariables() throws Exception {
     Configuration conf = new Configuration();
     // get() would turn ${user.name} into the current user, which is a different key
     PhoenixSyncTableTool.setPhoenixSyncTableRowKeysInline(conf, "a${user.name}b\n\\x00\\xFF");
-    List<byte[]> keys = RowKeyParser.readKeys(conf);
+    List<RowKeyRange> keys = RowKeyParser.readRanges(conf);
     assertEquals(2, keys.size());
-    assertArrayEquals(Bytes.toBytes("a${user.name}b"), keys.get(0));
-    assertArrayEquals(new byte[] { 0x00, (byte) 0xFF }, keys.get(1));
+    assertPoint(Bytes.toBytes("a${user.name}b"), keys.get(0));
+    assertPoint(new byte[] { 0x00, (byte) 0xFF }, keys.get(1));
   }
 
   @Test
-  public void testReadKeysFromFile() throws Exception {
+  public void testReadRangesFromFile() throws Exception {
     File file = tempFolder.newFile("keys.txt");
     Files.write(file.toPath(), "row1\n\\x00\\x01\r\nrow3\n".getBytes(StandardCharsets.UTF_8));
     Configuration conf = new Configuration();
     PhoenixSyncTableTool.setPhoenixSyncTableRowKeysFile(conf, file.getAbsolutePath());
 
-    List<byte[]> keys = RowKeyParser.readKeys(conf);
+    List<RowKeyRange> keys = RowKeyParser.readRanges(conf);
 
     assertEquals(3, keys.size());
-    assertArrayEquals(Bytes.toBytes("row1"), keys.get(0));
-    assertArrayEquals(new byte[] { 0x00, 0x01 }, keys.get(1));
-    assertArrayEquals(Bytes.toBytes("row3"), keys.get(2));
+    assertPoint(Bytes.toBytes("row1"), keys.get(0));
+    assertPoint(new byte[] { 0x00, 0x01 }, keys.get(1));
+    assertPoint(Bytes.toBytes("row3"), keys.get(2));
   }
 
   @Test
-  public void testReadKeysFileErrorNamesTheFile() throws Exception {
+  public void testReadRangesFileErrorNamesTheFile() throws Exception {
     File file = tempFolder.newFile("bad-keys.txt");
     Files.write(file.toPath(), "row1\n\\xZZ\n".getBytes(StandardCharsets.UTF_8));
     Configuration conf = new Configuration();
     PhoenixSyncTableTool.setPhoenixSyncTableRowKeysFile(conf, file.getAbsolutePath());
 
     try {
-      RowKeyParser.readKeys(conf);
+      RowKeyParser.readRanges(conf);
       fail("Expected the malformed key to be rejected");
     } catch (IOException e) {
       assertTrue(e.getMessage(), e.getMessage().contains("bad-keys.txt"));
@@ -214,19 +288,19 @@ public class RowKeyParserTest {
   }
 
   @Test
-  public void testReadKeysRejectsBothSourcesAndNeitherSource() throws Exception {
+  public void testReadRangesRejectsBothSourcesAndNeitherSource() throws Exception {
     Configuration both = new Configuration();
     PhoenixSyncTableTool.setPhoenixSyncTableRowKeysFile(both, "/tmp/keys.txt");
     PhoenixSyncTableTool.setPhoenixSyncTableRowKeysInline(both, "a");
     try {
-      RowKeyParser.readKeys(both);
+      RowKeyParser.readRanges(both);
       fail("Expected both sources to be rejected");
     } catch (IOException e) {
       assertTrue(e.getMessage(), e.getMessage().contains("only one"));
     }
 
     try {
-      RowKeyParser.readKeys(new Configuration());
+      RowKeyParser.readRanges(new Configuration());
       fail("Expected no source to be rejected");
     } catch (IOException e) {
       assertTrue(e.getMessage(), e.getMessage().contains("needs"));

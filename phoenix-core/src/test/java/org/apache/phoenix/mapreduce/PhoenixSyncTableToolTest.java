@@ -44,6 +44,7 @@ import org.junit.rules.ExpectedException;
 import org.junit.rules.TemporaryFolder;
 
 import org.apache.phoenix.thirdparty.org.apache.commons.cli.CommandLine;
+import org.apache.phoenix.thirdparty.org.apache.commons.cli.ParseException;
 
 /**
  * Unit tests for PhoenixSyncTableTool command-line parsing and validation.
@@ -632,17 +633,17 @@ public class PhoenixSyncTableToolTest extends BaseTest {
     Configuration conf = configurationFor("--row-key", "a", "-rk", "\\x00\\xFF", "--row-key", "c");
 
     assertNull(PhoenixSyncTableTool.getPhoenixSyncTableRowKeysFile(conf));
-    List<byte[]> keys = RowKeyParser.readKeys(conf);
+    List<RowKeyRange> keys = RowKeyParser.readRanges(conf);
     assertEquals(3, keys.size());
-    assertArrayEquals(Bytes.toBytes("a"), keys.get(0));
-    assertArrayEquals(new byte[] { 0x00, (byte) 0xFF }, keys.get(1));
-    assertArrayEquals(Bytes.toBytes("c"), keys.get(2));
+    assertEquals(RowKeyRange.point(Bytes.toBytes("a")), keys.get(0));
+    assertEquals(RowKeyRange.point(new byte[] { 0x00, (byte) 0xFF }), keys.get(1));
+    assertEquals(RowKeyRange.point(Bytes.toBytes("c")), keys.get(2));
   }
 
   @Test
   public void testRowKeyStartingWithDashNeedsTheEqualsForm() throws Exception {
     Configuration conf = configurationFor("--row-key=-abc");
-    assertArrayEquals(Bytes.toBytes("-abc"), RowKeyParser.readKeys(conf).get(0));
+    assertEquals(RowKeyRange.point(Bytes.toBytes("-abc")), RowKeyParser.readRanges(conf).get(0));
   }
 
   @Test
@@ -700,6 +701,76 @@ public class PhoenixSyncTableToolTest extends BaseTest {
     // Malformed keys name the value that is wrong
     assertRowKeyArgsRejected("value #2", "--row-key", "ok", "--row-key", "\\x4");
     assertRowKeyArgsRejected("uppercase hex", "--row-key", "\\xZZ");
+  }
+
+  @Test
+  public void testRowKeyRangeOptionKeepsEveryRangeInOrder() throws Exception {
+    Configuration conf =
+      configurationFor("--row-key-range", "b", "f", "-rkr", "\\x00", "\\xFF", "-rkr", "-abc", "-b");
+
+    assertNull(PhoenixSyncTableTool.getPhoenixSyncTableRowKeysFile(conf));
+    assertTrue(PhoenixSyncTableTool.isPhoenixSyncTableRowKeyMode(conf));
+    List<RowKeyRange> ranges = RowKeyParser.readRanges(conf);
+    assertEquals(3, ranges.size());
+    assertEquals(RowKeyRange.of(Bytes.toBytes("b"), Bytes.toBytes("f")), ranges.get(0));
+    assertEquals(RowKeyRange.of(new byte[] { 0x00 }, new byte[] { (byte) 0xFF }), ranges.get(1));
+    assertEquals(RowKeyRange.of(Bytes.toBytes("-abc"), Bytes.toBytes("-b")), ranges.get(2));
+  }
+
+  @Test
+  public void testRowKeyRangesMixWithRowKeys() throws Exception {
+    Configuration conf =
+      configurationFor("--row-key", "a", "--row-key-range", "b", "f", "--row-key", "z");
+
+    // Keys come first, then ranges, each group in the order given
+    List<RowKeyRange> ranges = RowKeyParser.readRanges(conf);
+    assertEquals(3, ranges.size());
+    assertEquals(RowKeyRange.point(Bytes.toBytes("a")), ranges.get(0));
+    assertEquals(RowKeyRange.point(Bytes.toBytes("z")), ranges.get(1));
+    assertEquals(RowKeyRange.of(Bytes.toBytes("b"), Bytes.toBytes("f")), ranges.get(2));
+  }
+
+  @Test
+  public void testRowKeyRangeOptionCannotBeCombinedWithAFileOrChunking() {
+    assertRowKeyArgsRejected("not both", "--row-keys-file", "file:///tmp/k", "--row-key-range", "a",
+      "b");
+    for (String[] incompatible : new String[][] { { "--chunk-size", "1024" },
+      { "--coalesce-split" } }) {
+      String[] extra =
+        Arrays.copyOf(new String[] { "--row-key-range", "a", "b" }, 3 + incompatible.length);
+      System.arraycopy(incompatible, 0, extra, 3, incompatible.length);
+      assertRowKeyArgsRejected("row-key mode does not chunk", extra);
+    }
+  }
+
+  @Test
+  public void testRowKeyRangeOptionRejectsBoundsThatWouldChangeTheModeOrTheRange() {
+    assertRowKeyArgsRejected("#1 start is blank", "--row-key-range", "", "b");
+    assertRowKeyArgsRejected("#2 end is blank", "-rkr", "a", "b", "-rkr", "a", "  ");
+    assertRowKeyArgsRejected("#1 end", "-rkr", "a", "\\xZZ");
+    // Named by position: the check in the Tool, not the later decode of the joined list
+    assertRowKeyArgsRejected("#1: range start", "-rkr", "b", "a");
+    // A line break would split one range into two when the joined list is read back
+    assertRowKeyArgsRejected("line break", "-rkr", "a\nb", "c");
+    // A tab inside a bound would be read back as the separator
+    assertRowKeyArgsRejected("U+0009", "-rkr", "a\tb", "c");
+    // One more value than the two the option takes
+    assertRowKeyArgsRejected("Unexpected arguments", "-rkr", "a", "b", "c");
+  }
+
+  @Test
+  public void testRowKeyRangeOptionNeedsBothBoundsInEveryOccurrence() {
+    // A parser that accepted these would pair the values up wrongly: -rkr a -rkr b c as [a, b] and
+    // a dangling c
+    for (String[] extra : new String[][] { { "-rkr", "a" }, { "-rkr", "a", "-rkr", "b", "c" },
+      { "-rkr", "a", "b", "-rkr", "c" }, { "-rkr", "-h", "b" } }) {
+      try {
+        tool.parseCommandLine(withArgs(extra));
+        fail("Expected a parse failure: " + Arrays.toString(extra));
+      } catch (ParseException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("rkr"));
+      }
+    }
   }
 
   private IOException rowKeysFileFailure(String path) {

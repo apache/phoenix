@@ -96,10 +96,11 @@ import org.apache.phoenix.thirdparty.org.apache.commons.cli.ParseException;
  * --target-cluster target-zk1,target-zk2:2181:/hbase
  * </pre>
  *
- * <h2>Row-key mode</h2> With {@code --row-keys-file} or {@code --row-key} the tool skips chunk
- * hashing and compares and repairs only the listed rows, one point scan per key on both clusters.
- * Each key gets a {@code ROW} checkpoint, and a re-run with the same time window skips keys that
- * are already verified or repaired. See {@link RowKeyParser} for the key format.
+ * <h2>Row-key mode</h2> With {@code --row-keys-file}, {@code --row-key} or {@code --row-key-range}
+ * the tool skips chunk hashing and compares and repairs only the listed rows, one scan per key or
+ * range on both clusters. Each key or range gets a {@code ROW} checkpoint, and a re-run with the
+ * same time window skips those already verified or repaired. See {@link RowKeyParser} for the key
+ * format.
  */
 public class PhoenixSyncTableTool extends Configured implements Tool {
 
@@ -135,12 +136,20 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     "Enable split coalescing to reduce mapper count (optional, disabled by default)");
   private static final Option ROW_KEYS_FILE_OPTION = new Option("rkf", "row-keys-file", true,
     "Row-key mode: file with the row keys to compare and repair, one per line, written the way "
-      + "Bytes.toStringBinary prints them (a zero byte is \\x00). Use a file:/// URI for a local "
-      + "file. Skips chunk hashing (optional)");
+      + "Bytes.toStringBinary prints them (a zero byte is \\x00). A line START<TAB>END is a range "
+      + "of keys, both ends included. Use a file:/// URI for a local file. Skips chunk hashing "
+      + "(optional)");
   private static final Option ROW_KEY_OPTION = new Option("rk", "row-key", true,
     "Row-key mode: one row key to compare and repair, in the same format as --row-keys-file. "
       + "Repeat the option for more keys. Write a key that starts with - as --row-key=<key> "
       + "(optional)");
+  private static final Option ROW_KEY_RANGE_OPTION = Option.builder("rkr").longOpt("row-key-range")
+    .numberOfArgs(2).argName("start end")
+    .desc("Row-key mode: a range of row keys to compare and repair, given as two keys, START END, "
+      + "in the same format as --row-keys-file. Both ends are included. Repeat the option for "
+      + "more ranges. A bound that is also an option name, such as -h, must go in a "
+      + "--row-keys-file (optional)")
+    .build();
   private static final Option HELP_OPTION = new Option("h", "help", false, "Help");
 
   public static final String PHOENIX_SYNC_TABLE_NAME = "phoenix.sync.table.table.name";
@@ -307,13 +316,17 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     return jobName.toString();
   }
 
-  public CommandLine parseOptions(String[] args) throws IllegalStateException {
-    Options options = getOptions();
+  CommandLine parseCommandLine(String[] args) throws ParseException {
     CommandLineParser parser = DefaultParser.builder().setAllowPartialMatching(false)
       .setStripLeadingAndTrailingQuotes(false).build();
+    return parser.parse(getOptions(), args);
+  }
+
+  public CommandLine parseOptions(String[] args) throws IllegalStateException {
+    Options options = getOptions();
     CommandLine cmdLine = null;
     try {
-      cmdLine = parser.parse(options, args);
+      cmdLine = parseCommandLine(args);
     } catch (ParseException e) {
       LOGGER.error("Failed to parse command line options. Args: {}. Error: {}",
         Arrays.toString(args), e.getMessage(), e);
@@ -349,6 +362,7 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     options.addOption(COALESCE_SPLIT_OPTION);
     options.addOption(ROW_KEYS_FILE_OPTION);
     options.addOption(ROW_KEY_OPTION);
+    options.addOption(ROW_KEY_RANGE_OPTION);
     options.addOption(HELP_OPTION);
     return options;
   }
@@ -379,6 +393,9 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
         + " verified or repaired. To re-verify them, use a new --to-time.\n"
         + "  - In a shell, single-quote keys that contain \\x.. or $, e.g. --row-key '\\x00ab'.\n"
         + "  - A key that starts with - must be written --row-key=<key>.\n"
+        + "  - A range is --row-key-range <start> <end>, or START<TAB>END on a line of a file."
+        + " Both ends are included. A range bound that is also an option name, such as -h, must go"
+        + " in a file.\n"
         + "  - The exit code reports key outcomes only with --run-foreground. In the background 0"
         + " only means the job was submitted.\n",
       true);
@@ -431,26 +448,30 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
   }
 
   /**
-   * Reads the row-key options. Does nothing when neither is given, which leaves the tool in window
-   * mode. Otherwise validates them and records the file path or the newline-joined keys for
-   * {@link #setPhoenixSyncTableToolConfiguration}.
+   * Reads the row-key options. Does nothing when none is given, which leaves the tool in window
+   * mode. Otherwise validates them and records the file path or the inline keys and ranges, one per
+   * line, for {@link #setPhoenixSyncTableToolConfiguration}.
    * <p>
    * Every check here guards against a run that would quietly do the wrong thing. A blank path or
    * key would leave the configuration blank, which the mapper reads as window mode and would then
    * repair the whole table. A stray positional argument, as in {@code --row-key a b}, is dropped by
    * the parser, so {@code b} would never be repaired and the exit code would still be 0. A key with
-   * a line break would be split into two keys when the joined list is read back.
+   * a line break would be split into two keys when the joined list is read back, and a tab in a
+   * range bound would be read as a second separator.
    * @throws IllegalArgumentException if the options are inconsistent or a key is malformed
    */
   private void populateRowKeyModeAttributes(CommandLine cmdLine) {
     String[] files = cmdLine.getOptionValues(ROW_KEYS_FILE_OPTION.getOpt());
     String[] keys = cmdLine.getOptionValues(ROW_KEY_OPTION.getOpt());
-    if (files == null && keys == null) {
+    // The values of every --row-key-range, two per range, one after the other
+    String[] bounds = cmdLine.getOptionValues(ROW_KEY_RANGE_OPTION.getOpt());
+    if (files == null && keys == null && bounds == null) {
       return;
     }
-    if (files != null && keys != null) {
-      throw new IllegalArgumentException(String.format("Use either --%s or --%s, not both",
-        ROW_KEYS_FILE_OPTION.getLongOpt(), ROW_KEY_OPTION.getLongOpt()));
+    if (files != null && (keys != null || bounds != null)) {
+      throw new IllegalArgumentException(String.format("Use either --%s or --%s and --%s, not both",
+        ROW_KEYS_FILE_OPTION.getLongOpt(), ROW_KEY_OPTION.getLongOpt(),
+        ROW_KEY_RANGE_OPTION.getLongOpt()));
     }
     if (files != null && files.length > 1) {
       throw new IllegalArgumentException(
@@ -459,16 +480,17 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     for (Option incompatible : new Option[] { CHUNK_SIZE_OPTION, COALESCE_SPLIT_OPTION }) {
       if (cmdLine.hasOption(incompatible.getOpt())) {
         throw new IllegalArgumentException(
-          String.format("--%s cannot be used with --%s or --%s: row-key mode does not chunk",
+          String.format("--%s cannot be used with --%s, --%s or --%s: row-key mode does not chunk",
             incompatible.getLongOpt(), ROW_KEYS_FILE_OPTION.getLongOpt(),
-            ROW_KEY_OPTION.getLongOpt()));
+            ROW_KEY_OPTION.getLongOpt(), ROW_KEY_RANGE_OPTION.getLongOpt()));
       }
     }
     if (!cmdLine.getArgList().isEmpty()) {
       throw new IllegalArgumentException(String.format(
-        "Unexpected arguments %s. Pass every key as its own --%s <key>, and write a key that "
-          + "starts with - as --%s=<key>",
-        cmdLine.getArgList(), ROW_KEY_OPTION.getLongOpt(), ROW_KEY_OPTION.getLongOpt()));
+        "Unexpected arguments %s. Pass every key as its own --%s <key> and every range as its own "
+          + "--%s <start> <end>, and write a key that starts with - as --%s=<key>",
+        cmdLine.getArgList(), ROW_KEY_OPTION.getLongOpt(), ROW_KEY_RANGE_OPTION.getLongOpt(),
+        ROW_KEY_OPTION.getLongOpt()));
     }
 
     if (files != null) {
@@ -479,11 +501,19 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
       rowKeysFile = files[0];
       LOGGER.info("Row-key mode: reading the row keys from {}", rowKeysFile);
     } else {
-      for (int i = 0; i < keys.length; i++) {
-        validateInlineRowKey(keys[i], i + 1);
+      // One entry per line: a key, or START<TAB>END for a range
+      List<String> entries = new ArrayList<>();
+      for (int i = 0; keys != null && i < keys.length; i++) {
+        validateInlineKey(keys[i],
+          String.format("--%s value #%d", ROW_KEY_OPTION.getLongOpt(), i + 1));
+        entries.add(keys[i]);
       }
-      rowKeysInline = String.join("\n", keys);
-      logInlineRowKeys(keys);
+      for (int i = 0; bounds != null && i + 1 < bounds.length; i += 2) {
+        validateInlineRange(bounds[i], bounds[i + 1], i / 2 + 1);
+        entries.add(bounds[i] + "\t" + bounds[i + 1]);
+      }
+      rowKeysInline = String.join("\n", entries);
+      logInlineRowKeys(entries);
     }
 
     if (!cmdLine.hasOption(TO_TIME_OPTION.getOpt())) {
@@ -495,37 +525,52 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     }
   }
 
-  private void validateInlineRowKey(String key, int position) {
+  /**
+   * @param name What the value is, for the error message, such as {@code --row-key value #2}
+   * @return The decoded key
+   */
+  private byte[] validateInlineKey(String key, String name) {
     if (StringUtils.isBlank(key)) {
-      throw new IllegalArgumentException(
-        String.format("--%s value #%d is blank", ROW_KEY_OPTION.getLongOpt(), position));
+      throw new IllegalArgumentException(String.format("%s is blank", name));
     }
     if (key.indexOf('\n') >= 0 || key.indexOf('\r') >= 0) {
-      throw new IllegalArgumentException(
-        String.format("--%s value #%d contains a line break. Pass one key per --%s",
-          ROW_KEY_OPTION.getLongOpt(), position, ROW_KEY_OPTION.getLongOpt()));
+      throw new IllegalArgumentException(String.format(
+        "%s contains a line break. Pass one key per value, and write a line break inside a key as "
+          + "\\x0A or \\x0D",
+        name));
     }
     try {
-      RowKeyParser.parseLine(key);
+      return RowKeyParser.parseLine(key);
     } catch (IllegalArgumentException e) {
-      throw new IllegalArgumentException(String.format("Invalid --%s value #%d: %s",
-        ROW_KEY_OPTION.getLongOpt(), position, e.getMessage()), e);
+      throw new IllegalArgumentException(String.format("Invalid %s: %s", name, e.getMessage()), e);
+    }
+  }
+
+  private void validateInlineRange(String start, String end, int position) {
+    String name = String.format("--%s #%d", ROW_KEY_RANGE_OPTION.getLongOpt(), position);
+    byte[] startKey = validateInlineKey(start, name + " start");
+    byte[] endKey = validateInlineKey(end, name + " end");
+    try {
+      RowKeyRange.of(startKey, endKey);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(String.format("Invalid %s: %s", name, e.getMessage()), e);
     }
   }
 
   /**
-   * Logs the first few inline keys as decoded, so an operator can see what the shell passed on. An
-   * unquoted {@code \x00} reaches the tool as {@code x00} and would otherwise only show up as a key
-   * that does not exist.
+   * Logs the first few inline keys and ranges as decoded, so an operator can see what the shell
+   * passed on. An unquoted {@code \x00} reaches the tool as {@code x00} and would otherwise only
+   * show up as a key that does not exist.
    */
-  private void logInlineRowKeys(String[] keys) {
-    int shown = Math.min(keys.length, INLINE_KEYS_LOGGED);
+  private void logInlineRowKeys(List<String> entries) {
+    int shown = Math.min(entries.size(), INLINE_KEYS_LOGGED);
     List<String> decoded = new ArrayList<>(shown);
     for (int i = 0; i < shown; i++) {
-      decoded.add(Bytes.toStringBinary(RowKeyParser.parseLine(keys[i])));
+      RowKeyRange range = RowKeyParser.parseRange(entries.get(i));
+      decoded.add(range.isPoint() ? Bytes.toStringBinary(range.getStart()) : range.toString());
     }
-    LOGGER.info("Row-key mode: {} inline row key(s), the first {} as decoded: {}", keys.length,
-      shown, decoded);
+    LOGGER.info("Row-key mode: {} inline row key(s) or range(s), the first {} as decoded: {}",
+      entries.size(), shown, decoded);
   }
 
   private boolean isRowKeyMode() {
@@ -678,8 +723,8 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
       }
       if (hasUnconvergedKeys(counters)) {
         LOGGER.error(
-          "Some row keys of table {} are not in sync: {} unrepairable and {} repair "
-            + "failed. Unrepairable keys usually need a major compaction on the target before a "
+          "Some row keys or ranges of table {} are not in sync: {} unrepairable and {} repair "
+            + "failed. Unrepairable ones usually need a major compaction on the target before a "
             + "re-run can converge. A re-run with the same time window retries them.",
           qTable,
           counters.findCounter(PhoenixSyncTableMapper.SyncCounters.KEYS_UNREPAIRABLE).getValue(),
