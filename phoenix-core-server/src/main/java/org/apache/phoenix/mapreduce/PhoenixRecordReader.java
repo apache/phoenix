@@ -30,6 +30,7 @@ import org.apache.hadoop.mapreduce.RecordReader;
 import org.apache.hadoop.mapreduce.TaskAttemptContext;
 import org.apache.hadoop.mapreduce.lib.db.DBWritable;
 import org.apache.hadoop.util.ReflectionUtils;
+import org.apache.phoenix.compile.ExplainPlanAttributes.ExplainPlanAttributesBuilder;
 import org.apache.phoenix.compile.QueryPlan;
 import org.apache.phoenix.compile.StatementContext;
 import org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants;
@@ -47,6 +48,8 @@ import org.apache.phoenix.mapreduce.util.PhoenixConfigurationUtil;
 import org.apache.phoenix.monitoring.ReadMetricQueue;
 import org.apache.phoenix.monitoring.ScanMetricsHolder;
 import org.apache.phoenix.query.ConnectionQueryServices;
+import org.apache.phoenix.schema.tuple.Tuple;
+import org.apache.phoenix.util.ClientUtil;
 import org.apache.phoenix.util.EnvironmentEdgeManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -135,28 +138,25 @@ public class PhoenixRecordReader<T extends DBWritable> extends RecordReader<Null
         scan.setAttribute(BaseScannerRegionObserverConstants.SKIP_REGION_BOUNDARY_CHECK,
           Bytes.toBytes(true));
 
-        // Get QueryTimeout From Statement
-        final long startTime = EnvironmentEdgeManager.currentTimeMillis();
-        final long maxQueryEndTime =
-          startTime + queryPlan.getContext().getStatement().getQueryTimeoutInMillis();
-        PeekingResultIterator peekingResultIterator;
-        ScanMetricsHolder scanMetricsHolder = ScanMetricsHolder.getInstance(readMetrics, tableName,
-          scan, queryPlan.getContext().getConnection().getLogLevel());
-        if (snapshotName != null) {
-          // result iterator to read snapshots
-          final TableSnapshotResultIterator tableSnapshotResultIterator =
-            new TableSnapshotResultIterator(configuration, scan, scanMetricsHolder,
+        // Open each scan lazily so its query deadline starts when the scan is reached, not here.
+        iterators.add(new LazyScanIterator(() -> {
+          // Get QueryTimeout From Statement
+          final long startTime = EnvironmentEdgeManager.currentTimeMillis();
+          final long maxQueryEndTime =
+            startTime + queryPlan.getContext().getStatement().getQueryTimeoutInMillis();
+          ScanMetricsHolder scanMetricsHolder = ScanMetricsHolder.getInstance(readMetrics,
+            tableName, scan, queryPlan.getContext().getConnection().getLogLevel());
+          if (snapshotName != null) {
+            // result iterator to read snapshots
+            LOGGER.info("Adding TableSnapshotResultIterator for scan: " + scan);
+            return new TableSnapshotResultIterator(configuration, scan, scanMetricsHolder,
               queryPlan.getContext(), true, maxQueryEndTime);
-          peekingResultIterator = LookAheadResultIterator.wrap(tableSnapshotResultIterator);
-          LOGGER.info("Adding TableSnapshotResultIterator for scan: " + scan);
-        } else {
-          final TableResultIterator tableResultIterator = new TableResultIterator(
-            queryPlan.getContext().getConnection().getMutationState(), scan, scanMetricsHolder,
-            renewScannerLeaseThreshold, queryPlan, this.scanGrouper, true, maxQueryEndTime);
-          peekingResultIterator = LookAheadResultIterator.wrap(tableResultIterator);
+          }
           LOGGER.info("Adding TableResultIterator for scan: " + scan);
-        }
-        iterators.add(peekingResultIterator);
+          return new TableResultIterator(queryPlan.getContext().getConnection().getMutationState(),
+            scan, scanMetricsHolder, renewScannerLeaseThreshold, queryPlan, this.scanGrouper, true,
+            maxQueryEndTime);
+        }));
       }
       ResultIterator iterator = queryPlan.useRoundRobinIterator()
         ? RoundRobinResultIterator.newIterator(iterators, queryPlan)
@@ -196,6 +196,55 @@ public class PhoenixRecordReader<T extends DBWritable> extends RecordReader<Null
       LOGGER.error(
         String.format(" Error [%s] occurred while iterating over the resultset. ", e.getMessage()));
       throw new RuntimeException(e);
+    }
+  }
+
+  /** Creates the iterator for one scan; invoked when that scan is first read. */
+  @FunctionalInterface
+  interface ScanIteratorFactory {
+    ResultIterator open() throws SQLException, IOException;
+  }
+
+  /**
+   * Defers opening a scan until it is first read. A coalesced split holds many scans that are read
+   * one after another; opening them all in {@link #initialize} would give every scan the same query
+   * deadline (init time + timeout), so later scans could start with it already expired. Opening on
+   * first use gives each scan its own full timeout, as when each region had its own mapper.
+   */
+  static final class LazyScanIterator extends LookAheadResultIterator {
+    private final ScanIteratorFactory factory;
+    private ResultIterator delegate;
+
+    LazyScanIterator(ScanIteratorFactory factory) {
+      this.factory = factory;
+    }
+
+    @Override
+    protected Tuple advance() throws SQLException {
+      if (delegate == null) {
+        try {
+          delegate = factory.open();
+        } catch (IOException e) {
+          throw ClientUtil.parseServerException(e);
+        }
+      }
+      return delegate.next();
+    }
+
+    @Override
+    public void close() throws SQLException {
+      if (delegate != null) {
+        delegate.close();
+      }
+    }
+
+    @Override
+    public void explain(List<String> planSteps) {
+    }
+
+    @Override
+    public void explain(List<String> planSteps,
+      ExplainPlanAttributesBuilder explainPlanAttributesBuilder) {
     }
   }
 
