@@ -576,6 +576,25 @@ public abstract class BaseTest {
     ReadOnlyProps overrideProps) throws Exception {
     assertNotNull(conf);
     setDefaultTestConfig(conf, overrideProps);
+    // Some tests inject a clock that runs ahead of the wall clock. The HBase 2.x WAL roller
+    // compares the injected clock with the wall clock. When the difference is more than the roll
+    // period, the roller rolls the WAL on each pass. For this reason, the first two values disable
+    // the periodic roll for the region server WALs and for the WAL of the master local region.
+    // Rolls for size and requested rolls continue to occur.
+    //
+    // The WAL output stream measures the datanode acknowledgment time with the injected clock. A
+    // forward jump of the clock thus looks like a slow datanode. A mini cluster often has only one
+    // datanode. When the WAL excludes it, the WAL cannot create its next file, and the server
+    // aborts. The third value prevents the exclusion of a datanode because of slow acknowledgments.
+    //
+    // The default test configuration copies the HBase defaults. Thus this method sets these values
+    // after it. An override property for one of these keys has priority.
+    setIfNotOverridden(conf, overrideProps, "hbase.regionserver.logroll.period",
+      Long.toString(Long.MAX_VALUE));
+    setIfNotOverridden(conf, overrideProps, "hbase.master.store.region.walroll.period.ms",
+      Long.toString(Long.MAX_VALUE));
+    setIfNotOverridden(conf, overrideProps, "hbase.regionserver.async.wal.min.slow.detect.count",
+      Integer.toString(Integer.MAX_VALUE));
     /*
      * The default configuration of mini cluster ends up spawning a lot of threads that are not
      * really needed by phoenix for test purposes. Limiting these threads helps us in running
@@ -603,6 +622,13 @@ public abstract class BaseTest {
     conf.set(IndexManagementUtil.WAL_EDIT_CODEC_CLASS_KEY,
       "org.apache.hadoop.hbase.regionserver.wal.IndexedWALEditCodec");
 
+    // The scheduled self-healing task is off by default, so it does not race the tests. A test
+    // class turns it on with a finite initial delay. The fixed task interval above replaces any
+    // interval that a class sets.
+    if (conf.get(QueryServices.TASK_HANDLING_INITIAL_DELAY_MS_ATTRIB) == null) {
+      conf.setLong(QueryServices.TASK_HANDLING_INITIAL_DELAY_MS_ATTRIB, Long.MAX_VALUE);
+    }
+
     // This results in processing one row at a time in each next operation of the aggregate region
     // scanner, i.e., one row pages. In other words, 0ms page allows only one row to be processed
     // within one page; 0ms page is equivalent to one-row page
@@ -611,6 +637,13 @@ public abstract class BaseTest {
     }
     setPhoenixRegionServerEndpoint(conf);
     return conf;
+  }
+
+  private static void setIfNotOverridden(Configuration conf, ReadOnlyProps overrideProps,
+    String key, String value) {
+    if (overrideProps.get(key) == null) {
+      conf.set(key, value);
+    }
   }
 
   /*
@@ -918,7 +951,7 @@ public abstract class BaseTest {
     deletePriorSchemas(ts, url);
   }
 
-  private static void deletePriorTables(long ts, String url) throws Exception {
+  protected static void deletePriorTables(long ts, String url) throws Exception {
     deletePriorTables(ts, (String) null, url);
   }
 

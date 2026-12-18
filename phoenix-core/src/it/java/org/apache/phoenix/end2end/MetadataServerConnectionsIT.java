@@ -52,7 +52,6 @@ import org.apache.phoenix.coprocessor.generated.MetaDataProtos;
 import org.apache.phoenix.jdbc.PhoenixDatabaseMetaData;
 import org.apache.phoenix.protobuf.ProtobufUtil;
 import org.apache.phoenix.query.BaseTest;
-import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.util.ClientUtil;
 import org.apache.phoenix.util.MetaDataUtil;
 import org.apache.phoenix.util.ReadOnlyProps;
@@ -80,7 +79,6 @@ public class MetadataServerConnectionsIT extends BaseTest {
   @BeforeClass
   public static synchronized void doSetup() throws Exception {
     Map<String, String> props = Maps.newHashMapWithExpectedSize(1);
-    props.put(QueryServices.TASK_HANDLING_INITIAL_DELAY_MS_ATTRIB, Long.toString(Long.MAX_VALUE));
     props.put(DISABLE_VIEW_SUBTREE_VALIDATION, "true");
     props.put(PHOENIX_INDEX_CDC_CONSUMER_ENABLED, Boolean.toString(false));
     setUpTestDriver(new ReadOnlyProps(props));
@@ -161,9 +159,9 @@ public class MetadataServerConnectionsIT extends BaseTest {
           int count = Thread.activeCount();
           Thread[] th = new Thread[count];
           // returns the number of threads put into the array
-          Thread.enumerate(th);
+          int n = Thread.enumerate(th);
           long hTablePoolCount =
-            Arrays.stream(th).filter(s -> s.getName().equals("htable-pool-0")).count();
+            Arrays.stream(th, 0, n).filter(s -> s.getName().equals("htable-pool-0")).count();
           // Assert no default HTable threadpools are created.
           assertEquals(0, hTablePoolCount);
           LOGGER.debug("htable-pool-0 threads {}", hTablePoolCount);

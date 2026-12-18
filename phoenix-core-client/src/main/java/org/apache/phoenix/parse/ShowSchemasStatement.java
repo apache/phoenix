@@ -20,6 +20,7 @@ package org.apache.phoenix.parse;
 import java.util.Objects;
 import javax.annotation.Nullable;
 import org.apache.phoenix.compile.ColumnResolver;
+import org.apache.phoenix.util.StringUtil;
 
 import org.apache.phoenix.thirdparty.com.google.common.base.Preconditions;
 
@@ -44,7 +45,7 @@ public class ShowSchemasStatement extends ShowStatement {
     buf.append("SHOW SCHEMAS");
     if (schemaPattern != null) {
       buf.append(" LIKE ");
-      buf.append("'").append(schemaPattern).append("'");
+      buf.append("'").append(StringUtil.escapeStringConstant(schemaPattern)).append("'");
     }
   }
 

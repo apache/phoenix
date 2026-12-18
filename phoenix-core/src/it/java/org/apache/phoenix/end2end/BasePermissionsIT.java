@@ -1215,12 +1215,14 @@ public abstract class BasePermissionsIT extends BaseTest {
   public void testReadPermsOnTableIndexAndView() throws Exception {
     grantSystemTableAccess(superUser1, regularUser1, regularUser2, unprivilegedUser);
 
-    // Create new schema and grant CREATE permissions to a user
+    // Create new schema and grant READ, WRITE and CREATE permissions to a user.
+    // The owner grant on a new table reaches the region servers asynchronously.
+    // The schema grant lets the creator use the new table before the owner grant arrives.
     if (isNamespaceMapped) {
       verifyAllowed(createSchema(schemaName), superUser1);
-      verifyAllowed(grantPermissions("C", regularUser1, schemaName, true), superUser1);
+      verifyAllowed(grantPermissions("RWC", regularUser1, schemaName, true), superUser1);
     } else {
-      verifyAllowed(grantPermissions("C", regularUser1,
+      verifyAllowed(grantPermissions("RWC", regularUser1,
         surroundWithDoubleQuotes(SchemaUtil.SCHEMA_FOR_DEFAULT_NAMESPACE), true), superUser1);
     }
 
@@ -1286,12 +1288,14 @@ public abstract class BasePermissionsIT extends BaseTest {
     schemaName = "\"" + schemaName.toLowerCase() + "\"";
     fullTableName = schemaName + "." + tableName;
 
-    // Create new schema and grant CREATE permissions to a user
+    // Create new schema and grant READ, WRITE and CREATE permissions to a user.
+    // The owner grant on a new table reaches the region servers asynchronously.
+    // The schema grant lets the creator use the new table before the owner grant arrives.
     if (isNamespaceMapped) {
       verifyAllowed(createSchema(schemaName), superUser1);
-      verifyAllowed(grantPermissions("C", regularUser1, schemaName, true), superUser1);
+      verifyAllowed(grantPermissions("RWC", regularUser1, schemaName, true), superUser1);
     } else {
-      verifyAllowed(grantPermissions("C", regularUser1,
+      verifyAllowed(grantPermissions("RWC", regularUser1,
         surroundWithDoubleQuotes(SchemaUtil.SCHEMA_FOR_DEFAULT_NAMESPACE), true), superUser1);
     }
 
@@ -1901,20 +1905,33 @@ public abstract class BasePermissionsIT extends BaseTest {
     }
   }
 
-  // Copied from org.apache.hadoop.hbase.security.access.SecureTestUtil because it's not visible
-  // there
+  // Based on org.apache.hadoop.hbase.security.access.SecureTestUtil, which is not visible here.
   private static List<AccessController> getAccessControllers(MiniHBaseCluster cluster) {
     List<AccessController> result = Lists.newArrayList();
+    // The master checks grant, revoke and DDL requests against its own permission cache.
+    // Thus the wait must also include the master.
+    // The lookup uses the class type. Thus it also finds subclasses of AccessController.
+    AccessController masterAc =
+      cluster.getMaster().getMasterCoprocessorHost().findCoprocessor(AccessController.class);
+    if (masterAc != null) {
+      result.add(masterAc);
+    }
     for (RegionServerThread t : cluster.getLiveRegionServerThreads()) {
       for (HRegion region : t.getRegionServer().getOnlineRegionsLocalContext()) {
-        Coprocessor cp =
-          region.getCoprocessorHost().findCoprocessor(AccessController.class.getName());
+        Coprocessor cp = region.getCoprocessorHost().findCoprocessor(AccessController.class);
         if (cp != null) {
           result.add((AccessController) cp);
         }
       }
     }
     return result;
+  }
+
+  // Identify the controller in log messages. The master controller has no region.
+  private static String describe(AccessController ac) {
+    return ac.getRegion() == null
+      ? "master"
+      : "region " + ac.getRegion().getRegionInfo().getRegionNameAsString();
   }
 
   // Copied from org.apache.hadoop.hbase.security.access.SecureTestUtil because it's not visible
@@ -1944,17 +1961,16 @@ public abstract class BasePermissionsIT extends BaseTest {
         Map<AccessController, Long> mtimes = getAuthManagerMTimes(util.getHBaseCluster());
         for (Map.Entry<AccessController, Long> e : mtimes.entrySet()) {
           if (!oldMTimes.containsKey(e.getKey())) {
-            LOGGER.error("Snapshot of AccessController state does not include instance on region "
-              + e.getKey().getRegion().getRegionInfo().getRegionNameAsString());
+            LOGGER.error("Snapshot of AccessController state does not include instance on "
+              + describe(e.getKey()));
             // Error out the predicate, we will try again
             return false;
           }
           long old = oldMTimes.get(e.getKey());
           long now = e.getValue();
           if (now <= old) {
-            LOGGER.info("AccessController on region "
-              + e.getKey().getRegion().getRegionInfo().getRegionNameAsString()
-              + " has not updated: mtime=" + now);
+            LOGGER.info(
+              "AccessController on " + describe(e.getKey()) + " has not updated: mtime=" + now);
             return false;
           }
         }

@@ -868,6 +868,8 @@ public abstract class GlobalIndexRegionScanner extends BaseRegionScanner {
     long currentTime = EnvironmentEdgeManager.currentTimeMillis();
     int actualIndex = 0;
     int expectedIndex = 0;
+    // Expected column deletes skipped, not matched
+    int skippedExpected = 0;
     int expectedSize = expectedMutationList.size();
     int actualSize = actualMutationList.size();
     Mutation expected = null;
@@ -924,6 +926,17 @@ public abstract class GlobalIndexRegionScanner extends BaseRegionScanner {
           actualIndex++;
           continue;
         }
+        // Client-built immutable index rows have no DeleteColumn markers. Immutable data rows
+        // drop nulls, so only never-set columns are covered; the same-ts Put checks cell counts.
+        if (
+          indexMaintainer.isImmutableRows() && IndexUtil.isDeleteColumn(expected)
+            && !IndexUtil.isDeleteFamily(expected)
+            && !(actual instanceof Delete && getTimestamp(actual) == getTimestamp(expected))
+        ) {
+          expectedIndex++;
+          skippedExpected++;
+          continue;
+        }
       }
       break;
     }
@@ -939,10 +952,10 @@ public abstract class GlobalIndexRegionScanner extends BaseRegionScanner {
       isTimestampBeyondMaxLookBack(maxLookBackInMills, currentTime,
         getTimestamp(expectedMutationList.get(expectedIndex)))
     ) {
-      if (expectedIndex > 0) {
+      if (expectedIndex > skippedExpected) {
         // if current expected index mutation is beyond max look back window, we only need to make
-        // sure its latest
-        // mutation is a matching one, as an SCN query is required.
+        // sure a newer expected mutation (not a skipped delete) matched, as an SCN query is
+        // required.
         verificationPhaseResult
           .setValidIndexRowCount(verificationPhaseResult.getValidIndexRowCount() + 1);
         return true;

@@ -38,6 +38,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.phoenix.jdbc.PhoenixDriver;
 import org.apache.phoenix.query.BaseTest;
 import org.apache.phoenix.query.QueryServices;
+import org.apache.phoenix.util.EnvironmentEdge;
+import org.apache.phoenix.util.EnvironmentEdgeManager;
 import org.apache.phoenix.util.ReadOnlyProps;
 import org.junit.BeforeClass;
 
@@ -56,11 +58,52 @@ public abstract class BasePhoenixMetricsIT extends BaseTest {
   static final String CUSTOM_URL_STRING = "SESSION";
   static final AtomicInteger numConnections = new AtomicInteger(0);
 
+  /**
+   * A test clock that makes each timed step on the owner thread take at least one millisecond.
+   * Phoenix records many timings as whole-millisecond differences, so a fast step can record zero.
+   * On the owner thread, each read waits until the real time passes the last value it returned.
+   * Other threads read the real time with no wait. The clock never runs ahead of the real time.
+   * Thus a timed step on the owner thread records a value greater than zero. A timing that the code
+   * does not record keeps its initial value of zero, so a test can still detect it.
+   */
+  static final class TickWaitClock extends EnvironmentEdge implements AutoCloseable {
+    private final Thread owner = Thread.currentThread();
+    // Only the owner thread reads and writes this value.
+    private long last;
+
+    /**
+     * Installs the clock for the whole JVM, in Phoenix and in HBase. Only the calling thread waits
+     * for each tick. Close the clock to restore the default clock.
+     */
+    static TickWaitClock inject() {
+      TickWaitClock clock = new TickWaitClock();
+      EnvironmentEdgeManager.injectEdge(clock);
+      return clock;
+    }
+
+    @Override
+    public long currentTime() {
+      long now = System.currentTimeMillis();
+      if (Thread.currentThread() != owner) {
+        return now;
+      }
+      while (now <= last) {
+        Thread.yield();
+        now = System.currentTimeMillis();
+      }
+      last = now;
+      return now;
+    }
+
+    @Override
+    public void close() {
+      EnvironmentEdgeManager.reset();
+    }
+  }
+
   @BeforeClass
   public static synchronized void doSetup() throws Exception {
     Map<String, String> props = Maps.newHashMapWithExpectedSize(3);
-    // Disable system task handling
-    props.put(QueryServices.TASK_HANDLING_INITIAL_DELAY_MS_ATTRIB, Long.toString(Long.MAX_VALUE));
     // Phoenix Global client metrics are enabled by default
     // Enable request metric collection at the driver level
     props.put(QueryServices.COLLECT_REQUEST_LEVEL_METRICS, String.valueOf(true));
@@ -112,8 +155,14 @@ public abstract class BasePhoenixMetricsIT extends BaseTest {
       numTables);
   }
 
+  /**
+   * Checks the mutation metrics of one commit. The caller must run the commit under a
+   * {@link TickWaitClock}, because the commit time checks require a value greater than zero.
+   */
   static void assertMutationMetrics(String tableName, int numRows, boolean isUpsert,
     Map<String, Map<MetricType, Long>> mutationMetrics) {
+    assertEquals("There should have been write metrics only for one table: " + tableName, 1,
+      mutationMetrics.size());
     for (Map.Entry<String, Map<MetricType, Long>> entry : mutationMetrics.entrySet()) {
       String t = entry.getKey();
       assertEquals("Table names didn't match!", tableName, t);

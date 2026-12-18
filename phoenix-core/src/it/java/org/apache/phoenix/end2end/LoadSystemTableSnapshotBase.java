@@ -118,6 +118,10 @@ public abstract class LoadSystemTableSnapshotBase extends BaseTest {
     serverProps.put(QueryServices.EXTRA_JDBC_ARGUMENTS_ATTRIB,
       QueryServicesOptions.DEFAULT_EXTRA_JDBC_ARGUMENTS);
     serverProps.put(QueryServices.IS_NAMESPACE_MAPPING_ENABLED, nameSpaceMapping);
+    // The restored snapshots have no store file tracker setting. The HBase rolling upgrade chore
+    // adds it and changes the SYSTEM table descriptors during the Phoenix upgrade. A period of 0
+    // disables the chore, so the descriptors stay as restored.
+    serverProps.put("hbase.master.rolling.upgrade.chore.period.secs", "0");
     Map<String, String> clientProps = Maps.newHashMapWithExpectedSize(2);
     clientProps.put(QueryServices.IS_NAMESPACE_MAPPING_ENABLED, nameSpaceMapping);
 
