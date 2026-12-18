@@ -50,7 +50,16 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.Delete;
+import org.apache.hadoop.hbase.client.Put;
+import org.apache.hadoop.hbase.client.Result;
+import org.apache.hadoop.hbase.client.ResultScanner;
+import org.apache.hadoop.hbase.client.Scan;
+import org.apache.hadoop.hbase.client.Table;
+import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.mapreduce.CounterGroup;
 import org.apache.phoenix.end2end.IndexToolIT;
 import org.apache.phoenix.end2end.NeedsOwnMiniClusterTest;
@@ -1695,6 +1704,183 @@ public class GlobalIndexCheckerIT extends BaseTest {
         TestUtil.dumpTable(conn, TableName.valueOf(dataTableName));
         TestUtil.dumpTable(conn, TableName.valueOf(indexName));
         throw e;
+      }
+    }
+  }
+
+  @Test
+  public void testIndexToolWithNullIncludedColumnOnImmutableTable() throws Exception {
+    verifyNullIncludedColumnOnImmutableTable(false, false);
+  }
+
+  @Test
+  public void testIndexToolWithNullIncludedColumnOnImmutableTableAfterIndexCompaction()
+    throws Exception {
+    verifyNullIncludedColumnOnImmutableTable(true, false);
+  }
+
+  @Test
+  public void testIndexToolWithStaleIncludedColumnOnImmutableTable() throws Exception {
+    verifyNullIncludedColumnOnImmutableTable(false, true);
+  }
+
+  @Test
+  public void testIndexToolWithDeletedRowOnImmutableTable() throws Exception {
+    if (async || encoded || isEventualConsistency()) {
+      return;
+    }
+    try (Connection conn = DriverManager.getConnection(getUrl())) {
+      String dataTableName = generateUniqueName();
+      String indexName = generateUniqueName();
+      createImmutableTableWithIndex(conn, dataTableName, indexName);
+      // Deleted and written again without val3: the old val3 must not be expected
+      conn.createStatement()
+        .execute("upsert into " + dataTableName + " values ('c', 'ab', 'cd', 'cde')");
+      conn.commit();
+      Thread.sleep(2);
+      conn.createStatement().execute("delete from " + dataTableName + " where id = 'c'");
+      conn.commit();
+      Thread.sleep(2);
+      conn.createStatement()
+        .execute("upsert into " + dataTableName + " (id, val1, val2) values ('c', 'ab', 'cdf')");
+      conn.commit();
+      // Deleted from the data table only, so the index row has no DeleteFamily
+      conn.createStatement()
+        .execute("upsert into " + dataTableName + " (id, val1, val2) values ('d', 'ab', 'de')");
+      conn.commit();
+      try (Table table = getUtility().getConnection().getTable(TableName.valueOf(dataTableName))) {
+        table.delete(new Delete(Bytes.toBytes("d")));
+      }
+      for (boolean fromIndex : new boolean[] { false, true }) {
+        IndexTool it = fromIndex
+          ? IndexToolIT.runIndexTool(false, null, dataTableName, indexName, null, 0,
+            IndexTool.IndexVerifyType.ONLY, "-fi")
+          : IndexToolIT.runIndexTool(false, null, dataTableName, indexName, null, 0,
+            IndexTool.IndexVerifyType.ONLY);
+        CounterGroup mrJobCounters = IndexToolIT.getMRJobCounters(it);
+        IndexToolIT.dumpMRJobCounters(mrJobCounters);
+        assertEquals(1,
+          mrJobCounters.findCounter(BEFORE_REBUILD_VALID_INDEX_ROW_COUNT.name()).getValue());
+        assertEquals(1, getInvalidIndexRowCount(mrJobCounters));
+      }
+    }
+  }
+
+  /**
+   * Index rows of immutable tables are built on the client by default, which writes no DeleteColumn
+   * markers for null included columns. Verifies, with and without -fi, one row written once with
+   * val2 and val3 never set and one rewritten several times with val3 never set. With compactIndex,
+   * only the index is major compacted so it keeps fewer versions than the data table. With
+   * staleIncludedColumn, the latest index versions also get a val3 cell, which must be reported
+   * invalid.
+   */
+  private void verifyNullIncludedColumnOnImmutableTable(boolean compactIndex,
+    boolean staleIncludedColumn) throws Exception {
+    if (async || encoded || isEventualConsistency()) {
+      // Run once; the raw-cell helpers assume unencoded qualifiers.
+      return;
+    }
+    try (Connection conn = DriverManager.getConnection(getUrl())) {
+      String dataTableName = generateUniqueName();
+      String indexName = generateUniqueName();
+      createImmutableTableWithIndex(conn, dataTableName, indexName);
+      PreparedStatement upsert = conn
+        .prepareStatement("upsert into " + dataTableName + " (id, val1, val2) values (?, 'ab', ?)");
+      upsert.setString(1, "a");
+      upsert.setString(2, null);
+      upsert.executeUpdate();
+      conn.commit();
+      for (int i = 0; i < 4; i++) {
+        Thread.sleep(2);
+        upsert.setString(1, "b");
+        upsert.setString(2, "bcd" + i);
+        upsert.executeUpdate();
+        conn.commit();
+      }
+      TableName indexTable = TableName.valueOf(indexName);
+      assertEquals(0, countDeleteMarkers(indexTable));
+      if (compactIndex) {
+        getUtility().getAdmin().flush(indexTable);
+        TestUtil.majorCompact(getUtility(), indexTable);
+        assertEquals(2, countEmptyColumnVersions(indexTable));
+        assertEquals(5, countEmptyColumnVersions(TableName.valueOf(dataTableName)));
+      }
+      if (staleIncludedColumn) {
+        addCellToLatestVersions(indexTable, Bytes.toBytes("0:VAL3"));
+      }
+      for (boolean fromIndex : new boolean[] { false, true }) {
+        IndexTool it = fromIndex
+          ? IndexToolIT.runIndexTool(false, null, dataTableName, indexName, null, 0,
+            IndexTool.IndexVerifyType.ONLY, "-fi")
+          : IndexToolIT.runIndexTool(false, null, dataTableName, indexName, null, 0,
+            IndexTool.IndexVerifyType.ONLY);
+        CounterGroup mrJobCounters = IndexToolIT.getMRJobCounters(it);
+        IndexToolIT.dumpMRJobCounters(mrJobCounters);
+        assertEquals(staleIncludedColumn ? 0 : 2,
+          mrJobCounters.findCounter(BEFORE_REBUILD_VALID_INDEX_ROW_COUNT.name()).getValue());
+        assertEquals(staleIncludedColumn ? 2 : 0, getInvalidIndexRowCount(mrJobCounters));
+        assertEquals(0,
+          mrJobCounters.findCounter(BEFORE_REBUILD_MISSING_INDEX_ROW_COUNT.name()).getValue());
+      }
+    }
+  }
+
+  private void createImmutableTableWithIndex(Connection conn, String dataTableName,
+    String indexName) throws SQLException {
+    conn.createStatement()
+      .execute("create table " + dataTableName
+        + " (id varchar(10) not null primary key, val1 varchar(10), val2 varchar(10), "
+        + "val3 varchar(10)) IMMUTABLE_ROWS=true, IMMUTABLE_STORAGE_SCHEME=ONE_CELL_PER_COLUMN, "
+        + "VERSIONS=1," + tableDDLOptions);
+    conn.createStatement().execute(
+      "CREATE INDEX " + indexName + " on " + dataTableName + " (val1) include (val2, val3)");
+  }
+
+  private long getInvalidIndexRowCount(CounterGroup mrJobCounters) {
+    return mrJobCounters.findCounter(BEFORE_REBUILD_INVALID_INDEX_ROW_COUNT.name()).getValue()
+      + mrJobCounters.findCounter(BEFORE_REBUILD_BEYOND_MAXLOOKBACK_INVALID_INDEX_ROW_COUNT.name())
+        .getValue();
+  }
+
+  private int countDeleteMarkers(TableName tableName) throws IOException {
+    int count = 0;
+    try (Table table = getUtility().getConnection().getTable(tableName);
+      ResultScanner scanner = table.getScanner(new Scan().setRaw(true).readAllVersions())) {
+      for (Result result : scanner) {
+        for (Cell cell : result.rawCells()) {
+          if (cell.getType() != Cell.Type.Put) {
+            count++;
+          }
+        }
+      }
+    }
+    return count;
+  }
+
+  private int countEmptyColumnVersions(TableName tableName) throws IOException {
+    byte[] emptyColumn = Bytes.toBytes("_0");
+    int count = 0;
+    try (Table table = getUtility().getConnection().getTable(tableName);
+      ResultScanner scanner = table.getScanner(new Scan().setRaw(true).readAllVersions())) {
+      for (Result result : scanner) {
+        for (Cell cell : result.rawCells()) {
+          if (Bytes.equals(CellUtil.cloneQualifier(cell), emptyColumn)) {
+            count++;
+          }
+        }
+      }
+    }
+    return count;
+  }
+
+  /** Adds a cell in family 0 to the latest version of every row of the table. */
+  private void addCellToLatestVersions(TableName tableName, byte[] qualifier) throws IOException {
+    byte[] family = Bytes.toBytes("0");
+    try (Table table = getUtility().getConnection().getTable(tableName);
+      ResultScanner scanner = table.getScanner(new Scan())) {
+      for (Result result : scanner) {
+        long ts = result.getColumnLatestCell(family, Bytes.toBytes("_0")).getTimestamp();
+        table.put(new Put(result.getRow()).addColumn(family, qualifier, ts, Bytes.toBytes(1L)));
       }
     }
   }
