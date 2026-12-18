@@ -616,6 +616,11 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       return originalMutations;
     }
 
+    @VisibleForTesting
+    void setDataRowStates(HashMap<ImmutableBytesPtr, Pair<Put, Put>> dataRowStates) {
+      this.dataRowStates = dataRowStates;
+    }
+
     public BatchMutatePhase getCurrentPhase() {
       return currentPhase;
     }
@@ -776,6 +781,10 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   IndexRegionObserver(String dataTableName, boolean replicateTable) {
     this(dataTableName);
     this.replicateTable = replicateTable;
+    if (replicateTable) {
+      // as start() does for a replicated table
+      this.ignoreReplicationFilter = getSynchronousReplicationFilter(Bytes.toBytes(dataTableName));
+    }
   }
 
   @Override
@@ -1942,7 +1951,8 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
    * {@link #prepareDataRowStates} returns, on the global/uncovered/transform-index branch, and from
    * {@link #captureLocalIndexPreImageCells} on the local-only replicated branch.
    */
-  private void capturePreImageCells(MiniBatchOperationInProgress<Mutation> miniBatchOp,
+  @VisibleForTesting
+  void capturePreImageCells(MiniBatchOperationInProgress<Mutation> miniBatchOp,
     BatchMutateContext context) throws IOException {
     if (context.dataRowStates == null || context.dataRowStates.isEmpty()) {
       return;
@@ -3895,7 +3905,8 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       new ImmutableBytesPtr(c.getFamilyArray(), c.getFamilyOffset(), c.getFamilyLength()));
   }
 
-  private void replicateMutations(RegionCoprocessorEnvironment env, ReplicationLogGroup logGroup,
+  @VisibleForTesting
+  void replicateMutations(RegionCoprocessorEnvironment env, ReplicationLogGroup logGroup,
     MiniBatchOperationInProgress<Mutation> miniBatchOp, BatchMutateContext context)
     throws IOException {
     // Replicated batches on the standby never re-replicate. Unreachable in practice — the only
