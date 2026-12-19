@@ -72,6 +72,9 @@ public abstract class BaseQueryWithRegionMovesIT extends ParallelStatsDisabledWi
   @BeforeParam
   public static synchronized void initTables(String idxDdl, boolean columnEncoded,
     boolean keepDeletedCells) throws Exception {
+    // Parameter setup runs before the per-test hook, and a subclass can replace the class setup.
+    // Thus turn the balancer off here too, before the tables are created.
+    getUtility().getAdmin().balancerSwitch(false, true);
     StringBuilder optionBuilder = new StringBuilder();
     if (!columnEncoded) {
       optionBuilder.append("COLUMN_ENCODED_BYTES=0");

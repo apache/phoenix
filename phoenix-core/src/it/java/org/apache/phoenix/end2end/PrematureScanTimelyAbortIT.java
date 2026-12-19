@@ -38,9 +38,9 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.phoenix.thirdparty.com.google.common.collect.Maps;
 
-@Category(ParallelStatsDisabledTest.class)
-public class PreMatureTimelyAbortScanIt extends ParallelStatsDisabledIT {
-  private static final Logger LOG = LoggerFactory.getLogger(PreMatureTimelyAbortScanIt.class);
+@Category(NeedsOwnMiniClusterTest.class)
+public class PrematureScanTimelyAbortIT extends ParallelStatsDisabledIT {
+  private static final Logger LOG = LoggerFactory.getLogger(PrematureScanTimelyAbortIT.class);
 
   @BeforeClass
   public static synchronized void doSetup() throws Exception {

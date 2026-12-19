@@ -33,6 +33,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileReader;
 import java.io.FileWriter;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URL;
@@ -115,6 +116,9 @@ public final class BackwardCompatibilityTestUtil {
   public static final String QUERY_INDEX_REBUILD_ASYNC = QUERY_PREFIX + INDEX_REBUILD_ASYNC;
   public static final String MVN_HOME = "maven.home";
   public static final String JAVA_TMP_DIR = "java.io.tmpdir";
+  public static final String JAVA_HOME = "java.home";
+
+  private static File resultDir;
 
   public enum UpgradeProps {
     NONE,
@@ -139,14 +143,18 @@ public final class BackwardCompatibilityTestUtil {
       BackwardCompatibilityIT.class.getClassLoader().getResourceAsStream(COMPATIBLE_CLIENTS_JSON)) {
       assertNotNull(inputStream);
       JsonNode jsonNode = mapper.readTree(inputStream);
-      JsonNode HBaseProfile = jsonNode.get(hbaseProfile);
-      List<MavenCoordinates> artifacts = new ArrayList<>();
-      for (final JsonNode clientVersion : HBaseProfile) {
-        artifacts.add(mapper.treeToValue(clientVersion, MavenCoordinates.class));
+      JsonNode hbaseProfileNode = jsonNode.get(hbaseProfile);
+      if (hbaseProfileNode == null) {
+        return clientVersionGroups;
       }
-      if (!artifacts.isEmpty()) {
-        MavenCoordinates primary = artifacts.get(0);
-        clientVersionGroups.add(new ClientVersionGroup(primary, artifacts));
+      for (final JsonNode clientVersionGroupNode : hbaseProfileNode) {
+        List<MavenCoordinates> artifacts = new ArrayList<>();
+        for (final JsonNode artifactNode : clientVersionGroupNode) {
+          artifacts.add(mapper.treeToValue(artifactNode, MavenCoordinates.class));
+        }
+        if (!artifacts.isEmpty()) {
+          clientVersionGroups.add(new ClientVersionGroup(artifacts.get(0), artifacts));
+        }
       }
     }
     return clientVersionGroups;
@@ -159,6 +167,37 @@ public final class BackwardCompatibilityTestUtil {
       result.add(group.getPrimaryArtifact());
     }
     return result;
+  }
+
+  /**
+   * Returns every shardCount-th client version, from index shard. Test classes use this to split
+   * the client versions between them.
+   */
+  public static List<MavenCoordinates> computeClientVersions(int shard, int shardCount)
+    throws Exception {
+    List<MavenCoordinates> versions = computeClientVersions();
+    List<MavenCoordinates> result = new ArrayList<>();
+    for (int i = shard; i < versions.size(); i += shardCount) {
+      result.add(versions.get(i));
+    }
+    return result;
+  }
+
+  // Each test JVM writes its result files to its own directory. Thus test classes that run in
+  // parallel forks do not overwrite the result files of each other.
+  private static synchronized File getResultDir() throws IOException {
+    if (resultDir == null) {
+      URL fileUrl =
+        BackwardCompatibilityIT.class.getClassLoader().getResource(RESULTS_AND_GOLD_FILES_DIR);
+      assertNotNull(fileUrl);
+      resultDir =
+        Files.createTempDirectory(new File(fileUrl.getFile()).toPath(), RESULT_PREFIX).toFile();
+    }
+    return resultDir;
+  }
+
+  private static String getResultFilePath(String operation) throws IOException {
+    return new File(getResultDir(), RESULT_PREFIX + operation + TEXT_EXTENSION).getAbsolutePath();
   }
 
   public static void executeQueryWithClientVersionGroup(ClientVersionGroup clientVersionGroup,
@@ -180,13 +219,10 @@ public final class BackwardCompatibilityTestUtil {
       .getResource(SQL_DIR + operation + SQL_EXTENSION);
     assertNotNull(fileUrl);
     cmdParams.add(new File(fileUrl.getFile()).getAbsolutePath());
-    fileUrl =
-      BackwardCompatibilityIT.class.getClassLoader().getResource(RESULTS_AND_GOLD_FILES_DIR);
-    assertNotNull(fileUrl);
-    String resultFilePath = new File(fileUrl.getFile()).getAbsolutePath() + "/" + RESULT_PREFIX
-      + operation + TEXT_EXTENSION;
+    String resultFilePath = getResultFilePath(operation);
     cmdParams.add(resultFilePath);
     cmdParams.add(System.getProperty(JAVA_TMP_DIR));
+    cmdParams.add(System.getProperty(JAVA_HOME));
 
     if (System.getProperty(MVN_HOME) != null) {
       cmdParams.add(System.getProperty(MVN_HOME));
@@ -308,8 +344,8 @@ public final class BackwardCompatibilityTestUtil {
     List<String> resultFile = Lists.newArrayList();
     List<String> goldFile = Lists.newArrayList();
     String line;
-    try (BufferedReader resultFileReader = getBufferedReaderForResource(
-      RESULTS_AND_GOLD_FILES_DIR + RESULT_PREFIX + result + TEXT_EXTENSION)) {
+    try (BufferedReader resultFileReader =
+      new BufferedReader(new FileReader(getResultFilePath(result)))) {
       while ((line = resultFileReader.readLine()) != null) {
         resultFile.add(line.trim());
       }
@@ -364,11 +400,7 @@ public final class BackwardCompatibilityTestUtil {
       ResultSet rs;
       String[] sqlCommands = sb.toString().split(";");
 
-      URL fileUrl =
-        BackwardCompatibilityIT.class.getClassLoader().getResource(RESULTS_AND_GOLD_FILES_DIR);
-      assertNotNull(fileUrl);
-      final String resultFile = new File(fileUrl.getFile()).getAbsolutePath() + "/" + RESULT_PREFIX
-        + operation + TEXT_EXTENSION;
+      final String resultFile = getResultFilePath(operation);
       try (BufferedWriter br = new BufferedWriter(new FileWriter(resultFile))) {
         for (String command : sqlCommands) {
           try (PreparedStatement stmt = conn.prepareStatement(command)) {

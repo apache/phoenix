@@ -44,7 +44,6 @@ import org.apache.hadoop.hbase.regionserver.RegionScanner;
 import org.apache.hadoop.hbase.util.Pair;
 import org.apache.hadoop.io.WritableUtils;
 import org.apache.phoenix.coprocessor.generated.PTableProtos;
-import org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants;
 import org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants.ReplayWrite;
 import org.apache.phoenix.exception.DataExceedsCapacityException;
 import org.apache.phoenix.expression.Expression;
@@ -228,9 +227,10 @@ public class PhoenixIndexBuilder extends NonTxIndexBuilder {
           ptr.set(ByteUtil.EMPTY_BYTE_ARRAY);
           expression.evaluate(tuple, ptr);
           PColumn column = table.getColumns().get(i + adjust);
-          Object value = expression.getDataType().toObject(ptr, column.getSortOrder());
-          // We are guaranteed that the two column will have the
-          // same type.
+          // The bytes of the value use the sort order of the expression, not of the column.
+          Object value = expression.getDataType().toObject(ptr, expression.getSortOrder());
+          // The expression type can differ from the column type. The code below checks the size
+          // and converts the value to the column type and sort order.
           if (
             !column.getDataType().isSizeCompatible(ptr, value, column.getDataType(),
               expression.getSortOrder(), expression.getMaxLength(), expression.getScale(),
@@ -290,10 +290,5 @@ public class PhoenixIndexBuilder extends NonTxIndexBuilder {
     return returnResult != null
       && (Arrays.equals(returnResult, PhoenixIndexBuilderHelper.RETURN_RESULT_ROW)
         || Arrays.equals(returnResult, PhoenixIndexBuilderHelper.RETURN_RESULT_OLD_ROW));
-  }
-
-  @Override
-  public boolean hasConditionalTTL(Mutation m) {
-    return m.getAttribute(BaseScannerRegionObserverConstants.TTL) != null;
   }
 }

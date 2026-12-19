@@ -21,6 +21,7 @@ import static org.apache.phoenix.compile.OrderByCompiler.OrderBy.FWD_ROW_KEY_ORD
 import static org.apache.phoenix.compile.OrderByCompiler.OrderBy.REV_ROW_KEY_ORDER_BY;
 import static org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants.CDC_DATA_TABLE_DEF;
 import static org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants.CUSTOM_ANNOTATIONS;
+import static org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants.EXPECTED_UPPER_REGION_KEY;
 import static org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants.SCAN_ACTUAL_START_ROW;
 import static org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants.SCAN_START_ROW_SUFFIX;
 import static org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants.SCAN_STOP_ROW_SUFFIX;
@@ -92,6 +93,7 @@ import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.query.QueryServicesOptions;
 import org.apache.phoenix.schema.CompiledTTLExpression;
 import org.apache.phoenix.schema.IllegalDataException;
+import org.apache.phoenix.schema.LiteralTTLExpression;
 import org.apache.phoenix.schema.PColumn;
 import org.apache.phoenix.schema.PName;
 import org.apache.phoenix.schema.PTable;
@@ -911,20 +913,34 @@ public class ScanUtil {
   }
 
   /**
-   * prefix region start key to the start row/stop row suffix and set as scan boundaries.
+   * prefix region start key to the start row/stop row suffix and set as scan boundaries. A reversed
+   * scan arrives with its boundaries already swapped by the client. For that scan, the stop row
+   * holds the region start key, and the stop row suffix gives the new start row.
    */
   public static void setupLocalIndexScan(Scan scan) {
-    byte[] prefix =
-      scan.getStartRow().length == 0 ? new byte[scan.getStopRow().length] : scan.getStartRow();
-    int prefixLength =
-      scan.getStartRow().length == 0 ? scan.getStopRow().length : scan.getStartRow().length;
-    if (scan.getAttribute(SCAN_START_ROW_SUFFIX) != null) {
-      scan.withStartRow(
-        ScanRanges.prefixKey(scan.getAttribute(SCAN_START_ROW_SUFFIX), 0, prefix, prefixLength));
+    boolean reversed = scan.isReversed();
+    byte[] regionStartKey = reversed ? scan.getStopRow() : scan.getStartRow();
+    byte[] regionEndKey = reversed ? scan.getStartRow() : scan.getStopRow();
+    byte[] prefix = regionStartKey.length == 0 ? new byte[regionEndKey.length] : regionStartKey;
+    int prefixLength = regionStartKey.length == 0 ? regionEndKey.length : regionStartKey.length;
+    byte[] lowerSuffix = scan.getAttribute(SCAN_START_ROW_SUFFIX);
+    byte[] upperSuffix = scan.getAttribute(SCAN_STOP_ROW_SUFFIX);
+    if (reversed) {
+      if (upperSuffix != null) {
+        scan.withStartRow(ScanRanges.prefixKey(upperSuffix, 0, prefix, prefixLength),
+          scan.includeStartRow());
+      }
+      if (lowerSuffix != null) {
+        scan.withStopRow(ScanRanges.prefixKey(lowerSuffix, 0, prefix, prefixLength),
+          scan.includeStopRow());
+      }
+      return;
     }
-    if (scan.getAttribute(SCAN_STOP_ROW_SUFFIX) != null) {
-      scan.withStopRow(
-        ScanRanges.prefixKey(scan.getAttribute(SCAN_STOP_ROW_SUFFIX), 0, prefix, prefixLength));
+    if (lowerSuffix != null) {
+      scan.withStartRow(ScanRanges.prefixKey(lowerSuffix, 0, prefix, prefixLength));
+    }
+    if (upperSuffix != null) {
+      scan.withStopRow(ScanRanges.prefixKey(upperSuffix, 0, prefix, prefixLength));
     }
   }
 
@@ -947,6 +963,7 @@ public class ScanUtil {
     byte[] regionEndKey, byte[] startRowSuffix, byte[] stopRowSuffix) {
     if (ScanUtil.isLocalIndex(newScan)) {
       newScan.setAttribute(SCAN_ACTUAL_START_ROW, regionStartKey);
+      newScan.setAttribute(EXPECTED_UPPER_REGION_KEY, regionEndKey);
       newScan.withStartRow(regionStartKey);
       newScan.withStopRow(regionEndKey);
       if (keyOffset > 0) {
@@ -1588,8 +1605,13 @@ public class ScanUtil {
         byte[] actualStartRow = scan.getAttribute(SCAN_ACTUAL_START_ROW) != null
           ? scan.getAttribute(SCAN_ACTUAL_START_ROW)
           : HConstants.EMPTY_BYTE_ARRAY;
+        // The region end key is not known here. Keep the one that the region scan already has.
+        byte[] expectedUpperRegionKey = scan.getAttribute(EXPECTED_UPPER_REGION_KEY);
         ScanUtil.setLocalIndexAttributes(scan, 0, actualStartRow, HConstants.EMPTY_BYTE_ARRAY,
           scan.getStartRow(), scan.getStopRow());
+        if (expectedUpperRegionKey != null) {
+          scan.setAttribute(EXPECTED_UPPER_REGION_KEY, expectedUpperRegionKey);
+        }
       }
     }
   }
@@ -1859,6 +1881,104 @@ public class ScanUtil {
         mutation.setAttribute(BaseScannerRegionObserverConstants.IS_STRICT_TTL,
           PBoolean.INSTANCE.toBytes(table.isStrictTTL()));
       }
+    }
+  }
+
+  /**
+   * Annotates mutations for a table/view with a literal TTL so the server-side internal current-row
+   * scan (IndexRegionObserver.getCurrentRowStates) can mask expired rows exactly like a client
+   * read. This is the literal-TTL sibling of {@link #annotateMutationWithConditionalTTL}; the two
+   * are disjoint (one is guarded on a literal expression, the other on a conditional expression) so
+   * at most one fires for a given table.
+   * <p>
+   * The guiding principle is to thread precisely what the read path
+   * ({@link #setScanAttributesForPhoenixTTL}) would set as the {@code _TTL} scan attribute:
+   * <ul>
+   * <li>For a base <b>TABLE</b>, the numeric literal TTL lives on the HBase CF descriptor, so the
+   * server's {@link org.apache.phoenix.coprocessor.TTLRegionScanner} CF-descriptor fallback derives
+   * it. We set no {@code _TTL} attribute (matching the read path for base tables).</li>
+   * <li>For a <b>VIEW</b>, the view-level TTL is stored in SYSTEM.CATALOG and not on the shared CF
+   * descriptor (which carries the base table's TTL), so the view's compiled literal expression must
+   * be threaded per-mutation as {@code _TTL}, but only when {@code serialize()} is non-null — the
+   * exact non-null filter the read path uses. {@code serialize()} returns null only for NONE, which
+   * correctly threads nothing (matching the read path). This reuses the single {@code _TTL}
+   * attribute for both literal and conditional TTL, exactly as the scan path does; the server
+   * disambiguates by the deserialized expression type
+   * ({@link org.apache.phoenix.hbase.index.IndexRegionObserver#extractLiteralTTLForInternalScan}).</li>
+   * <li>For either type, {@code IS_STRICT_TTL=false} is set only when the table/view is non-strict,
+   * so absence defaults to strict, matching the read-path convention and avoiding over-masking of a
+   * non-strict table.</li>
+   * <li>For either type, the empty-column CF/CQ are threaded <b>unconditionally</b> (for any
+   * mutable literal-TTL table/view, regardless of the TTL value or the view-TTL flag), exactly as
+   * the client read path does: {@link #setScanAttributesForClient} sets the empty column on every
+   * non-analyze scan. They merely identify the table's empty column and only <i>enable</i> masking;
+   * {@link org.apache.phoenix.coprocessor.TTLRegionScanner} still independently requires an
+   * effective, non-FOREVER, strict TTL to actually mask, so setting them whenever a current-row
+   * read may happen makes the internal scan mask <i>identically</i> to a client read rather than
+   * diverging from it. They are also the only source of these values for the no-index current-row
+   * read (an atomic / ON DUPLICATE KEY / {@code returnResult} / row-delete on a TTL table), which
+   * has no {@code IndexMaintainer} on the server. Derived exactly as the read path derives them via
+   * {@link SchemaUtil#getEmptyColumnFamily(PTable)} /
+   * {@link SchemaUtil#getEmptyColumnQualifier}.</li>
+   * </ul>
+   */
+  public static void annotateMutationWithLiteralTTL(PhoenixConnection connection, PTable table,
+    List<? extends Mutation> mutations) throws SQLException {
+
+    if (!(table.getTTLExpression() instanceof LiteralTTLExpression)) {
+      return;
+    }
+    // NOTE: unlike annotateMutationWithConditionalTTL, we do NOT skip immutable tables here. For
+    // conditional TTL the server reads the current row only when context.hasConditionalTTL, which
+    // is
+    // itself derived from the _TTL mutation attribute this annotation would set - so skipping
+    // immutable tables is self-consistent (no attribute => no conditional read). For a LITERAL TTL
+    // the server-side current-row read in IndexRegionObserver.getCurrentRowStates is triggered by
+    // table/index structure and mutation type, NOT by any attribute set here: a global index whose
+    // data/index storage schemes differ leaves context.immutableRows false (see
+    // identifyIndexMaintainerTypes) and reads the row to rebuild the full index entry, and the
+    // atomic / returnResult / row-delete paths read it regardless of immutability. If we skipped
+    // immutable tables, that read would be unmasked and could rebuild the index from TTL-expired
+    // cells - the very divergence this masking exists to prevent. The threaded attributes are inert
+    // (they only enable masking on a scan TTLRegionScanner independently gates) when no current-row
+    // read happens, so annotating immutable tables is safe.
+
+    // For a view, honor the view-TTL feature flag exactly as setScanAttributesForPhoenixTTL does.
+    boolean isView = table.getType() == PTableType.VIEW;
+    boolean viewTTLEnabled = !isView || connection.getQueryServices().getConfiguration().getBoolean(
+      QueryServices.PHOENIX_VIEW_TTL_ENABLED,
+      QueryServicesOptions.DEFAULT_PHOENIX_VIEW_TTL_ENABLED);
+
+    // The view's literal TTL is threaded as _TTL only for a view with view-TTL enabled, since it is
+    // not on the shared CF descriptor. A view with view-TTL disabled sets no _TTL on the read path
+    // (it returns after only IS_STRICT_TTL), so neither do we; a base table's literal TTL is on the
+    // CF descriptor, so the server's TTLRegionScanner fallback derives it and we thread no _TTL.
+    // The server disambiguates a mutation's _TTL by deserialized type, so reusing the same
+    // attribute for both literal and conditional TTL (as the scan path does) never confuses the
+    // conditional path.
+    byte[] ttlForScan = null;
+    if (isView && viewTTLEnabled) {
+      // serialize() is non-null for FOREVER and finite literals and null only for NONE, the exact
+      // non-null filter the read path uses at setScanAttributesForPhoenixTTL. FOREVER must be
+      // threaded, not skipped.
+      ttlForScan = table.getCompiledTTLExpression(connection).serialize();
+    }
+
+    byte[] emptyCF = SchemaUtil.getEmptyColumnFamily(table);
+    byte[] emptyCQ = SchemaUtil.getEmptyColumnQualifier(table);
+
+    byte[] isStrictTTL =
+      table.isStrictTTL() ? null : PBoolean.INSTANCE.toBytes(table.isStrictTTL());
+    for (Mutation mutation : mutations) {
+      if (ttlForScan != null) {
+        mutation.setAttribute(BaseScannerRegionObserverConstants.TTL, ttlForScan);
+      }
+      if (isStrictTTL != null) {
+        mutation.setAttribute(BaseScannerRegionObserverConstants.IS_STRICT_TTL, isStrictTTL);
+      }
+      mutation.setAttribute(BaseScannerRegionObserverConstants.EMPTY_COLUMN_FAMILY_NAME, emptyCF);
+      mutation.setAttribute(BaseScannerRegionObserverConstants.EMPTY_COLUMN_QUALIFIER_NAME,
+        emptyCQ);
     }
   }
 

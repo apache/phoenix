@@ -21,6 +21,8 @@ import static org.junit.Assert.assertEquals;
 
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.phoenix.exception.SQLExceptionCode;
+import org.apache.phoenix.parse.LiteralParseNode;
+import org.apache.phoenix.parse.SQLParser;
 import org.apache.phoenix.util.SchemaUtil;
 import org.junit.Test;
 
@@ -77,5 +79,19 @@ public class SchemaUtilTest {
   public void testGetTableNameFromFullName() {
     String tableDisplayName = SchemaUtil.getTableNameFromFullName("schemaName.tableName");
     assertEquals(tableDisplayName, "tableName");
+  }
+
+  @Test
+  public void testNormalizeLiteralReturnsParsedValue() throws Exception {
+    assertEquals("T\\_X", normalizeLiteral("'T\\_X'"));
+    assertEquals("a\\b", normalizeLiteral("'a\\\\b'"));
+    assertEquals("it's", normalizeLiteral("'it''s'"));
+    // An escaped literal can give any value, also a value with doubled quotes.
+    assertEquals("O''Brien", normalizeLiteral("'O''''Brien'"));
+    assertEquals("1", SchemaUtil.normalizeLiteral(new LiteralParseNode(1)));
+  }
+
+  private static String normalizeLiteral(String sql) throws Exception {
+    return SchemaUtil.normalizeLiteral(new SQLParser(sql).parseLiteral());
   }
 }

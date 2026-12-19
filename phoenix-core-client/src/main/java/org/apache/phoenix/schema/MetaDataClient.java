@@ -1752,8 +1752,9 @@ public class MetaDataClient {
         // can lose information during compilation
         StringBuilder buf = new StringBuilder();
         parseNode.toSQL(resolver, buf);
-        // need to escape backslash as this expression will be re-parsed later
-        String expressionStr = StringUtil.escapeBackslash(buf.toString());
+        // ParseNode.toSQL already escapes backslashes and quotes in string literals. Do not escape
+        // the text again.
+        String expressionStr = buf.toString();
 
         ColumnName colName = null;
         ColumnRef colRef = expressionIndexCompiler.getColumnRef();
@@ -1951,7 +1952,8 @@ public class MetaDataClient {
     return state;
   }
 
-  public MutationState createCDC(CreateCDCStatement statement) throws SQLException {
+  public MutationState createCDC(CreateCDCStatement statement, byte[][] splits)
+    throws SQLException {
     ColumnResolver resolver =
       FromCompiler.getResolver(NamedTableNode.create(statement.getDataTable()), connection);
     TableRef tableRef = resolver.getTables().get(0);
@@ -1994,6 +1996,14 @@ public class MetaDataClient {
       indexProps.add("COLUMN_ENCODED_BYTES=" + columnEncodedBytes);
     }
     createIndexSql = createIndexSql + " " + String.join(", ", indexProps);
+    if (splits.length > 0) {
+      // Pass split points as hex literals so the index gets exactly the compiled bytes.
+      List<String> splitPoints = new ArrayList<>(splits.length);
+      for (byte[] split : splits) {
+        splitPoints.add(PVarbinary.INSTANCE.toStringLiteral(split));
+      }
+      createIndexSql = createIndexSql + " SPLIT ON (" + String.join(", ", splitPoints) + ")";
+    }
     try (Connection internalConnection =
       QueryUtil.getConnection(props, connection.getQueryServices().getConfiguration())) {
       PhoenixStatement pstmt = new PhoenixStatement((PhoenixConnection) internalConnection);
@@ -4786,9 +4796,9 @@ public class MetaDataClient {
           /**
            * To check if TTL is defined at any of the child below we are checking it at
            * {@link org.apache.phoenix.coprocessor.MetaDataEndpointImpl#mutateColumn(List, ColumnMutator, int, PTable, PTable, boolean)}
-           * level where in function {@link org.apache.phoenix.coprocessor.MetaDataEndpointImpl#
-           * validateIfMutationAllowedOnParent(PTable, List, PTableType, long, byte[], byte[],
-           * byte[], List, int)} we are already traversing through allDescendantViews.
+           * level where in function
+           * {@link org.apache.phoenix.coprocessor.MetaDataEndpointImpl# validateIfMutationAllowedOnParent(PTable, List, PTableType, long, byte[], byte[], byte[], List, int)}
+           * we are already traversing through allDescendantViews.
            */
         }
 
@@ -5814,6 +5824,14 @@ public class MetaDataClient {
   }
 
   public MutationState alterIndex(AlterIndexStatement statement) throws SQLException {
+    // ALTER INDEX ... CONSISTENCY is disabled until the change is coordinated with the other
+    // clients, the region servers and the index consumers (PHOENIX-8046). The grammar still
+    // accepts the clause. Removing this check enables the consistency handling below again.
+    if (statement.getIndexConsistency() != null) {
+      throw new SQLExceptionInfo.Builder(SQLExceptionCode.ALTER_INDEX_CONSISTENCY_NOT_SUPPORTED)
+        .setSchemaName(statement.getTable().getName().getSchemaName())
+        .setTableName(statement.getTable().getName().getTableName()).build().buildException();
+    }
     connection.rollback();
     boolean wasAutoCommit = connection.getAutoCommit();
     String dataTableName;

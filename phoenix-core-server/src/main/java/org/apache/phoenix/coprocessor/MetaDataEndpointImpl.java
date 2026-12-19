@@ -154,6 +154,7 @@ import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.ResultScanner;
 import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Table;
+import org.apache.hadoop.hbase.client.metrics.ScanMetrics;
 import org.apache.hadoop.hbase.coprocessor.CoprocessorException;
 import org.apache.hadoop.hbase.coprocessor.CoreCoprocessor;
 import org.apache.hadoop.hbase.coprocessor.RegionCoprocessor;
@@ -623,6 +624,10 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
   }
 
   private static boolean failConcurrentMutateAddColumnOneTimeForTesting = false;
+  // A test names a table here to make the read after its create fail one time. The test can also
+  // make the build from mutations fail, so that the create returns without the table.
+  private static volatile String failReadAfterCreateTableForTesting;
+  private static volatile boolean failBuildAfterCreateTableForTesting;
   private static final String FORCE_INDEX_MUTATE_METADATA_AS_ATTRIB =
     String.valueOf(Integer.MAX_VALUE);
   private RegionCoprocessorEnvironment env;
@@ -647,6 +652,21 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
 
   public static void setFailConcurrentMutateAddColumnOneTimeForTesting(boolean fail) {
     failConcurrentMutateAddColumnOneTimeForTesting = fail;
+  }
+
+  public static void setFailReadAfterCreateTableForTesting(String fullTableName,
+    boolean failBuild) {
+    failBuildAfterCreateTableForTesting = failBuild;
+    failReadAfterCreateTableForTesting = fullTableName;
+  }
+
+  /** Returns true one time for the table that a test names. */
+  private static boolean consumeFailReadAfterCreateTableForTesting(String fullTableName) {
+    if (!fullTableName.equals(failReadAfterCreateTableForTesting)) {
+      return false;
+    }
+    failReadAfterCreateTableForTesting = null;
+    return true;
   }
 
   /**
@@ -1847,56 +1867,54 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
   private TTLExpression getTTLFromHierarchy(byte[] viewKey, long clientTimeStamp,
     boolean checkForMappedView) throws IOException, SQLException {
     Scan scan = MetaDataUtil.newTableRowsScan(viewKey, MIN_TABLE_TIMESTAMP, clientTimeStamp);
-    Table sysCat = ServerUtil.getHTableForCoprocessorScan(this.env,
-      SchemaUtil.getPhysicalTableName(SYSTEM_CATALOG_NAME_BYTES, env.getConfiguration()));
-    ResultScanner scanner = sysCat.getScanner(scan);
-    Result result = scanner.next();
-
     byte[] tableKey = null;
-    do {
+    try (ResultScanner scanner = getSysCatScanner(viewKey, scan)) {
+      Result result = scanner.next();
+      do {
 
-      if (result == null) {
-        return TTL_EXPRESSION_NOT_DEFINED;
-      }
-
-      // return TTL_NOT_DEFINED for Index on a Mapped View.
-      if (checkForMappedView && checkIfViewIsMappedView(result)) {
-        return TTL_EXPRESSION_NOT_DEFINED;
-      }
-
-      byte[] linkTypeBytes = result.getValue(TABLE_FAMILY_BYTES, LINK_TYPE_BYTES);
-      byte[][] rowKeyMetaData = new byte[5][];
-      getVarChars(result.getRow(), 5, rowKeyMetaData);
-      // Check if TTL is defined at the current given level
-      if (result.getValue(TABLE_FAMILY_BYTES, TTL_BYTES) != null) {
-        String ttlStr = (String) PVarchar.INSTANCE
-          .toObject(result.getValue(DEFAULT_COLUMN_FAMILY_BYTES, TTL_BYTES));
-        return TTLExpressionFactory.create(ttlStr);
-      } else if (linkTypeBytes != null) {
-        String parentSchema = SchemaUtil
-          .getSchemaNameFromFullName(rowKeyMetaData[PhoenixDatabaseMetaData.FAMILY_NAME_INDEX]);
-        byte[] parentViewSchemaName =
-          parentSchema != null ? parentSchema.getBytes(StandardCharsets.UTF_8) : null;
-        byte[] parentViewName = SchemaUtil
-          .getTableNameFromFullName(rowKeyMetaData[PhoenixDatabaseMetaData.FAMILY_NAME_INDEX])
-          .getBytes(StandardCharsets.UTF_8);
-        // Get TTL from up the hierarchy, Checking for Parent view link and getting TTL from it.
-        if (LinkType.fromSerializedValue(linkTypeBytes[0]) == PARENT_TABLE) {
-          byte[] parentViewTenantId = result.getValue(TABLE_FAMILY_BYTES, PARENT_TENANT_ID_BYTES);
-          byte[] parentViewKey =
-            SchemaUtil.getTableKey(parentViewTenantId, parentViewSchemaName, parentViewName);
-          return getTTLFromHierarchy(parentViewKey, clientTimeStamp, false);
+        if (result == null) {
+          return TTL_EXPRESSION_NOT_DEFINED;
         }
 
-        // Store tableKey to use if we don't find TTL at current level and from
-        // parent views above the hierarchy
-        if (LinkType.fromSerializedValue(linkTypeBytes[0]) == PHYSICAL_TABLE) {
-          tableKey = SchemaUtil.getTableKey(null, parentViewSchemaName, parentViewName);
+        // return TTL_NOT_DEFINED for Index on a Mapped View.
+        if (checkForMappedView && checkIfViewIsMappedView(result)) {
+          return TTL_EXPRESSION_NOT_DEFINED;
         }
-      }
 
-      result = scanner.next();
-    } while (result != null);
+        byte[] linkTypeBytes = result.getValue(TABLE_FAMILY_BYTES, LINK_TYPE_BYTES);
+        byte[][] rowKeyMetaData = new byte[5][];
+        getVarChars(result.getRow(), 5, rowKeyMetaData);
+        // Check if TTL is defined at the current given level
+        if (result.getValue(TABLE_FAMILY_BYTES, TTL_BYTES) != null) {
+          String ttlStr = (String) PVarchar.INSTANCE
+            .toObject(result.getValue(DEFAULT_COLUMN_FAMILY_BYTES, TTL_BYTES));
+          return TTLExpressionFactory.create(ttlStr);
+        } else if (linkTypeBytes != null) {
+          String parentSchema = SchemaUtil
+            .getSchemaNameFromFullName(rowKeyMetaData[PhoenixDatabaseMetaData.FAMILY_NAME_INDEX]);
+          byte[] parentViewSchemaName =
+            parentSchema != null ? parentSchema.getBytes(StandardCharsets.UTF_8) : null;
+          byte[] parentViewName = SchemaUtil
+            .getTableNameFromFullName(rowKeyMetaData[PhoenixDatabaseMetaData.FAMILY_NAME_INDEX])
+            .getBytes(StandardCharsets.UTF_8);
+          // Get TTL from up the hierarchy, Checking for Parent view link and getting TTL from it.
+          if (LinkType.fromSerializedValue(linkTypeBytes[0]) == PARENT_TABLE) {
+            byte[] parentViewTenantId = result.getValue(TABLE_FAMILY_BYTES, PARENT_TENANT_ID_BYTES);
+            byte[] parentViewKey =
+              SchemaUtil.getTableKey(parentViewTenantId, parentViewSchemaName, parentViewName);
+            return getTTLFromHierarchy(parentViewKey, clientTimeStamp, false);
+          }
+
+          // Store tableKey to use if we don't find TTL at current level and from
+          // parent views above the hierarchy
+          if (LinkType.fromSerializedValue(linkTypeBytes[0]) == PHYSICAL_TABLE) {
+            tableKey = SchemaUtil.getTableKey(null, parentViewSchemaName, parentViewName);
+          }
+        }
+
+        result = scanner.next();
+      } while (result != null);
+    }
 
     // Return TTL defined at Table level for the given hierarchy as we didn't find TTL any of the
     // views.
@@ -1925,37 +1943,92 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
   private TTLExpression getTTLForParentTable(byte[] tableKey, long clientTimeStamp,
     String indexName, IndexType indexType) throws IOException {
     Scan scan = MetaDataUtil.newTableRowsScan(tableKey, MIN_TABLE_TIMESTAMP, clientTimeStamp);
-    Table sysCat = ServerUtil.getHTableForCoprocessorScan(this.env,
-      SchemaUtil.getPhysicalTableName(SYSTEM_CATALOG_NAME_BYTES, env.getConfiguration()));
-    ResultScanner scanner = sysCat.getScanner(scan);
-    Result result = scanner.next();
-    do {
-      if (result == null) {
-        return TTL_EXPRESSION_NOT_DEFINED;
-      }
-      if (result.getValue(TABLE_FAMILY_BYTES, TTL_BYTES) != null) {
-        String ttlStr = (String) PVarchar.INSTANCE
-          .toObject(result.getValue(DEFAULT_COLUMN_FAMILY_BYTES, TTL_BYTES));
-        TTLExpression ttl = TTLExpressionFactory.create(ttlStr);
-        if (UNCOVERED_GLOBAL.equals(indexType)) {
-          if (CDCUtil.isCDCIndex(indexName)) {
-            if (!ttl.equals(TTL_EXPRESSION_NOT_DEFINED)) {
-              return TTL_EXPRESSION_FOREVER;
-            }
-          } else if (ttl instanceof ConditionalTTLExpression) {
-            byte[] isStrictTTLBytes = result.getValue(TABLE_FAMILY_BYTES, IS_STRICT_TTL_BYTES);
-            boolean isStrictTTL = isStrictTTLBytes != null
-              && Boolean.TRUE.equals(PBoolean.INSTANCE.toObject(isStrictTTLBytes));
-            if (!isStrictTTL) {
-              return TTL_EXPRESSION_NOT_DEFINED;
+    try (ResultScanner scanner = getSysCatScanner(tableKey, scan)) {
+      Result result = scanner.next();
+      do {
+        if (result == null) {
+          return TTL_EXPRESSION_NOT_DEFINED;
+        }
+        if (result.getValue(TABLE_FAMILY_BYTES, TTL_BYTES) != null) {
+          String ttlStr = (String) PVarchar.INSTANCE
+            .toObject(result.getValue(DEFAULT_COLUMN_FAMILY_BYTES, TTL_BYTES));
+          TTLExpression ttl = TTLExpressionFactory.create(ttlStr);
+          if (UNCOVERED_GLOBAL.equals(indexType)) {
+            if (CDCUtil.isCDCIndex(indexName)) {
+              if (!ttl.equals(TTL_EXPRESSION_NOT_DEFINED)) {
+                return TTL_EXPRESSION_FOREVER;
+              }
+            } else if (ttl instanceof ConditionalTTLExpression) {
+              byte[] isStrictTTLBytes = result.getValue(TABLE_FAMILY_BYTES, IS_STRICT_TTL_BYTES);
+              boolean isStrictTTL = isStrictTTLBytes != null
+                && Boolean.TRUE.equals(PBoolean.INSTANCE.toObject(isStrictTTLBytes));
+              if (!isStrictTTL) {
+                return TTL_EXPRESSION_NOT_DEFINED;
+              }
             }
           }
+          return ttl;
         }
-        return ttl;
-      }
-      result = scanner.next();
-    } while (result != null);
+        result = scanner.next();
+      } while (result != null);
+    }
     return TTL_EXPRESSION_NOT_DEFINED;
+  }
+
+  /**
+   * Opens a scanner over SYSTEM.CATALOG rows for the given table key. Reads the local region when
+   * it hosts the key, so that no client RPC is issued to a region whose operation the caller may
+   * hold (a closing region would otherwise stall in client retries). Otherwise falls back to a
+   * client scan with bounded retries and timeouts.
+   */
+  private ResultScanner getSysCatScanner(byte[] key, Scan scan) throws IOException {
+    Region region = env.getRegion();
+    if (region.getRegionInfo().containsRow(key)) {
+      return new RegionResultScanner(region.getScanner(scan));
+    }
+    try (Table sysCat = ServerUtil.ConnectionFactory
+      .getConnection(ServerUtil.ConnectionType.METADATA_LOOKUP_CONNECTION, env).getTable(
+        SchemaUtil.getPhysicalTableName(SYSTEM_CATALOG_NAME_BYTES, env.getConfiguration()))) {
+      return sysCat.getScanner(scan);
+    }
+  }
+
+  /** Adapts a {@link RegionScanner} to a {@link ResultScanner}, one row per {@link Result}. */
+  private static class RegionResultScanner implements ResultScanner {
+    private final RegionScanner scanner;
+    private boolean hasMore = true;
+
+    RegionResultScanner(RegionScanner scanner) {
+      this.scanner = scanner;
+    }
+
+    @Override
+    public Result next() throws IOException {
+      List<Cell> cells = new ArrayList<>();
+      while (hasMore && cells.isEmpty()) {
+        hasMore = scanner.next(cells);
+      }
+      return cells.isEmpty() ? null : Result.create(cells);
+    }
+
+    @Override
+    public void close() {
+      try {
+        scanner.close();
+      } catch (IOException e) {
+        LOGGER.warn("Failed to close SYSTEM.CATALOG region scanner", e);
+      }
+    }
+
+    @Override
+    public boolean renewLease() {
+      return false;
+    }
+
+    @Override
+    public ScanMetrics getScanMetrics() {
+      return null;
+    }
   }
 
   private Long getViewIndexId(Cell[] tableKeyValues, PDataType viewIndexIdType) {
@@ -2933,7 +3006,36 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
           // used by buildTable does not include 't' due to how SCN is implemented.
           clientTimeStamp += 1;
         }
-        PTable newTable = buildTable(tableKey, cacheKey, region, clientTimeStamp, clientVersion);
+        // The catalog rows are already committed here, so a failed read must not report a
+        // failure. If the read fails, for example because the region moves, build the table from
+        // the committed mutations. These mutations carry the server-side values that the client
+        // needs, such as the last DDL timestamp and the external schema id. For a base table this
+        // build needs no read. For a view or an index it still reads parent and link rows, so it
+        // can fail too. If that build also fails, return success without the table. The client
+        // then builds the table from its own metadata.
+        PTable newTable = null;
+        boolean failBuildForTesting = false;
+        try {
+          if (consumeFailReadAfterCreateTableForTesting(fullTableName)) {
+            failBuildForTesting = failBuildAfterCreateTableForTesting;
+            throw new IOException("Read failure injected for testing");
+          }
+          newTable = buildTable(tableKey, cacheKey, region, clientTimeStamp, clientVersion);
+        } catch (IOException | SQLException | RuntimeException e) {
+          LOGGER.warn("Could not read {} {} after create, key {}; building it from mutations",
+            tableType, fullTableName, Bytes.toStringBinary(tableKey), e);
+          try {
+            if (failBuildForTesting) {
+              throw new IOException("Build failure injected for testing");
+            }
+            newTable = getTableFromMutations(getTableRowMutations(tableMetadata, tableKey),
+              clientTimeStamp, clientVersion, null);
+          } catch (IOException | SQLException | RuntimeException buildException) {
+            LOGGER.warn(
+              "Could not build {} {} from mutations, key {}; returning success without it",
+              tableType, fullTableName, Bytes.toStringBinary(tableKey), buildException);
+          }
+        }
         if (newTable != null) {
           builder.setTable(PTableImpl.toProto(newTable, clientVersion));
         }
@@ -2962,8 +3064,12 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
     }
   }
 
-  private void exportSchema(List<Mutation> tableMetadata, byte[] tableKey, long clientTimestamp,
-    int clientVersion, PTable oldTable) throws SQLException, IOException {
+  /**
+   * Builds a PTable from the catalog mutations of a DDL operation. For a base table this needs no
+   * read from the region. For a view or an index the build still reads parent and link rows.
+   */
+  private PTable getTableFromMutations(List<Mutation> tableMetadata, long clientTimeStamp,
+    int clientVersion, PTable oldTable) throws IOException, SQLException {
     List<Cell> tableCellList = MetaDataUtil.getTableCellsFromMutations(tableMetadata);
 
     List<List<Cell>> allColumnsCellList =
@@ -2973,9 +3079,32 @@ public class MetaDataEndpointImpl extends MetaDataProtocol implements RegionCopr
     for (List<Cell> columnCellList : allColumnsCellList) {
       Collections.sort(columnCellList, KeyValue.COMPARATOR);
     }
+    return getTableFromCells(tableCellList, allColumnsCellList, clientTimeStamp, clientVersion,
+      oldTable);
+  }
 
-    PTable newTable = getTableFromCells(tableCellList, allColumnsCellList, clientTimestamp,
-      clientVersion, oldTable);
+  /**
+   * Returns the mutations for the header, column and link rows of one table. A scan of the table
+   * key reads the same rows.
+   */
+  private static List<Mutation> getTableRowMutations(List<Mutation> tableMetadata,
+    byte[] tableKey) {
+    List<Mutation> tableRows = new ArrayList<>(tableMetadata.size());
+    for (Mutation m : tableMetadata) {
+      byte[] row = m.getRow();
+      boolean childRow = row.length > tableKey.length && Bytes.startsWith(row, tableKey)
+        && row[tableKey.length] == QueryConstants.SEPARATOR_BYTE;
+      if (childRow || Bytes.equals(row, tableKey)) {
+        tableRows.add(m);
+      }
+    }
+    return tableRows;
+  }
+
+  private void exportSchema(List<Mutation> tableMetadata, byte[] tableKey, long clientTimestamp,
+    int clientVersion, PTable oldTable) throws SQLException, IOException {
+    PTable newTable =
+      getTableFromMutations(tableMetadata, clientTimestamp, clientVersion, oldTable);
     PTable parentTable = null;
     // if this is a view, we need to get the columns from its parent table / view
     if (newTable != null && newTable.getType().equals(PTableType.VIEW)) {
