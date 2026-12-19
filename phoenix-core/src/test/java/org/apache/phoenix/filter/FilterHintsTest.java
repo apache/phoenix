@@ -120,4 +120,18 @@ public class FilterHintsTest {
   public void passesError() {
     assertBothHooksRethrow(new StackOverflowError("error"));
   }
+
+  @Test
+  public void wrapsCheckedThrowable() {
+    assumeTrue(FilterHints.SUPPORTED);
+    Exception checked = new Exception("checked");
+    HintStubFilter stub = new HintStubFilter();
+    stub.toThrow = checked;
+    Throwable fromSkip = thrownBy(() -> FilterHints.skipHint(stub, ARG));
+    Throwable fromRejected = thrownBy(() -> FilterHints.hintForRejectedRow(stub, ARG));
+    assertTrue(fromSkip instanceof IOException);
+    assertTrue(fromRejected instanceof IOException);
+    assertSame(checked, fromSkip.getCause());
+    assertSame(checked, fromRejected.getCause());
+  }
 }
