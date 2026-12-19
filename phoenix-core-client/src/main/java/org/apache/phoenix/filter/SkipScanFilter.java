@@ -177,6 +177,7 @@ public class SkipScanFilter extends FilterBase implements Writable {
 
   @Override
   public ReturnCode filterCell(Cell kv) {
+    seekPending = false; // a rejected-row hint is stale once filterCell runs
     ReturnCode code = navigate(kv.getRowArray(), kv.getRowOffset() + offset,
       kv.getRowLength() - offset, Terminate.AFTER);
     if (code == ReturnCode.SEEK_NEXT_USING_HINT) {
