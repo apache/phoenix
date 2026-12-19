@@ -30,9 +30,11 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import org.apache.hadoop.hbase.ByteBufferKeyValue;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellComparator;
 import org.apache.hadoop.hbase.CellUtil;
@@ -200,6 +202,25 @@ public class RowKeyComparisonFilterTest extends BaseConnectionlessQueryTest {
     } catch (ArithmeticException expected) {
       // same failure as with the gate off
     }
+  }
+
+  /**
+   * An off-heap row must be copied once, straight from the buffer: getRowArray would copy twice.
+   */
+  @Test
+  public void testHintFromOffheapCell() throws IOException {
+    KeyValue onHeap = (KeyValue) cell(row(FAIL));
+    ByteBuffer direct = ByteBuffer.allocateDirect(onHeap.getLength());
+    direct.put(onHeap.getBuffer(), onHeap.getOffset(), onHeap.getLength());
+    Cell offheap = new ByteBufferKeyValue(direct, 0, onHeap.getLength()) {
+      @Override
+      public byte[] getRowArray() {
+        throw new AssertionError("copies the whole row");
+      }
+    };
+    Cell hint = filter.getHintForRejectedRow(offheap);
+    assertArrayEquals(Bytes.add(row(FAIL), new byte[] { 0 }), CellUtil.cloneRow(hint));
+    assertEquals(KeyValue.Type.Maximum.getCode(), hint.getTypeByte());
   }
 
   private static Cell intCell(int k) {
