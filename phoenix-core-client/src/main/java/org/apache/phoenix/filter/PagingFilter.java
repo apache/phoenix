@@ -84,7 +84,12 @@ public class PagingFilter extends CompatPagingFilter implements Writable {
   }
 
   public void setDelegateFilter(Filter delegate) {
+    // Carry the scan direction over, as a new delegate starts forward.
+    boolean reversed = isReversed();
     this.delegate = delegate;
+    if (delegate != null) {
+      delegate.setReversed(reversed);
+    }
   }
 
   public byte[] getCurrentRowKeyToBeExcluded() {
@@ -150,6 +155,15 @@ public class PagingFilter extends CompatPagingFilter implements Writable {
       return delegate.getNextCellHint(currentKV);
     }
     return super.getNextCellHint(currentKV);
+  }
+
+  // No @Override: the hooks do not exist on older HBase.
+  public Cell getSkipHint(Cell skipped) throws IOException {
+    return FilterHints.skipHint(delegate, skipped);
+  }
+
+  public Cell getHintForRejectedRow(Cell firstRowCell) throws IOException {
+    return FilterHints.hintForRejectedRow(delegate, firstRowCell);
   }
 
   @Override
