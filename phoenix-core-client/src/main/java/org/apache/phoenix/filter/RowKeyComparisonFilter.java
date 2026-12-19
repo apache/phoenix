@@ -74,7 +74,8 @@ public class RowKeyComparisonFilter extends BooleanExpressionFilter {
 
   /**
    * Evaluates the row key once per row: in {@code filterRowKey} when row hints are on, else here
-   * (HBASE-6562).
+   * (HBASE-6562). {@code filterRowKey} also sees rows HBase later hides (deletes, SCN, skip-scan
+   * gaps), so an evaluation error there is left to this method.
    */
   @Override
   public ReturnCode filterCell(Cell v) {
@@ -87,7 +88,7 @@ public class RowKeyComparisonFilter extends BooleanExpressionFilter {
   @Override
   public boolean filterRowKey(Cell cell) throws IOException {
     if (!useRowHints || isReversed()) {
-      return false; // reversed scans keep the filterCell path
+      return false; // gate off or reversed: filterCell decides
     }
     if (!evaluate) {
       return !keepRow;
@@ -95,7 +96,11 @@ public class RowKeyComparisonFilter extends BooleanExpressionFilter {
     if (isPlaceholder(cell)) {
       return false; // seek target, not a real row start: filterCell decides
     }
-    evaluateRow(cell);
+    try {
+      evaluateRow(cell);
+    } catch (RuntimeException e) {
+      return false; // row may be hidden: filterCell re-evaluates, and throws if it survives
+    }
     return !keepRow;
   }
 
