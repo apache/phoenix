@@ -17,12 +17,12 @@
  */
 package org.apache.phoenix.end2end;
 
-import static org.apache.phoenix.end2end.HintTestUtil.MAX_ROWS_SCANNED;
 import static org.apache.phoenix.end2end.HintTestUtil.OTHER_ROWS_IN_RANGE;
 import static org.apache.phoenix.end2end.HintTestUtil.ROWS_PER_OTHER;
 import static org.apache.phoenix.end2end.HintTestUtil.ROWS_PER_TARGET;
 import static org.apache.phoenix.end2end.HintTestUtil.TARGETS;
 import static org.apache.phoenix.end2end.HintTestUtil.TARGET_ROWS;
+import static org.apache.phoenix.end2end.HintTestUtil.assertRowsScanned;
 import static org.apache.phoenix.end2end.HintTestUtil.assertScnQuerySkips;
 import static org.apache.phoenix.end2end.HintTestUtil.createTable;
 import static org.apache.phoenix.end2end.HintTestUtil.flush;
@@ -33,7 +33,6 @@ import static org.apache.phoenix.end2end.HintTestUtil.tenant;
 import static org.apache.phoenix.end2end.HintTestUtil.tick;
 import static org.apache.phoenix.end2end.HintTestUtil.upsert;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertTrue;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -45,7 +44,6 @@ import org.apache.hadoop.hbase.client.ResultScanner;
 import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.util.Bytes;
-import org.apache.hadoop.hbase.util.VersionInfo;
 import org.apache.phoenix.compile.ScanRanges;
 import org.apache.phoenix.filter.SkipScanFilter;
 import org.apache.phoenix.query.KeyRange;
@@ -124,9 +122,7 @@ public class FilterHintsIT extends ParallelStatsDisabledIT {
     }
     assertEquals(targetRows(), rows);
     LOGGER.info("Rows scanned {} of {}", scanned, TARGET_ROWS + OTHER_ROWS_IN_RANGE);
-    assertTrue(
-      "HBase " + VersionInfo.getVersion() + ": rows scanned " + scanned + " > " + MAX_ROWS_SCANNED,
-      scanned <= MAX_ROWS_SCANNED);
+    assertRowsScanned(scanned);
   }
 
   private Scan tenantScan(String table, long windowStart, long windowEnd) throws Exception {
