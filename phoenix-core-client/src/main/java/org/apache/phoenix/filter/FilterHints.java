@@ -50,12 +50,12 @@ final class FilterHints {
   }
 
   @VisibleForTesting
-  static Cell call(MethodHandle h, Filter f, Cell c) throws IOException {
-    if (h == null || f == null) {
+  static Cell call(MethodHandle hook, Filter filter, Cell cell) throws IOException {
+    if (hook == null || filter == null) {
       return null;
     }
     try {
-      return (Cell) h.invokeExact(f, c);
+      return (Cell) hook.invokeExact(filter, cell);
     } catch (IOException | RuntimeException | Error e) {
       throw e;
     } catch (Throwable t) {
