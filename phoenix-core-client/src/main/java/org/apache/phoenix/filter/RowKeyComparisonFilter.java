@@ -22,7 +22,7 @@ import java.io.DataOutput;
 import java.io.IOException;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.KeyValue;
-import org.apache.hadoop.hbase.KeyValueUtil;
+import org.apache.hadoop.hbase.PrivateCellUtil;
 import org.apache.hadoop.hbase.exceptions.DeserializationException;
 import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.hadoop.hbase.util.Bytes;
@@ -106,10 +106,7 @@ public class RowKeyComparisonFilter extends BooleanExpressionFilter {
 
   // No @Override: the hook does not exist on older HBase.
   public Cell getHintForRejectedRow(Cell firstRowCell) throws IOException {
-    int length = firstRowCell.getRowLength();
-    byte[] nextRow = new byte[length + 1];
-    System.arraycopy(firstRowCell.getRowArray(), firstRowCell.getRowOffset(), nextRow, 0, length);
-    return KeyValueUtil.createFirstOnRow(nextRow);
+    return PrivateCellUtil.createFirstOnNextRow(firstRowCell);
   }
 
   private void evaluateRow(Cell cell) {
