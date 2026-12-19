@@ -133,6 +133,8 @@ public class SkipScanFilterTest extends TestCase {
     assertSameTrace(0, true);
   }
 
+  // Rows below the hint are still skipped: nextRow reads through the StoreScanner, which seeks on
+  // filterCell's hint. Only the extra filterCell call on the rejected row differs.
   @Test
   public void testRowKeyPathMatchesIfHintIgnored() throws IOException {
     assertSameTrace(0, false);
@@ -157,6 +159,16 @@ public class SkipScanFilterTest extends TestCase {
       assertEquals(replay(newSkipper(0), rows, false, true, null),
         replay(newSkipper(0), rows, true, true, null));
     }
+  }
+
+  @Test
+  public void testRowKeyPathMatchesMultipleVersions() throws IOException {
+    List<byte[]> rows = rowKeys();
+    int kept =
+      assertKept(replay(newSkipper(0), rows, false, true, null), ReturnCode.INCLUDE_AND_NEXT_COL);
+    List<String> trace = replay(multiVersion(), rows, false, true, null);
+    assertEquals(trace, replay(multiVersion(), rows, true, true, null));
+    assertEquals(kept, assertKept(trace, ReturnCode.INCLUDE));
   }
 
   @Test
@@ -225,6 +237,24 @@ public class SkipScanFilterTest extends TestCase {
     }
   }
 
+  private SkipScanFilter multiVersion() {
+    SkipScanFilter filter = new SkipScanFilter(newSkipper(0), true);
+    filter.setUseRowHints(true);
+    return filter;
+  }
+
+  // Counts the kept rows, each of which must carry the given include code.
+  private static int assertKept(List<String> trace, ReturnCode code) {
+    int kept = 0;
+    for (String step : trace) {
+      if (step.startsWith("KEEP ")) {
+        assertTrue(step, step.endsWith(" " + code));
+        kept++;
+      }
+    }
+    return kept;
+  }
+
   private void assertSameTrace(int offset, boolean honourHints) throws IOException {
     List<byte[]> rows = rowKeys();
     assertEquals(replay(newSkipper(offset), rows, false, honourHints, null),
@@ -246,11 +276,7 @@ public class SkipScanFilterTest extends TestCase {
     assertEquals("the gate is on, so rows are rejected by key", expected, rejected);
   }
 
-  /**
-   * Feeds rows the way RegionScannerImpl does and records each decision. A seek hint skips the rows
-   * below it. With rowKeyFirst, filterRowKey runs first; a rejected row whose hint is not honoured
-   * falls back to filterCell, which must seek to the same hint.
-   */
+  /** Feeds rows the way RegionScannerImpl does; a seek hint skips the rows below it. */
   static List<String> replay(SkipScanFilter filter, List<byte[]> rows, boolean rowKeyFirst,
     boolean honourHints, Random probe) throws IOException {
     byte[] prefix = new byte[filter.getOffset()];
@@ -282,8 +308,8 @@ public class SkipScanFilterTest extends TestCase {
       } else {
         ReturnCode code = filter.filterCell(cell);
         if (rowKeyFirst) {
-          assertEquals("filterRowKey=false, so filterCell must include " + name,
-            ReturnCode.INCLUDE_AND_NEXT_COL, code);
+          assertTrue("filterRowKey=false, so filterCell must include " + name,
+            code == ReturnCode.INCLUDE || code == ReturnCode.INCLUDE_AND_NEXT_COL);
         }
         if (code == ReturnCode.SEEK_NEXT_USING_HINT) {
           hint = filter.getNextCellHint(cell);
@@ -291,7 +317,9 @@ public class SkipScanFilterTest extends TestCase {
           trace.add("DONE");
           break;
         } else {
-          trace.add("KEEP " + name);
+          // The next cell of the same row must not advance the filter again.
+          assertEquals("second cell of " + name, code, filter.filterCell(cell));
+          trace.add("KEEP " + name + " " + code);
         }
       }
       if (hint != null) {

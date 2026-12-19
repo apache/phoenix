@@ -20,12 +20,14 @@ package org.apache.phoenix.filter;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.util.List;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.KeyValueUtil;
+import org.apache.hadoop.hbase.filter.Filter.ReturnCode;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.phoenix.query.KeyRange;
 import org.apache.phoenix.schema.PDatum;
@@ -79,6 +81,16 @@ public class SkipScanFilterHintsTest {
     assertTrue(filter.filterRowKey(firstOnRow("ccc")));
     assertNotNull(filter.getHintForRejectedRow(firstOnRow("ccc")));
     assertEquals(firstOnRow("bbb"), hint);
+  }
+
+  @Test
+  public void noRejectedRowHintAfterFilterCell() throws IOException {
+    SkipScanFilter filter = threeCharRanges();
+    filter.setUseRowHints(true);
+    assertTrue("control: the gate rejects", filter.filterRowKey(firstOnRow("aaa")));
+    assertEquals(ReturnCode.SEEK_NEXT_USING_HINT, filter.filterCell(firstOnRow("aaa")));
+    assertNull(filter.getHintForRejectedRow(firstOnRow("aaa")));
+    assertEquals(firstOnRow("bbb"), filter.getNextCellHint(firstOnRow("aaa")));
   }
 
   @Test
