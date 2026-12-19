@@ -55,8 +55,11 @@ import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.ResultScanner;
 import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Table;
+import org.apache.hadoop.hbase.filter.Filter;
+import org.apache.hadoop.hbase.filter.FilterList;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.phoenix.compile.ScanRanges;
+import org.apache.phoenix.filter.RowKeyComparisonFilter;
 import org.apache.phoenix.filter.SkipScanFilter;
 import org.apache.phoenix.query.KeyRange;
 import org.apache.phoenix.schema.RowKeySchema;
@@ -65,6 +68,7 @@ import org.apache.phoenix.schema.types.PChar;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.PhoenixRuntime;
 import org.apache.phoenix.util.PropertiesUtil;
+import org.apache.phoenix.util.TestUtil;
 import org.junit.Assume;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -171,6 +175,53 @@ public class FilterHintsIT extends ParallelStatsDisabledIT {
         assertTrue(plan, plan.contains("SERVER FILTER BY"));
         assertEquals(sql, ordered(expected, desc), query(conn, sql));
       }
+    }
+  }
+
+  /**
+   * The row key filter also sees rows HBase hides later, so a division by zero on one of them must
+   * not fail the query.
+   */
+  @Test
+  public void testHiddenRowsDoNotThrow() throws Exception {
+    String deleted = generateUniqueName();
+    long scn = createWithDeletedZero(deleted);
+    String sql = "SELECT K FROM " + deleted + " WHERE 100 / K > 3";
+    for (Long at : new Long[] { null, scn }) {
+      try (Connection conn = connectAt(at)) {
+        assertEquals("SCN " + at, Arrays.asList("5"), query(conn, sql));
+      }
+    }
+    assertGapRowHidden(generateUniqueName());
+  }
+
+  /** Rows -5 and 5 at the returned SCN, then row 0 written and deleted, all in one HFile. */
+  private long createWithDeletedZero(String table) throws Exception {
+    execute("CREATE TABLE " + table + " (K INTEGER NOT NULL PRIMARY KEY, V VARCHAR)");
+    execute("UPSERT INTO " + table + " (K) VALUES (-5)",
+      "UPSERT INTO " + table + " (K) VALUES (5)");
+    long scn = tick();
+    execute("UPSERT INTO " + table + " (K) VALUES (0)");
+    execute("DELETE FROM " + table + " WHERE K = 0");
+    flush(table);
+    return scn;
+  }
+
+  /** Row 0 is visible but sits in the gap of the skip scan over -5 and 5. */
+  private void assertGapRowHidden(String table) throws Exception {
+    execute("CREATE TABLE " + table + " (K INTEGER NOT NULL PRIMARY KEY, V VARCHAR)");
+    execute("UPSERT INTO " + table + " (K) VALUES (-5)", "UPSERT INTO " + table + " (K) VALUES (0)",
+      "UPSERT INTO " + table + " (K) VALUES (5)");
+    flush(table);
+    String sql = "SELECT K FROM " + table + " WHERE K IN (-5, 5) AND 100 / K > 3";
+    try (Connection conn = connectAt(null)) {
+      Filter filter =
+        TestUtil.getOptimizeQueryPlanNoIterator(conn, sql).getContext().getScan().getFilter();
+      assertTrue(String.valueOf(filter), filter instanceof FilterList);
+      List<Filter> filters = ((FilterList) filter).getFilters();
+      assertTrue(String.valueOf(filters), filters.get(0) instanceof SkipScanFilter);
+      assertTrue(String.valueOf(filters), filters.get(1) instanceof RowKeyComparisonFilter);
+      assertEquals(sql, Arrays.asList("5"), query(conn, sql));
     }
   }
 
