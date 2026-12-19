@@ -257,7 +257,7 @@ public class SkipScanFilter extends FilterBase implements Writable {
     byte[] row = skippedCell.getRowArray();
     int off = skippedCell.getRowOffset() + offset;
     int len = skippedCell.getRowLength() - offset;
-    // Still inside the range that navigate last accepted.
+    // navigate's own fast path includes this row, so there is no gap to skip.
     if (endKeyLength > 0 && Bytes.compareTo(row, off, len, endKey, 0, endKeyLength) < 0) {
       return null;
     }
