@@ -25,19 +25,31 @@ import static org.apache.phoenix.end2end.HintTestUtil.TARGET_ROWS;
 import static org.apache.phoenix.end2end.HintTestUtil.assertRowsScanned;
 import static org.apache.phoenix.end2end.HintTestUtil.assertScnQuerySkips;
 import static org.apache.phoenix.end2end.HintTestUtil.createTable;
+import static org.apache.phoenix.end2end.HintTestUtil.explain;
 import static org.apache.phoenix.end2end.HintTestUtil.flush;
 import static org.apache.phoenix.end2end.HintTestUtil.hooksSupported;
+import static org.apache.phoenix.end2end.HintTestUtil.id;
+import static org.apache.phoenix.end2end.HintTestUtil.inList;
 import static org.apache.phoenix.end2end.HintTestUtil.nonTargets;
 import static org.apache.phoenix.end2end.HintTestUtil.targetRows;
 import static org.apache.phoenix.end2end.HintTestUtil.tenant;
 import static org.apache.phoenix.end2end.HintTestUtil.tick;
 import static org.apache.phoenix.end2end.HintTestUtil.upsert;
+import static org.apache.phoenix.util.TestUtil.TEST_PROPERTIES;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Properties;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.ResultScanner;
@@ -52,6 +64,7 @@ import org.apache.phoenix.schema.SortOrder;
 import org.apache.phoenix.schema.types.PChar;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.PhoenixRuntime;
+import org.apache.phoenix.util.PropertiesUtil;
 import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
@@ -106,6 +119,139 @@ public class FilterHintsIT extends ParallelStatsDisabledIT {
   @Test
   public void testScnQuerySkips() throws Exception {
     assertScnQuerySkips(url, generateUniqueName());
+  }
+
+  @Test
+  public void testDistinctWithDeletes() throws Exception {
+    String table = generateUniqueName();
+    execute("CREATE TABLE " + table + " (K1 VARCHAR NOT NULL, K2 INTEGER NOT NULL, V VARCHAR, "
+      + "CONSTRAINT PK PRIMARY KEY (K1, K2))");
+    upsertKeys(table, 1, 3, "a", "b", "c", "d");
+    long scnA = tick();
+    // Deleting only d's first rows leaves d visible through its last one.
+    execute("DELETE FROM " + table + " WHERE K1 = 'b'",
+      "DELETE FROM " + table + " WHERE K1 = 'd' AND K2 <= 2");
+    upsertKeys(table, 1, 3, "e");
+    upsertKeys(table, 4, 4, "a");
+    long scnB = tick();
+    flush(table);
+    assertDistinctKeys(table, scnA, Arrays.asList("a", "b", "c", "d"));
+    assertDistinctKeys(table, scnB, Arrays.asList("a", "c", "d", "e"));
+    assertDistinctKeys(table, null, Arrays.asList("a", "c", "d", "e"));
+  }
+
+  /** The key after 0xFFFFFFFF overflows, so the filter has no next prefix to seek to. */
+  @Test
+  public void testDistinctAtMaxKey() throws Exception {
+    String table = generateUniqueName();
+    execute("CREATE TABLE " + table + " (K1 INTEGER NOT NULL, K2 INTEGER NOT NULL, "
+      + "CONSTRAINT PK PRIMARY KEY (K1, K2))");
+    upsertKeys(table, 1, 3, 1, Integer.MAX_VALUE);
+    flush(table);
+    assertDistinctKeys(table, null, Arrays.asList("1", Integer.toString(Integer.MAX_VALUE)));
+  }
+
+  /** LIKE '%2' has no key prefix, so the row key filter runs under the skip scan. */
+  @Test
+  public void testRowKeyPredicate() throws Exception {
+    String table = generateUniqueName();
+    createTable(url, table, false);
+    upsert(url, table, TARGETS, ROWS_PER_TARGET);
+    long scn = tick();
+    upsert(url, table, nonTargets(), ROWS_PER_OTHER);
+    flush(table);
+    List<String> expected = new ArrayList<>();
+    for (int t : TARGETS) {
+      expected.add(tenant(t) + id(2));
+    }
+    for (boolean desc : new boolean[] { false, true }) {
+      String order = desc ? " DESC" : "";
+      String sql = "SELECT TENANT_ID, ID FROM " + table + " WHERE TENANT_ID IN (" + inList(TARGETS)
+        + ") AND ID LIKE '%2' ORDER BY TENANT_ID" + order + ", ID" + order;
+      try (Connection conn = connectAt(scn)) {
+        String plan = explain(conn, sql);
+        assertTrue(plan, plan.contains("SKIP SCAN ON " + TARGETS.length + " KEYS"));
+        assertTrue(plan, plan.contains("SERVER FILTER BY"));
+        assertEquals(sql, ordered(expected, desc), query(conn, sql));
+      }
+    }
+  }
+
+  /**
+   * SELECT DISTINCT K1 in both directions, with the filter and with the RANGE_SCAN control that
+   * plans none.
+   */
+  private void assertDistinctKeys(String table, Long scn, List<String> expected)
+    throws SQLException {
+    for (boolean desc : new boolean[] { false, true }) {
+      for (boolean control : new boolean[] { false, true }) {
+        String sql = "SELECT " + (control ? "/*+ RANGE_SCAN */ " : "") + "DISTINCT K1 FROM " + table
+          + " ORDER BY K1" + (desc ? " DESC" : "");
+        try (Connection conn = connectAt(scn)) {
+          String plan = explain(conn, sql);
+          assertEquals(plan, !control, plan.contains("SERVER DISTINCT PREFIX"));
+          assertEquals(sql + ", SCN " + scn, ordered(expected, desc), query(conn, sql));
+        }
+      }
+    }
+  }
+
+  private Connection connectAt(Long scn) throws SQLException {
+    Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
+    if (scn != null) {
+      props.setProperty(PhoenixRuntime.CURRENT_SCN_ATTRIB, Long.toString(scn));
+    }
+    return DriverManager.getConnection(url, props);
+  }
+
+  private void execute(String... statements) throws SQLException {
+    try (Connection conn = DriverManager.getConnection(url);
+      Statement stmt = conn.createStatement()) {
+      for (String statement : statements) {
+        stmt.execute(statement);
+      }
+      conn.commit();
+    }
+  }
+
+  /** Upserts (K1, firstK2..lastK2) for each K1. */
+  private void upsertKeys(String table, int firstK2, int lastK2, Object... k1s)
+    throws SQLException {
+    try (Connection conn = DriverManager.getConnection(url); PreparedStatement ps =
+      conn.prepareStatement("UPSERT INTO " + table + " (K1, K2) VALUES (?, ?)")) {
+      for (Object k1 : k1s) {
+        for (int k2 = firstK2; k2 <= lastK2; k2++) {
+          ps.setObject(1, k1);
+          ps.setInt(2, k2);
+          ps.executeUpdate();
+        }
+      }
+      conn.commit();
+    }
+  }
+
+  /** Each row as its columns joined together. */
+  private static List<String> query(Connection conn, String sql) throws SQLException {
+    List<String> rows = new ArrayList<>();
+    try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery(sql)) {
+      int columns = rs.getMetaData().getColumnCount();
+      while (rs.next()) {
+        StringBuilder row = new StringBuilder();
+        for (int c = 1; c <= columns; c++) {
+          row.append(rs.getString(c));
+        }
+        rows.add(row.toString());
+      }
+    }
+    return rows;
+  }
+
+  private static List<String> ordered(List<String> ascending, boolean desc) {
+    List<String> rows = new ArrayList<>(ascending);
+    if (desc) {
+      Collections.reverse(rows);
+    }
+    return rows;
   }
 
   /** The scan hgrate builds per tenant batch: raw, time-ranged, skip scan over the tenants. */
