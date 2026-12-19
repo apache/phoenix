@@ -23,6 +23,7 @@ import static org.apache.phoenix.end2end.HintTestUtil.ROWS_PER_OTHER;
 import static org.apache.phoenix.end2end.HintTestUtil.ROWS_PER_TARGET;
 import static org.apache.phoenix.end2end.HintTestUtil.TARGETS;
 import static org.apache.phoenix.end2end.HintTestUtil.TARGET_ROWS;
+import static org.apache.phoenix.end2end.HintTestUtil.assertScnQuerySkips;
 import static org.apache.phoenix.end2end.HintTestUtil.createTable;
 import static org.apache.phoenix.end2end.HintTestUtil.flush;
 import static org.apache.phoenix.end2end.HintTestUtil.hooksSupported;
@@ -102,6 +103,11 @@ public class FilterHintsIT extends ParallelStatsDisabledIT {
     long windowEnd = tick();
     flush(table);
     assertScanSkips(table, windowStart, windowEnd);
+  }
+
+  @Test
+  public void testScnQuerySkips() throws Exception {
+    assertScnQuerySkips(url, generateUniqueName());
   }
 
   /** The scan hgrate builds per tenant batch: raw, time-ranged, skip scan over the tenants. */

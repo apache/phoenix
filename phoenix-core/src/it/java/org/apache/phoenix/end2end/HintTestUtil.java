@@ -17,19 +17,31 @@
  */
 package org.apache.phoenix.end2end;
 
+import static org.apache.phoenix.util.TestUtil.TEST_PROPERTIES;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Properties;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.filter.Filter;
 import org.apache.hadoop.hbase.filter.FilterList;
+import org.apache.hadoop.hbase.util.VersionInfo;
+import org.apache.phoenix.monitoring.MetricType;
 import org.apache.phoenix.query.BaseTest;
 import org.apache.phoenix.util.EnvironmentEdgeManager;
+import org.apache.phoenix.util.PhoenixRuntime;
+import org.apache.phoenix.util.PropertiesUtil;
+import org.apache.phoenix.util.QueryUtil;
 
 /**
  * Shared fixture for the filter seek-hint ITs: 53 tenants, three of them targets. The other tenants
@@ -116,6 +128,51 @@ final class HintTestUtil {
         }
       }
       conn.commit();
+    }
+  }
+
+  static String explain(Connection conn, String sql) throws SQLException {
+    try (Statement stmt = conn.createStatement();
+      ResultSet rs = stmt.executeQuery("EXPLAIN " + sql)) {
+      return QueryUtil.getExplainPlan(rs);
+    }
+  }
+
+  /** Rows the region servers scanned for this query. Read it after the result set is consumed. */
+  static long rowsScanned(ResultSet rs) throws SQLException {
+    long scanned = 0;
+    for (Map<MetricType, Long> metrics : PhoenixRuntime.getRequestReadMetricInfo(rs).values()) {
+      scanned += metrics.getOrDefault(MetricType.COUNT_ROWS_SCANNED, 0L);
+    }
+    return scanned;
+  }
+
+  /** SCN query over the targets. Non-targets sit above the SCN, so the time range drops them. */
+  static void assertScnQuerySkips(String url, String table) throws Exception {
+    createTable(url, table, false);
+    upsert(url, table, TARGETS, ROWS_PER_TARGET);
+    long scn = tick();
+    upsert(url, table, nonTargets(), ROWS_PER_OTHER);
+    flush(table);
+    Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
+    props.setProperty(PhoenixRuntime.CURRENT_SCN_ATTRIB, Long.toString(scn));
+    props.setProperty(PhoenixRuntime.REQUEST_METRIC_ATTRIB, "true");
+    String sql =
+      "SELECT TENANT_ID, ID FROM " + table + " WHERE TENANT_ID IN (" + inList(TARGETS) + ")";
+    try (Connection conn = DriverManager.getConnection(url, props)) {
+      String plan = explain(conn, sql);
+      assertTrue(plan, plan.contains("SKIP SCAN ON " + TARGETS.length + " KEYS"));
+      List<String> rows = new ArrayList<>();
+      long scanned;
+      try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery(sql)) {
+        while (rs.next()) {
+          rows.add(rs.getString(1) + rs.getString(2));
+        }
+        scanned = rowsScanned(rs);
+      }
+      assertEquals(targetRows(), rows);
+      assertTrue("HBase " + VersionInfo.getVersion() + ": rows scanned " + scanned + " > "
+        + MAX_ROWS_SCANNED, scanned <= MAX_ROWS_SCANNED);
     }
   }
 
