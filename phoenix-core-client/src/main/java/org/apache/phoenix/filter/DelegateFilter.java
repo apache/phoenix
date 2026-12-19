@@ -76,6 +76,15 @@ public class DelegateFilter extends FilterBase {
     return delegate.getNextCellHint(currentKV);
   }
 
+  // No @Override: the hooks do not exist on older HBase.
+  public Cell getSkipHint(Cell skipped) throws IOException {
+    return FilterHints.skipHint(delegate, skipped);
+  }
+
+  public Cell getHintForRejectedRow(Cell firstRowCell) throws IOException {
+    return FilterHints.hintForRejectedRow(delegate, firstRowCell);
+  }
+
   @Override
   public boolean isFamilyEssential(byte[] name) throws IOException {
     return delegate.isFamilyEssential(name);
