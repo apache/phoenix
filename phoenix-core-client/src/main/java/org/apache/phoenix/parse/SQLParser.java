@@ -94,6 +94,10 @@ public class SQLParser {
     }
   }
 
+  int getContextStackDepth() {
+    return parser.getContextStackDepth();
+  }
+
   /**
    * Parses the input as a SQL select or upsert statement.
    */

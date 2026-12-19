@@ -17,6 +17,7 @@
  */
 package org.apache.phoenix.execute;
 
+import io.opentelemetry.api.trace.Span;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -33,7 +34,6 @@ import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.hadoop.hbase.io.TimeRange;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.io.WritableUtils;
-import org.apache.htrace.TraceScope;
 import org.apache.phoenix.cache.ServerCacheClient.ServerCache;
 import org.apache.phoenix.compile.ExplainPlan;
 import org.apache.phoenix.compile.ExplainPlanAttributes;
@@ -52,11 +52,13 @@ import org.apache.phoenix.hbase.index.util.ImmutableBytesPtr;
 import org.apache.phoenix.index.IndexMaintainer;
 import org.apache.phoenix.iterate.DefaultParallelScanGrouper;
 import org.apache.phoenix.iterate.DelegateResultIterator;
+import org.apache.phoenix.iterate.ExplainTable;
 import org.apache.phoenix.iterate.ParallelIteratorFactory;
 import org.apache.phoenix.iterate.ParallelScanGrouper;
 import org.apache.phoenix.iterate.ResultIterator;
 import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.jdbc.PhoenixStatement.Operation;
+import org.apache.phoenix.optimize.OptimizerDecision;
 import org.apache.phoenix.parse.FilterableStatement;
 import org.apache.phoenix.parse.HintNode.Hint;
 import org.apache.phoenix.parse.ParseNodeFactory;
@@ -72,8 +74,8 @@ import org.apache.phoenix.schema.PTable.ImmutableStorageScheme;
 import org.apache.phoenix.schema.PTable.IndexType;
 import org.apache.phoenix.schema.PTableType;
 import org.apache.phoenix.schema.TableRef;
+import org.apache.phoenix.trace.PhoenixTracing;
 import org.apache.phoenix.trace.TracingIterator;
-import org.apache.phoenix.trace.util.Tracing;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.IndexUtil;
 import org.apache.phoenix.util.LogUtil;
@@ -110,6 +112,7 @@ public abstract class BaseQueryPlan implements QueryPlan {
   protected Long estimateInfoTimestamp;
   private boolean getEstimatesCalled;
   protected boolean isApplicable = true;
+  private OptimizerDecision optimizerDecision;
 
   protected BaseQueryPlan(StatementContext context, FilterableStatement statement, TableRef table,
     RowProjector projection, ParameterMetaData paramMetaData, Integer limit, Integer offset,
@@ -364,10 +367,10 @@ public abstract class BaseQueryPlan implements QueryPlan {
     }
 
     // wrap the iterator so we start/end tracing as we expect
-    if (Tracing.isTracing()) {
-      TraceScope scope = Tracing.startNewSpan(context.getConnection(),
-        "Creating basic query for " + getPlanSteps(iterator));
-      if (scope.getSpan() != null) return new TracingIterator(scope, iterator);
+    if (PhoenixTracing.isRecording()) {
+      Span span = PhoenixTracing
+        .createSpan("phoenix.query.execute." + context.getCurrentTable().getTable().getName());
+      return new TracingIterator(span, iterator);
     }
     return iterator;
   }
@@ -539,10 +542,21 @@ public abstract class BaseQueryPlan implements QueryPlan {
     return planSteps;
   }
 
-  private Pair<List<String>, ExplainPlanAttributes> getPlanStepsV2(ResultIterator iterator) {
+  private Pair<List<String>, ExplainPlanAttributes> getPlanStepsV2(ResultIterator iterator)
+    throws SQLException {
     List<String> planSteps = Lists.newArrayListWithExpectedSize(5);
     ExplainPlanAttributesBuilder builder = new ExplainPlanAttributesBuilder();
     iterator.explain(planSteps, builder);
+    OptimizerDecision decision = getOptimizerDecision();
+    if (decision != null) {
+      builder.setIndexRule(decision.getRule());
+      builder.setFunctionalMatch(decision.getFunctionalMatch());
+      builder.setIndexRejected(decision.getRejectedIndexes());
+    }
+    if (context.isRoot()) {
+      ExplainTable.populateTopOfPlanAttributes(builder, context, getTableRef());
+      ExplainTable.populateTopOfPlanEstimates(builder, this);
+    }
     return Pair.of(planSteps, builder.build());
   }
 
@@ -583,6 +597,16 @@ public abstract class BaseQueryPlan implements QueryPlan {
 
   public void setApplicable(boolean isApplicable) {
     this.isApplicable = isApplicable;
+  }
+
+  @Override
+  public OptimizerDecision getOptimizerDecision() {
+    return optimizerDecision;
+  }
+
+  @Override
+  public void setOptimizerDecision(OptimizerDecision decision) {
+    this.optimizerDecision = decision;
   }
 
   private void getEstimates() throws SQLException {

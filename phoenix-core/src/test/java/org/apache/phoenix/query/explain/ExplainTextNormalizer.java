@@ -27,18 +27,19 @@ import java.util.regex.Pattern;
  */
 public final class ExplainTextNormalizer {
 
-  // CLIENT 5-CHUNK -> CLIENT <N>-CHUNK ; matches any non-negative integer immediately before
-  // -CHUNK.
+  // Matches any non-negative integer immediately before -CHUNK.
   private static final Pattern CHUNK_COUNT = Pattern.compile("\\b\\d+-CHUNK\\b");
 
-  // PARALLEL 400-WAY -> PARALLEL <N>-WAY ; matches the iterator parallelism count.
+  // Matches the iterator parallelism count.
   private static final Pattern WAY_COUNT = Pattern.compile("\\b\\d+-WAY\\b");
 
-  // 1234 ROWS 5678 BYTES (stats-row-count gated; we strip when present).
+  // Matches the stats row and byte counts.
   private static final Pattern ROWS_BYTES = Pattern.compile("\\d+ ROWS \\d+ BYTES\\s*");
 
-  // " (region locations = [...]) " emitted via planSteps.add(regionLocationPlan); the line always
-  // begins with the leading-space form of ExplainTable.REGION_LOCATIONS.
+  // Matches the planned regions count on the REGIONS PLANNED line.
+  private static final Pattern REGIONS_PLANNED = Pattern.compile("REGIONS PLANNED \\d+");
+
+  // Matches the region locations line.
   private static final String REGION_LOCATIONS_PREFIX = " (region locations = ";
 
   /**
@@ -47,6 +48,9 @@ public final class ExplainTextNormalizer {
    *         mutated.
    */
   public List<String> normalize(List<String> raw) {
+    // Temp alias state is shared across every line of a single plan so that an alias appearing in
+    // both a sub-plan body and a parent level dynamic filter renumbers consistently.
+    TempAliasRenumberer aliases = new TempAliasRenumberer();
     List<String> out = new ArrayList<>(raw.size());
     for (String line : raw) {
       if (line == null) {
@@ -61,6 +65,8 @@ public final class ExplainTextNormalizer {
       normalized = CHUNK_COUNT.matcher(normalized).replaceAll("<N>-CHUNK");
       normalized = WAY_COUNT.matcher(normalized).replaceAll("<N>-WAY");
       normalized = ROWS_BYTES.matcher(normalized).replaceAll("");
+      normalized = REGIONS_PLANNED.matcher(normalized).replaceAll("REGIONS PLANNED <N>");
+      normalized = aliases.rewrite(normalized);
       out.add(normalized);
     }
     return out;

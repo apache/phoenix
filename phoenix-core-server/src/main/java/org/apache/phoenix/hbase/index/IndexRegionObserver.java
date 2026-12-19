@@ -28,10 +28,13 @@ import static org.apache.phoenix.index.PhoenixIndexBuilderHelper.RETURN_RESULT;
 import static org.apache.phoenix.util.ByteUtil.EMPTY_BYTE_ARRAY;
 
 import com.google.protobuf.ByteString;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.context.Scope;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -80,11 +83,9 @@ import org.apache.hadoop.hbase.util.Pair;
 import org.apache.hadoop.hbase.wal.WALEdit;
 import org.apache.hadoop.hbase.wal.WALKey;
 import org.apache.hadoop.io.WritableUtils;
-import org.apache.htrace.Span;
-import org.apache.htrace.Trace;
-import org.apache.htrace.TraceScope;
 import org.apache.phoenix.compile.ScanRanges;
 import org.apache.phoenix.coprocessor.DelegateRegionCoprocessorEnvironment;
+import org.apache.phoenix.coprocessor.ServerScanUtil;
 import org.apache.phoenix.coprocessor.generated.IndexMutationsProtos;
 import org.apache.phoenix.coprocessor.generated.PTableProtos;
 import org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants;
@@ -119,6 +120,8 @@ import org.apache.phoenix.query.KeyRange;
 import org.apache.phoenix.query.QueryConstants;
 import org.apache.phoenix.query.QueryServicesOptions;
 import org.apache.phoenix.schema.CompiledConditionalTTLExpression;
+import org.apache.phoenix.schema.CompiledTTLExpression;
+import org.apache.phoenix.schema.LiteralTTLExpression;
 import org.apache.phoenix.schema.PColumn;
 import org.apache.phoenix.schema.PRow;
 import org.apache.phoenix.schema.PTable;
@@ -131,8 +134,7 @@ import org.apache.phoenix.schema.tuple.MultiKeyValueTuple;
 import org.apache.phoenix.schema.types.PBoolean;
 import org.apache.phoenix.schema.types.PInteger;
 import org.apache.phoenix.schema.types.PVarbinary;
-import org.apache.phoenix.trace.TracingUtils;
-import org.apache.phoenix.trace.util.NullSpan;
+import org.apache.phoenix.trace.PhoenixTracing;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.ClientUtil;
 import org.apache.phoenix.util.EncodedColumnsUtil;
@@ -147,7 +149,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xerial.snappy.Snappy;
 
-import org.apache.phoenix.thirdparty.com.google.common.base.Preconditions;
 import org.apache.phoenix.thirdparty.com.google.common.collect.ArrayListMultimap;
 import org.apache.phoenix.thirdparty.com.google.common.collect.ListMultimap;
 import org.apache.phoenix.thirdparty.com.google.common.collect.Lists;
@@ -238,6 +239,8 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     private int count;
     private boolean usable;
     private ImmutableBytesPtr rowKey;
+    // The batch that the next batch on this row chains behind, or null to read the row from disk.
+    // It is only changed while holding the row lock
     private BatchMutateContext lastContext;
 
     PendingRow(ImmutableBytesPtr rowKey, BatchMutateContext context) {
@@ -247,16 +250,30 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       this.rowKey = rowKey;
     }
 
-    public BatchMutateContext addAndGetPrevCtx(BatchMutateContext context) {
+    /**
+     * Adds a batch to this row and returns true, or returns false if this row has been removed from
+     * the pending rows. The caller must hold the row lock.
+     */
+    public boolean add() {
       synchronized (this) {
-        if (usable) {
-          BatchMutateContext previousContext = lastContext;
-          count++;
-          lastContext = context;
-          return previousContext;
+        if (!usable) {
+          return false;
         }
+        count++;
+        return true;
       }
-      return null;
+    }
+
+    public BatchMutateContext getLastContext() {
+      synchronized (this) {
+        return lastContext;
+      }
+    }
+
+    public void setLastContext(BatchMutateContext context) {
+      synchronized (this) {
+        lastContext = context;
+      }
     }
 
     public void remove() {
@@ -266,6 +283,20 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
           pendingRows.remove(rowKey);
           usable = false;
         }
+      }
+    }
+
+    /**
+     * Removes a batch that is releasing this row without updating it. The batch it was chained
+     * behind becomes the last context again. The caller must hold the row lock.
+     */
+    public void removeAndRestorePrevCtx(BatchMutateContext context,
+      BatchMutateContext prevContext) {
+      synchronized (this) {
+        if (lastContext == context) {
+          lastContext = prevContext;
+        }
+        remove();
       }
     }
 
@@ -351,8 +382,11 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     private Set<ImmutableBytesPtr> rowsToLock = new TreeSet<>();
     // The current and next states of the data rows corresponding to the pending mutations
     private HashMap<ImmutableBytesPtr, Pair<Put, Put>> dataRowStates;
-    // The previous concurrent batch contexts
+    // For each row, the pending batch this batch was chained behind. Rows read from disk have no
+    // entry
     private HashMap<ImmutableBytesPtr, BatchMutateContext> lastConcurrentBatchContext = null;
+    // True if the rows of this batch have been added to pendingRows
+    private boolean addedToPendingRows = false;
     // The latches of the threads waiting for this batch to complete
     private List<CountDownLatch> waitList = null;
     private Map<ImmutableBytesPtr, MultiMutation> multiMutationMap;
@@ -378,8 +412,40 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     private boolean hasTransform;
     private boolean returnResult;
     private boolean returnOldRow;
-    private boolean hasConditionalTTL; // table has Conditional TTL
     private boolean immutableRows;
+    // The deserialized CompiledTTLExpression for this batch, or null when no _TTL attribute was
+    // set. LiteralTTLExpression for a view with literal TTL; CompiledConditionalTTLExpression for
+    // a conditional TTL table. Populated once by extractTTLKindForInternalScan before
+    // identifyMutationTypes runs. Consumers gate on the concrete instance type via the
+    // hasLiteralTTL() / hasConditionalTTL() methods.
+    private CompiledTTLExpression ttlExpressionForBatch;
+    // The empty-column CF/CQ threaded by the client (ScanUtil.annotateMutationWithLiteralTTL) for
+    // any table/view with an effective literal TTL — the single source that lets the internal
+    // current-row scan mask, for the secondary-index and no-index (atomic / ON DUPLICATE KEY /
+    // returnResult / row-delete) paths alike. Null when no literal TTL applies. Unlike the _TTL
+    // attribute these are left on the mutations (they are inert on the write path).
+    private byte[] emptyCFForInternalScan;
+    private byte[] emptyCQForInternalScan;
+    // Whether the table/view uses strict TTL, captured (via isStrictTTLEnabled) alongside the other
+    // internal-scan attributes so getCurrentRowStates masks exactly like a client read: a
+    // non-strict table is never masked. Defaults to strict, matching isStrictTTLEnabled's default.
+    private boolean hasStrictTTL = PTable.DEFAULT_IS_STRICT_TTL;
+
+    public boolean hasLiteralTTL() {
+      return ttlExpressionForBatch instanceof LiteralTTLExpression;
+    }
+
+    public boolean hasConditionalTTL() {
+      return ttlExpressionForBatch instanceof CompiledConditionalTTLExpression;
+    }
+
+    public boolean hasStrictTTL() {
+      return hasStrictTTL;
+    }
+
+    public boolean hasStrictConditionalTTL() {
+      return hasConditionalTTL() && hasStrictTTL();
+    }
 
     public BatchMutateContext() {
       this.clientVersion = 0;
@@ -679,7 +745,7 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       Mutation m = miniBatchOp.getOperation(i);
       if (
         this.builder.isAtomicOp(m) || context.returnResult || this.builder.isEnabled(m)
-          || (this.builder.hasConditionalTTL(m) && isStrictTTLEnabled(miniBatchOp))
+          || context.hasStrictConditionalTTL()
       ) {
         ImmutableBytesPtr row = new ImmutableBytesPtr(m.getRow());
         context.rowsToLock.add(row);
@@ -775,18 +841,16 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
    */
   private void updateMutationsForConditionalTTL(MiniBatchOperationInProgress<Mutation> miniBatchOp,
     BatchMutateContext context) throws IOException {
-    // If TTL is not strict, skip conditional TTL processing
-    if (!isStrictTTLEnabled(miniBatchOp)) {
+    if (!context.hasConditionalTTL()) {
       return;
     }
+    CompiledConditionalTTLExpression ttlExpr =
+      (CompiledConditionalTTLExpression) context.ttlExpressionForBatch;
     // mapping from row key to indices in mini batch
     Map<ImmutableBytesPtr, List<Integer>> expiredVersions = Maps.newHashMap();
     Set<ImmutableBytesPtr> notExpiredVersions = Sets.newHashSet();
     for (int i = 0; i < miniBatchOp.size(); i++) {
       Mutation m = miniBatchOp.getOperation(i);
-      if (!builder.hasConditionalTTL(m)) {
-        continue;
-      }
       if (IndexUtil.isDeleteFamily(m)) {
         // no need to fix DeleteFamily mutation
         continue;
@@ -808,9 +872,6 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
         positions.add(i);
         continue;
       }
-      byte[] ttl = m.getAttribute(BaseScannerRegionObserverConstants.TTL);
-      CompiledConditionalTTLExpression ttlExpr =
-        (CompiledConditionalTTLExpression) TTLExpressionFactory.create(ttl);
       List<Cell> currentRow = flattenCells(currentVersion);
       // isRaw is false because we are looking at a Put mutation
       if (ttlExpr.isExpired(currentRow, false)) {
@@ -913,7 +974,7 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   }
 
   public static void setTimestamps(MiniBatchOperationInProgress<Mutation> miniBatchOp,
-    IndexBuildManager builder, long ts, boolean isTTLStrict) throws IOException {
+    IndexBuildManager builder, long ts, boolean hasStrictConditionalTTL) throws IOException {
     for (Integer i = 0; i < miniBatchOp.size(); i++) {
       if (isAtomicOperationComplete(miniBatchOp.getOperationStatus(i))) {
         continue;
@@ -922,9 +983,8 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       // skip this mutation if we aren't enabling indexing or Conditional TTL
       // or not an atomic op or if it is an atomic op
       // and its timestamp is already set(not LATEST)
-      // Also, skip conditional TTL if TTL is not strict
       if (
-        !builder.isEnabled(m) && (!builder.hasConditionalTTL(m) || !isTTLStrict)
+        !builder.isEnabled(m) && !hasStrictConditionalTTL
           && !((builder.isAtomicOp(m) || builder.returnResult(m))
             && IndexUtil.getMaxTimestamp(m) == HConstants.LATEST_TIMESTAMP)
       ) {
@@ -1160,57 +1220,145 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   }
 
   /**
+   * Determines whether any data table mutation in the batch omits an on-disk column that a global
+   * index materializes (an indexed, covered, or index-WHERE column). For an immutable table the
+   * region-side build skips the current-row read-back, so such a partial upsert would drop or
+   * misbuild that column in the index while it survives in the data table. Columns are resolved to
+   * their on-disk qualifiers per the data table storage scheme, so a single-cell table (whose
+   * upserts rewrite the whole cell) is never treated as partial. Both covered and uncovered global
+   * maintainers are considered; transform and local index maintainers are skipped.
+   */
+  private boolean isPartialGlobalIndexMutation(PhoenixIndexMetaData indexMetaData,
+    MiniBatchOperationInProgress<Mutation> miniBatchOp) {
+    Set<ColumnReference> columns = new HashSet<ColumnReference>();
+    for (IndexMaintainer indexMaintainer : indexMetaData.getIndexMaintainers()) {
+      if (indexMaintainer instanceof TransformMaintainer || indexMaintainer.isLocalIndex()) {
+        continue;
+      }
+      columns.addAll(indexMaintainer.getAllColumnsForDataTable());
+    }
+    if (columns.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < miniBatchOp.size(); i++) {
+      if (isAtomicOperationComplete(miniBatchOp.getOperationStatus(i))) {
+        continue;
+      }
+      Mutation m = miniBatchOp.getOperation(i);
+      if (!this.builder.isEnabled(m)) {
+        continue;
+      }
+      for (ColumnReference column : columns) {
+        if (m.get(column.getFamily(), column.getQualifier()).isEmpty()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns the pending batch whose update of the given row has not been written yet, starting from
+   * the given batch and skipping the failed batches it was chained behind. Returns null if the row
+   * should be read from disk. The row is locked by the caller, so a batch in the PRE phase cannot
+   * complete successfully while this runs.
+   */
+  private static BatchMutateContext getPendingContext(BatchMutateContext context,
+    ImmutableBytesPtr rowKey) {
+    while (context != null) {
+      BatchMutatePhase phase = context.getCurrentPhase();
+      if (phase == BatchMutatePhase.PRE) {
+        return context;
+      }
+      if (phase != BatchMutatePhase.FAILED || context.lastConcurrentBatchContext == null) {
+        // Either the batch completed and its update is on disk, or nothing is pending before it
+        return null;
+      }
+      context = context.lastConcurrentBatchContext.get(rowKey);
+    }
+    return null;
+  }
+
+  /**
    * Retrieve the data row state either from memory or disk. The rows are locked by the caller.
+   * <p>
+   * The disk read is opened through {@link ServerScanUtil} so it is TTL-masked exactly like a
+   * client read: the internal scan otherwise bypasses the {@code postScannerOpen} coprocessor hook
+   * (the only place a scan is wrapped in {@code TTLRegionScanner}) and would rebuild the index from
+   * logically-expired-but-physically-present cells. The empty-column CF/CQ that enable masking are
+   * the bytes the client threaded on the mutation
+   * ({@link org.apache.phoenix.util.ScanUtil#annotateMutationWithLiteralTTL}) and captured into the
+   * batch context — the single source for every path that reaches here, index or no-index alike.
+   * When the batch has a literal TTL ({@link BatchMutateContext#hasLiteralTTL()}), the TTL
+   * expression is re-serialized and set on the scan so {@link TTLRegionScanner} masks with the
+   * view's TTL (null for base tables, which use the CF-descriptor fallback).
+   * {@link BatchMutateContext#hasStrictTTL()} avoids over-masking a non-strict table. Masking is a
+   * strict no-op when Phoenix compaction is disabled. Unlike a client read the scan is not paged:
+   * it is region-local (off the RPC path), so it holds no handler thread and there is nothing for
+   * paging to protect.
    */
   private void getCurrentRowStates(ObserverContext<RegionCoprocessorEnvironment> c,
-    BatchMutateContext context) throws IOException {
+    BatchMutateContext context, long batchTimestamp) throws IOException {
     Set<KeyRange> keys = new HashSet<KeyRange>(context.rowsToLock.size());
     for (ImmutableBytesPtr rowKeyPtr : context.rowsToLock) {
       PendingRow pendingRow = new PendingRow(rowKeyPtr, context);
       // Add the data table rows in the mini batch to the per region collection of pending
       // rows. This will be used to detect concurrent updates
       PendingRow existingPendingRow = pendingRows.putIfAbsent(rowKeyPtr, pendingRow);
-      if (existingPendingRow == null) {
-        // There was no pending row for this row key. We need to retrieve this row from disk
-        keys.add(PVarbinary.INSTANCE.getKeyRange(rowKeyPtr.get(), SortOrder.ASC));
-      } else {
-        // There is a pending row for this row key. We need to retrieve the row from memory
-        BatchMutateContext lastContext = existingPendingRow.addAndGetPrevCtx(context);
-        if (lastContext != null) {
-          BatchMutatePhase phase = lastContext.getCurrentPhase();
-          Preconditions.checkArgument(phase != BatchMutatePhase.POST,
-            "the phase of the last batch cannot be POST");
-          if (phase == BatchMutatePhase.PRE) {
-            if (context.lastConcurrentBatchContext == null) {
-              context.lastConcurrentBatchContext = new HashMap<>();
-            }
-            context.lastConcurrentBatchContext.put(rowKeyPtr, lastContext);
-            if (context.maxPendingRowCount < existingPendingRow.getCount()) {
-              context.maxPendingRowCount = existingPendingRow.getCount();
-            }
-            Put put = lastContext.getNextDataRowState(rowKeyPtr);
-            if (put != null) {
-              // We have detected a concurrent update so do a deep copy of the
-              // previous update but we can skip the attributes
-              Put copy = MutationUtil.copyPut(put, true);
-              context.dataRowStates.put(rowKeyPtr, new Pair<>(copy, new Put(copy)));
-            }
-          } else {
-            // The last batch for this row key failed. We cannot use the memory state.
-            // So we need to retrieve this row from disk
-            keys.add(PVarbinary.INSTANCE.getKeyRange(rowKeyPtr.get(), SortOrder.ASC));
-          }
+      BatchMutateContext lastContext = null;
+      if (existingPendingRow != null) {
+        if (existingPendingRow.add()) {
+          lastContext = getPendingContext(existingPendingRow.getLastContext(), rowKeyPtr);
+          existingPendingRow.setLastContext(context);
         } else {
           // The existing pending row is removed from the map. That means there is no
           // pending row for this row key anymore. We need to add the new one to the map
           pendingRows.put(rowKeyPtr, pendingRow);
-          keys.add(PVarbinary.INSTANCE.getKeyRange(rowKeyPtr.get(), SortOrder.ASC));
+        }
+      }
+      if (lastContext == null) {
+        // There is no pending update for this row key. We need to retrieve this row from disk
+        keys.add(PVarbinary.INSTANCE.getKeyRange(rowKeyPtr.get(), SortOrder.ASC));
+        continue;
+      }
+      // There is a pending update for this row key. We need to retrieve the row from memory
+      if (context.lastConcurrentBatchContext == null) {
+        context.lastConcurrentBatchContext = new HashMap<>();
+      }
+      context.lastConcurrentBatchContext.put(rowKeyPtr, lastContext);
+      if (context.maxPendingRowCount < existingPendingRow.getCount()) {
+        context.maxPendingRowCount = existingPendingRow.getCount();
+      }
+    }
+    // Set before anything below can throw, so that the rows are removed from pendingRows
+    context.addedToPendingRows = true;
+    if (context.lastConcurrentBatchContext != null) {
+      for (ImmutableBytesPtr rowKeyPtr : context.lastConcurrentBatchContext.keySet()) {
+        Put put = context.lastConcurrentBatchContext.get(rowKeyPtr).getNextDataRowState(rowKeyPtr);
+        if (put != null) {
+          // We have detected a concurrent update so do a deep copy of the
+          // previous update but we can skip the attributes
+          Put copy = MutationUtil.copyPut(put, true);
+          context.dataRowStates.put(rowKeyPtr, new Pair<>(copy, new Put(copy)));
         }
       }
     }
     if (keys.isEmpty()) {
       return;
     }
+
+    byte[] emptyCF = context.emptyCFForInternalScan;
+    byte[] emptyCQ = context.emptyCQForInternalScan;
+    // Re-serialize the literal TTL expression for the scan attribute. Only views carry a literal
+    // TTL here; a base table relies on the CF-descriptor fallback (null is correct for them).
+    byte[] literalTTLForScan = null;
+    try {
+      literalTTLForScan =
+        context.hasLiteralTTL() ? context.ttlExpressionForBatch.serialize() : null;
+    } catch (SQLException e) {
+      throw new IOException("Failed to serialize literal TTL expression for internal scan", e);
+    }
+    boolean isStrictTTL = context.hasStrictTTL();
 
     if (this.useBloomFilter) {
       for (KeyRange key : keys) {
@@ -1220,6 +1368,16 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
         // for bloom filters scan should be a get
         scan.withStartRow(key.getLowerRange(), true);
         scan.withStopRow(key.getLowerRange(), true);
+        // Anchor TTLRegionScanner's masking clock at batchTimestamp. The range upper bound is
+        // batchTimestamp + 1 (not batchTimestamp) because HBase scan time ranges are half-open
+        // [min, max): a bound of batchTimestamp would exclude any committed cell sitting at exactly
+        // batchTimestamp. That collision cannot happen in production (getBatchTimestamp forces a
+        // distinct timestamp for same-row batches), but a frozen test clock can produce it, and the
+        // read must see those cells to build a correct current-row state. The masking clock is then
+        // batchTimestamp + 1, trimming expired cells as of the timestamp the index is built at.
+        scan.setTimeRange(0, batchTimestamp + 1);
+        ServerScanUtil.setInternalScanAttributes(scan, emptyCF, emptyCQ, literalTTLForScan,
+          isStrictTTL);
         readDataTableRows(c, context, scan);
       }
     } else {
@@ -1228,13 +1386,27 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       scanRanges.initializeScan(scan);
       SkipScanFilter skipScanFilter = scanRanges.getSkipScanFilter();
       scan.setFilter(skipScanFilter);
+      // Anchor TTLRegionScanner's masking clock at batchTimestamp. The range upper bound is
+      // batchTimestamp + 1 (not batchTimestamp) because HBase scan time ranges are half-open
+      // [min, max): a bound of batchTimestamp would exclude any committed cell sitting at exactly
+      // batchTimestamp. That collision cannot happen in production (getBatchTimestamp forces a
+      // distinct timestamp for same-row batches), but a frozen test clock can produce it, and the
+      // read must see those cells to build a correct current-row state. The masking clock is then
+      // batchTimestamp + 1, trimming expired cells as of the timestamp the index is built at.
+      scan.setTimeRange(0, batchTimestamp + 1);
+      ServerScanUtil.setInternalScanAttributes(scan, emptyCF, emptyCQ, literalTTLForScan,
+        isStrictTTL);
       readDataTableRows(c, context, scan);
     }
   }
 
   private void readDataTableRows(ObserverContext<RegionCoprocessorEnvironment> c,
     BatchMutateContext context, Scan scan) throws IOException {
-    try (RegionScanner scanner = c.getEnvironment().getRegion().getScanner(scan)) {
+    // Open through ServerScanUtil so the scan is wrapped in TTLRegionScanner (mirroring
+    // postScannerOpen) and masks TTL-expired rows exactly like a client read. Masking no-ops when
+    // Phoenix compaction is off or the empty-column attributes are absent.
+    try (RegionScanner scanner =
+      ServerScanUtil.openRegionScanner(c.getEnvironment(), c.getEnvironment().getRegion(), scan)) {
       boolean more = true;
       while (more) {
         List<Cell> cells = new ArrayList<Cell>();
@@ -1384,12 +1556,9 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     PhoenixIndexMetaData indexMetaData) throws Throwable {
     List<IndexMaintainer> maintainers = indexMetaData.getIndexMaintainers();
     // get the current span, or just use a null-span to avoid a bunch of if statements
-    try (TraceScope scope = Trace.startSpan("Starting to build index updates")) {
-      Span current = scope.getSpan();
-      if (current == null) {
-        current = NullSpan.INSTANCE;
-      }
-      current.addTimelineAnnotation("Built index updates, doing preStep");
+    Span current = PhoenixTracing.createSpan("phoenix.index.build.updates");
+    try (Scope ignored = current.makeCurrent()) {
+      current.addEvent("Built index updates, doing preStep");
       // The rest of this method is for handling global index updates
       context.indexUpdates =
         ArrayListMultimap.<HTableInterfaceReference, Pair<Mutation, byte[]>> create();
@@ -1452,7 +1621,9 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
           }
         }
       }
-      TracingUtils.addAnnotation(current, "index update count", updateCount);
+      current.setAttribute("phoenix.index.update.count", updateCount);
+    } finally {
+      current.end();
     }
   }
 
@@ -1664,6 +1835,42 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     }
   }
 
+  /**
+   * Captures the TTL-related internal-scan attributes the client threads off the representative
+   * mutation and deserializes the {@code _TTL} attribute into
+   * {@link BatchMutateContext#ttlExpressionForBatch}.
+   * <p>
+   * Two things are captured:
+   * <ul>
+   * <li>The <b>empty-column CF/CQ</b> — threaded whenever an effective (non-NONE) literal TTL
+   * applies, for both base tables and views. They are inert on the write path, so they are left on
+   * the mutations.</li>
+   * <li>The <b>{@code _TTL}</b> — deserialized once into {@code context.ttlExpressionForBatch}.
+   * When needed for an internal scan, the expression is re-serialized from this field.</li>
+   * </ul>
+   * Must run before {@link #identifyMutationTypes} so that {@code context.hasStrictTTL()} is
+   * available. A table has exactly one TTL kind and a batch never mixes views, so the deserialized
+   * expression is uniform across the batch.
+   */
+  private void extractTTLKindForInternalScan(MiniBatchOperationInProgress<Mutation> miniBatchOp,
+    BatchMutateContext context) throws IOException {
+    if (miniBatchOp.size() == 0) {
+      return;
+    }
+    Mutation representative = miniBatchOp.getOperation(0);
+    context.emptyCFForInternalScan =
+      representative.getAttribute(BaseScannerRegionObserverConstants.EMPTY_COLUMN_FAMILY_NAME);
+    context.emptyCQForInternalScan =
+      representative.getAttribute(BaseScannerRegionObserverConstants.EMPTY_COLUMN_QUALIFIER_NAME);
+    context.hasStrictTTL = isStrictTTLEnabled(miniBatchOp);
+
+    byte[] ttlBytes = representative.getAttribute(BaseScannerRegionObserverConstants.TTL);
+    if (ttlBytes == null) {
+      return;
+    }
+    context.ttlExpressionForBatch = TTLExpressionFactory.create(ttlBytes);
+  }
+
   private void identifyMutationTypes(MiniBatchOperationInProgress<Mutation> miniBatchOp,
     BatchMutateContext context) throws IOException {
     for (int i = 0; i < miniBatchOp.size(); i++) {
@@ -1678,9 +1885,7 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
           context.returnOldRow = true;
         }
       }
-      if (this.builder.hasConditionalTTL(m) && isStrictTTLEnabled(miniBatchOp)) {
-        context.hasConditionalTTL = true;
-      }
+
       if (this.builder.isAtomicOp(m) || this.builder.returnResult(m)) {
         context.hasAtomic = true;
         if (context.hasRowDelete) {
@@ -1781,13 +1986,19 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
         // The timestamp for this batch will be different from the last batch processed.
         lastTimestamp = ts;
         batchesWithLastTimestamp.clear();
-        batchesWithLastTimestamp.add(context.rowsToLock);
+        // Register a snapshot, not the live rowsToLock: this now runs before
+        // releaseLocksForOnDupIgnoreMutations may structurally mutate rowsToLock (remove) outside
+        // synchronized(this), which would corrupt a concurrent shouldSleep iteration under
+        // synchronized(this). The snapshot is a superset of every later state (rowsToLock only
+        // shrinks after lockRows), so shouldSleep stays conservative: at most an extra sleep, never
+        // a missed one.
+        batchesWithLastTimestamp.add(new HashSet<>(context.rowsToLock));
         return ts;
       } else {
         if (!shouldSleep(context)) {
           // There is no need to sleep as the last batches with the same timestamp
           // do not have a common row this batch
-          batchesWithLastTimestamp.add(context.rowsToLock);
+          batchesWithLastTimestamp.add(new HashSet<>(context.rowsToLock));
           return ts;
         }
       }
@@ -1806,7 +2017,7 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       // We do not have to check again if we need to sleep again since we got the next
       // timestamp while holding the row locks. This mean there cannot be a new
       // mutation with the same row attempting get the same timestamp
-      batchesWithLastTimestamp.add(context.rowsToLock);
+      batchesWithLastTimestamp.add(new HashSet<>(context.rowsToLock));
       return ts;
     }
   }
@@ -1817,6 +2028,7 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     BatchMutateContext context = new BatchMutateContext(indexMetaData.getClientVersion());
     setBatchMutateContext(c, context);
     identifyIndexMaintainerTypes(indexMetaData, context);
+    extractTTLKindForInternalScan(miniBatchOp, context);
     identifyMutationTypes(miniBatchOp, context);
     context.populateOriginalMutations(miniBatchOp);
 
@@ -1838,9 +2050,18 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     context.currentPhase = BatchMutatePhase.PRE;
     long onDupCheckTime = 0;
 
+    // Compute the batch timestamp now, while holding the row locks and before the current-row read,
+    // so the internal current-row scan can anchor its TTL masking clock at exactly the timestamp
+    // the
+    // index is built at (see getCurrentRowStates). getBatchTimestamp only needs the locked rows,
+    // which are already populated, and the "got the next timestamp while holding the row locks"
+    // invariant still holds since the locks are held through the rest of this method.
+    TableName table = c.getEnvironment().getRegion().getRegionInfo().getTable();
+    long batchTimestamp = getBatchTimestamp(context, table);
+
     if (
       context.hasAtomic || context.returnResult || context.hasGlobalIndex
-        || context.hasUncoveredIndex || context.hasTransform || context.hasConditionalTTL
+        || context.hasUncoveredIndex || context.hasTransform || context.hasStrictConditionalTTL()
     ) {
       // Retrieve the current row states from the data table while holding the lock.
       // This is needed for both atomic mutations and global indexes
@@ -1850,16 +2071,18 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       if (
         !context.immutableRows && context.hasGlobalIndex || context.hasTransform
           || context.hasAtomic || context.returnResult || context.hasRowDelete
-          || context.hasConditionalTTL
+          || context.hasStrictConditionalTTL()
           || !context.immutableRows && context.hasUncoveredIndex
             && isPartialUncoveredIndexMutation(indexMetaData, miniBatchOp)
+          || context.immutableRows && (context.hasGlobalIndex || context.hasUncoveredIndex)
+            && isPartialGlobalIndexMutation(indexMetaData, miniBatchOp)
       ) {
-        getCurrentRowStates(c, context);
+        getCurrentRowStates(c, context, batchTimestamp);
       }
       onDupCheckTime += (EnvironmentEdgeManager.currentTimeMillis() - start);
     }
 
-    if (context.hasConditionalTTL) {
+    if (context.hasStrictConditionalTTL()) {
       // If the table has conditional TTL, then before making any update to a row
       // we need to evaluate the ttl expression to check if the current row version has
       // expired. If the current row version has expired then the incoming mutation has to
@@ -1881,15 +2104,18 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
 
       // early exit if we are not changing any rows
       if (context.rowsToLock.isEmpty()) {
+        // The result of this batch may be based on the uncommitted state of a previous concurrent
+        // batch, so wait for that batch to complete before returning
+        if (context.lastConcurrentBatchContext != null) {
+          waitForPreviousConcurrentBatch(table, context);
+        }
         return;
       }
     }
 
-    TableName table = c.getEnvironment().getRegion().getRegionInfo().getTable();
-    long batchTimestamp = getBatchTimestamp(context, table);
     // Update the timestamps of the data table mutations to prevent overlapping timestamps
     // (which prevents index inconsistencies as this case is not handled).
-    setTimestamps(miniBatchOp, builder, batchTimestamp, isStrictTTLEnabled(miniBatchOp));
+    setTimestamps(miniBatchOp, builder, batchTimestamp, context.hasStrictConditionalTTL());
     if (context.hasGlobalIndex || context.hasUncoveredIndex || context.hasTransform) {
       // Prepare next data rows states for pending mutations (for global indexes)
       prepareDataRowStates(c, miniBatchOp, context, batchTimestamp);
@@ -1940,9 +2166,14 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
         RowLock rowLock = rowLockIterator.next();
         ImmutableBytesPtr rowKey = rowLock.getRowKey();
         if (row.equals(rowKey)) {
-          PendingRow pendingRow = pendingRows.get(rowKey);
+          PendingRow pendingRow = context.addedToPendingRows ? pendingRows.get(rowKey) : null;
           if (pendingRow != null) {
-            pendingRow.remove();
+            // This batch will not update the row, so the batch it was chained behind becomes the
+            // last batch for the row again
+            BatchMutateContext prevContext = context.lastConcurrentBatchContext == null
+              ? null
+              : context.lastConcurrentBatchContext.get(rowKey);
+            pendingRow.removeAndRestorePrevCtx(context, prevContext);
           }
           rowLock.release();
           rowLockIterator.remove();
@@ -2010,13 +2241,13 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       return;
     }
     try {
-      // We add to pending rows only after we have locked all the rows in the batch
-      // If we are in the INIT phase that means we failed to acquire the locks before the
-      // PRE phase
-      if (context.getCurrentPhase() != BatchMutatePhase.INIT) {
+      // The rows are added to pendingRows only if getCurrentRowStates ran for this batch
+      if (context.addedToPendingRows) {
         removePendingRows(context);
       }
       if (success) {
+        // The previous batches are only needed to skip over this batch if it fails
+        context.lastConcurrentBatchContext = null;
         context.currentPhase = BatchMutatePhase.POST;
         if ((context.hasAtomic || context.returnResult) && miniBatchOp.size() == 1) {
           if (!isAtomicOperationComplete(miniBatchOp.getOperationStatus(0))) {
@@ -2148,19 +2379,17 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     }
 
     // get the current span, or just use a null-span to avoid a bunch of if statements
-    try (TraceScope scope =
-      Trace.startSpan("Completing " + (post ? "post" : "pre") + " index writes")) {
-      Span current = scope.getSpan();
-      if (current == null) {
-        current = NullSpan.INSTANCE;
-      }
-      current.addTimelineAnnotation(
-        "Actually doing " + (post ? "post" : "pre") + " index update for first time");
+    Span current = PhoenixTracing.createSpan("phoenix.index.write." + (post ? "post" : "pre"));
+    try (Scope ignored = current.makeCurrent()) {
+      current
+        .addEvent("Actually doing " + (post ? "post" : "pre") + " index update for first time");
       if (post) {
         postWriter.write(indexUpdates, false, context.clientVersion);
       } else {
         preWriter.write(indexUpdates, false, context.clientVersion);
       }
+    } finally {
+      current.end();
     }
   }
 
@@ -2382,10 +2611,12 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
           ptr.set(EMPTY_BYTE_ARRAY);
           expression.evaluate(tuple, ptr);
           PColumn column = table.getColumns().get(i + adjust);
+          // The bytes of the value use the sort order of the expression, not of the column.
           Object value = expression.isNullable()
             ? null
-            : expression.getDataType().toObject(ptr, column.getSortOrder());
-          // We are guaranteed that the two column will have the same type
+            : expression.getDataType().toObject(ptr, expression.getSortOrder());
+          // The expression type can differ from the column type. The code below checks the size
+          // and converts the value to the column type and sort order.
           if (
             !column.getDataType().isSizeCompatible(ptr, value, column.getDataType(),
               expression.getSortOrder(), expression.getMaxLength(), expression.getScale(),
@@ -2448,7 +2679,6 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
         delete.add(cell);
       }
     }
-
     if (!put.isEmpty() || !delete.isEmpty()) {
       PTable table = operations.get(0).getFirst();
       addEmptyKVCellToPut(put, tuple, table);

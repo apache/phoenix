@@ -23,8 +23,6 @@ import static org.apache.phoenix.exception.SQLExceptionCode.OPERATION_TIMED_OUT;
 import static org.apache.phoenix.hbase.index.IndexRegionObserver.PHOENIX_INDEX_CDC_CONSUMER_ENABLED;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.SYSTEM_CATALOG_NAME;
 import static org.apache.phoenix.monitoring.GlobalClientMetrics.GLOBAL_MUTATION_BYTES;
-import static org.apache.phoenix.monitoring.GlobalClientMetrics.GLOBAL_QUERY_TIME;
-import static org.apache.phoenix.monitoring.GlobalClientMetrics.GLOBAL_SCAN_BYTES;
 import static org.apache.phoenix.monitoring.MetricType.ATOMIC_UPSERT_COMMIT_TIME;
 import static org.apache.phoenix.monitoring.MetricType.ATOMIC_UPSERT_SQL_COUNTER;
 import static org.apache.phoenix.monitoring.MetricType.DELETE_AGGREGATE_FAILURE_SQL_COUNTER;
@@ -164,6 +162,8 @@ public class PhoenixTableLevelMetricsIT extends BaseTest {
     conf.set(QueryServices.TABLE_LEVEL_METRICS_ENABLED, String.valueOf(true));
     conf.set(QueryServices.METRIC_PUBLISHER_ENABLED, String.valueOf(true));
     conf.set(QueryServices.COLLECT_REQUEST_LEVEL_METRICS, String.valueOf(true));
+    // Keep immutable-index maintenance client-side so index-usage mutation metrics are recorded.
+    conf.set(QueryServices.SERVER_SIDE_IMMUTABLE_INDEXES_ENABLED_ATTRIB, String.valueOf(false));
 
     InstanceResolver.clearSingletons();
     // Override to get required config for static fields loaded that require HBase config
@@ -637,16 +637,21 @@ public class PhoenixTableLevelMetricsIT extends BaseTest {
       rs = stmt.executeQuery(String.format(POINT_LOOKUP_SELECT_QUERY, tableName));
       assertSelectQueryTableMetrics(tableName, true, 0, 0, 1, 0, 0, false, 0, 0, rs);
 
-      // Delay the RS scanner by a value greater than the query timeout
+      // Delay the RS scanner well past the query timeout. The client then always times out
+      // first, also when the waiting thread wakes up late.
       DelayedOrFailingRegionServer.setDelayEnabled(true);
-      DelayedOrFailingRegionServer.setDelayScan(queryTimeout * 1000 + 1); // ms
+      DelayedOrFailingRegionServer.setDelayScan(queryTimeout * 1000 + 5000); // ms
       try {
         rs.next();
         fail();
       } catch (SQLException e) {
         assertEquals(OPERATION_TIMED_OUT.getErrorCode(), e.getErrorCode());
-        assertTrue(
-          getOverAllReadRequestMetricInfo(rs).get(RESULT_SET_TIME_MS) >= queryTimeout * 1000);
+        // The client waits for the timeout on the monotonic clock. The metric uses the wall
+        // clock, which can run slightly slow on a loaded host. Allow a small gap.
+        final long clockSlackMs = 1000;
+        long resultSetTimeMs = getOverAllReadRequestMetricInfo(rs).get(RESULT_SET_TIME_MS);
+        assertTrue("Result set time " + resultSetTimeMs + " ms does not cover the query timeout",
+          resultSetTimeMs >= queryTimeout * 1000 - clockSlackMs);
       }
     }
     assertSelectQueryTableMetrics(tableName, true, 0, 1, 1, 0, 0, true, 1, 1, rs);
@@ -1537,7 +1542,7 @@ public class PhoenixTableLevelMetricsIT extends BaseTest {
       resultSet.close();
     } // conn close will close the rs at which point we will increment the scan_bytes counter
 
-    // Verify that value from histogram is equal to metric from global metrics.
+    // Verify that value from histogram is equal to metric from table level metrics.
     LatencyHistogram ltHisto = TableMetricsManager.getQueryLatencyHistogramForTable(tableName);
     SizeHistogram szHisto = TableMetricsManager.getQuerySizeHistogramForTable(tableName);
 
@@ -1576,7 +1581,7 @@ public class PhoenixTableLevelMetricsIT extends BaseTest {
     SizeHistogram sizeHistogram = TableMetricsManager.getRangeScanSizeHistogramForTable(tableName);
     Assert.assertEquals(1, sizeHistogram.getHistogram().getTotalCount());
 
-    // Verify that value from histogram is equal to metric from global metrics.
+    // Verify that value from histogram is equal to metric from table level metrics.
     assertHistogramMetricsForQueries(tableName, ltHistogram, sizeHistogram, 1, 1);
   }
 
@@ -1586,15 +1591,16 @@ public class PhoenixTableLevelMetricsIT extends BaseTest {
     Assert.assertEquals(ltCount, ltHistogram.getHistogram().getTotalCount());
     Assert.assertEquals(szCount, sizeHistogram.getHistogram().getTotalCount());
 
-    // Get latency metrics from table level metrics
-    Long queryTime = GLOBAL_QUERY_TIME.getMetric().getValue();
+    // Get latency and scan bytes from table level metrics. Do not use the global metrics. They also
+    // count queries from other connections in this JVM, such as server-side task queries.
+    long queryTime = getMetricFromTableMetrics(tableName, MetricType.SELECT_SQL_QUERY_TIME);
     long rsNextTime = getMetricFromTableMetrics(tableName, MetricType.RESULT_SET_TIME_MS);
     // Latency for queries is sum of time spent in executeQuery phase and rs.next phase.
     long totalLatency = queryTime + rsNextTime;
     long maxLtValue = ltHistogram.getHistogram().getMaxValue();
     Assert.assertTrue(ltHistogram.getHistogram().valuesAreEquivalent(totalLatency, maxLtValue));
 
-    Long scanBytes = GLOBAL_SCAN_BYTES.getMetric().getValue();
+    long scanBytes = getMetricFromTableMetrics(tableName, MetricType.SCAN_BYTES);
     long maxSzValue = sizeHistogram.getHistogram().getMaxValue();
     Assert.assertTrue(sizeHistogram.getHistogram().valuesAreEquivalent(scanBytes, maxSzValue));
   }

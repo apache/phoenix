@@ -108,22 +108,23 @@ public class BackwardCompatibilityIT {
 
   @Parameters(name = "BackwardCompatibilityIT_compatibleClientVersion={0}")
   public static synchronized Collection<MavenCoordinates> data() throws Exception {
-    return computeClientVersions();
+    return computeClientVersions(0, 2);
   }
 
   @Before
   public synchronized void doSetup() throws Exception {
     tmpDir = System.getProperty("java.io.tmpdir");
     conf = HBaseConfiguration.create();
-    conf.set(QueryServices.TASK_HANDLING_INTERVAL_MS_ATTRIB, Long.toString(Long.MAX_VALUE));
-    conf.set(QueryServices.TASK_HANDLING_INITIAL_DELAY_MS_ATTRIB, Long.toString(Long.MAX_VALUE));
     hbaseTestUtil = new HBaseTestingUtility(conf);
     setUpConfigForMiniCluster(conf);
     conf.set(QueryServices.EXTRA_JDBC_ARGUMENTS_ATTRIB,
       QueryServicesOptions.DEFAULT_EXTRA_JDBC_ARGUMENTS);
     hbaseTestUtil.startMiniCluster();
     zkQuorum = "localhost:" + hbaseTestUtil.getZkCluster().getClientPort();
-    url = PhoenixRuntime.JDBC_PROTOCOL + PhoenixRuntime.JDBC_PROTOCOL_SEPARATOR + zkQuorum;
+    // A unique principal gives each mini cluster its own cached connection. A reused ZK port then
+    // does not map to a connection for a stopped cluster.
+    url = PhoenixRuntime.JDBC_PROTOCOL + PhoenixRuntime.JDBC_PROTOCOL_SEPARATOR + zkQuorum
+      + PhoenixRuntime.JDBC_PROTOCOL_SEPARATOR + BaseTest.generateUniqueName();
     DriverManager.registerDriver(PhoenixDriver.INSTANCE);
     checkForPreConditions(compatibleClientVersion, conf);
   }

@@ -21,6 +21,8 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.Objects;
 import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.io.WritableUtils;
@@ -265,10 +267,12 @@ public class LiteralExpression extends BaseTerminalExpression {
 
   @Override
   public String toString() {
-    if (value == null && byteValue != null) {
-      return Bytes.toStringBinary(byteValue);
-    } else if (value == null) {
-      return "null";
+    // Typed null literals carry an empty byteValue (ByteUtil.EMPTY_BYTE_ARRAY); render those as
+    // "null" rather than the empty string Bytes.toStringBinary would produce, so callers like
+    // FunctionExpression.toString that emit comma-separated children don't print a phantom
+    // trailing empty argument such as BSON_VALUE(payload, 'k', 'VARCHAR', ).
+    if (value == null) {
+      return (byteValue != null && byteValue.length > 0) ? Bytes.toStringBinary(byteValue) : "null";
     }
     // TODO: move into PDataType?
     if (type.isCoercibleTo(PTimestamp.INSTANCE)) {
@@ -281,7 +285,8 @@ public class LiteralExpression extends BaseTerminalExpression {
   public int hashCode() {
     final int prime = 31;
     int result = 1;
-    result = prime * result + ((value == null) ? 0 : value.hashCode());
+    // A binary literal holds a byte array, so equal literals must compare the array contents.
+    result = prime * result + Arrays.deepHashCode(new Object[] { value });
     return result;
   }
 
@@ -291,10 +296,7 @@ public class LiteralExpression extends BaseTerminalExpression {
     if (obj == null) return false;
     if (getClass() != obj.getClass()) return false;
     LiteralExpression other = (LiteralExpression) obj;
-    if (value == null) {
-      if (other.value != null) return false;
-    } else if (!value.equals(other.value)) return false;
-    return true;
+    return Objects.deepEquals(value, other.value);
   }
 
   @Override

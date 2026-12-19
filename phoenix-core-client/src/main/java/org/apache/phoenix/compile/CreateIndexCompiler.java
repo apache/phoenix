@@ -56,11 +56,13 @@ import org.apache.phoenix.schema.types.PArrayDataType;
 import org.apache.phoenix.schema.types.PBoolean;
 import org.apache.phoenix.schema.types.PBson;
 import org.apache.phoenix.schema.types.PChar;
+import org.apache.phoenix.schema.types.PCharArray;
 import org.apache.phoenix.schema.types.PDataType;
 import org.apache.phoenix.schema.types.PDate;
 import org.apache.phoenix.schema.types.PDateArray;
 import org.apache.phoenix.schema.types.PJson;
 import org.apache.phoenix.schema.types.PNumericType;
+import org.apache.phoenix.schema.types.PProtobuf;
 import org.apache.phoenix.schema.types.PTime;
 import org.apache.phoenix.schema.types.PTimeArray;
 import org.apache.phoenix.schema.types.PTimestamp;
@@ -72,6 +74,7 @@ import org.apache.phoenix.schema.types.PUnsignedTimeArray;
 import org.apache.phoenix.schema.types.PUnsignedTimestamp;
 import org.apache.phoenix.schema.types.PUnsignedTimestampArray;
 import org.apache.phoenix.schema.types.PVarchar;
+import org.apache.phoenix.schema.types.PVarcharArray;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.EnvironmentEdgeManager;
 import org.apache.phoenix.util.PhoenixRuntime;
@@ -119,10 +122,16 @@ public class CreateIndexCompiler {
         || type instanceof PUnsignedTimestampArray
     ) {
       return "ARRAY[" + getValue(PDate.INSTANCE) + "]";
+    } else if (type instanceof PCharArray || type instanceof PVarcharArray) {
+      // A fixed element keeps the probe row deterministic. The scalar VARCHAR and CHAR cases use
+      // the same value.
+      return "ARRAY[" + getValue(PVarchar.INSTANCE) + "]";
     } else if (type instanceof PArrayDataType) {
       return "ARRAY" + type.getSampleValue().toString();
     } else if (type instanceof PJson || type instanceof PBson) {
       return "'{\"a\":\"b\"}'";
+    } else if (type instanceof PProtobuf) {
+      return "X'0000007B'";
     } else {
       return "0123";
     }

@@ -203,6 +203,7 @@ import java.lang.Boolean;
 import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.Stack;
@@ -231,9 +232,9 @@ import org.apache.phoenix.schema.types.PUnsignedTime;
 import org.apache.phoenix.schema.types.PUnsignedTimestamp;
 import org.apache.phoenix.util.SchemaUtil;
 import org.apache.phoenix.parse.LikeParseNode.LikeType;
-import org.apache.phoenix.trace.util.Tracing;
+import org.apache.phoenix.trace.PhoenixTracing;
 import org.apache.phoenix.parse.AddJarsStatement;
-import org.apache.phoenix.parse.ExplainType;
+import org.apache.phoenix.parse.ExplainOptions;
 }
 
 @lexer::header {
@@ -277,6 +278,11 @@ package org.apache.phoenix.parse;
     public void setParseNodeFactory(ParseNodeFactory factory) {
         this.factory = factory;
     }
+
+    /** Test-only: number of ParseContext frames currently on the stack. */
+    int getContextStackDepth() {
+        return contextStack.size();
+    }
     
     public boolean isCountFunction(String field) {
         return CountAggregateFunction.NORMALIZED_NAME.equals(SchemaUtil.normalizeIdentifier(field));
@@ -298,6 +304,17 @@ package org.apache.phoenix.parse;
         e.input = input;
         throw e;
     }
+
+    // PROTOBUF / DESCRIPTOR / BUNDLE are matched as NAME, not tokens, so they stay valid identifiers.
+    private boolean isKw(Token t, String word) {
+        return word.equalsIgnoreCase(t.getText());
+    }
+
+    private void matchKw(Token t, String word) throws RecognitionException {
+        if (!isKw(t, word)) {
+            throwRecognitionException(t);
+        }
+    }
     
     public int getBindCount() {
         return anonBindNum;
@@ -316,6 +333,69 @@ package org.apache.phoenix.parse;
          if (nBind > anonBindNum) {
              anonBindNum = nBind;
          }
+    }
+
+    /**
+     * Closed-set keys for the EXPLAIN option list, used to reject duplicate options as they are
+     * encountered while parsing.
+     */
+    private enum ExplainOpt { REGIONS, VERBOSE, FORMAT }
+
+    /**
+     * Mutable accumulator for the EXPLAIN option list. Lifetime is one explain_node parse.
+     */
+    private static final class ExplainOptsAcc {
+        boolean regions;
+        boolean verbose;
+        ExplainOptions.Format format;
+        final EnumSet<ExplainOpt> seen = EnumSet.noneOf(ExplainOpt.class);
+
+        void mark(ExplainOpt opt) {
+            if (!seen.add(opt)) {
+                throw new RuntimeException("Duplicate EXPLAIN option: " + opt);
+            }
+        }
+
+        ExplainOptions build() {
+            return new ExplainOptions(regions, verbose,
+                format == null ? ExplainOptions.Format.TEXT : format);
+        }
+    }
+
+    /**
+     * Parse a single EXPLAIN option into the given accumulator. The option name is matched
+     * case-insensitively against the closed set {REGIONS, VERBOSE, FORMAT}. REGIONS and VERBOSE are
+     * flags and must not carry a value; FORMAT requires a value of TEXT or JSON. Duplicate options
+     * are rejected.
+     */
+    private void parseExplainOption(ExplainOptsAcc opts, String name, String value) {
+        if ("REGIONS".equalsIgnoreCase(name)) {
+            if (value != null) {
+                throw new RuntimeException("EXPLAIN option REGIONS does not take a value");
+            }
+            opts.mark(ExplainOpt.REGIONS);
+            opts.regions = true;
+        } else if ("VERBOSE".equalsIgnoreCase(name)) {
+            if (value != null) {
+                throw new RuntimeException("EXPLAIN option VERBOSE does not take a value");
+            }
+            opts.mark(ExplainOpt.VERBOSE);
+            opts.verbose = true;
+        } else if ("FORMAT".equalsIgnoreCase(name)) {
+            if (value == null) {
+                throw new RuntimeException("EXPLAIN option FORMAT requires a value: TEXT or JSON");
+            }
+            opts.mark(ExplainOpt.FORMAT);
+            if ("TEXT".equalsIgnoreCase(value)) {
+                opts.format = ExplainOptions.Format.TEXT;
+            } else if ("JSON".equalsIgnoreCase(value)) {
+                opts.format = ExplainOptions.Format.JSON;
+            } else {
+                throw new RuntimeException("Unknown EXPLAIN FORMAT: " + value);
+            }
+        } else {
+            throw new RuntimeException("Unknown EXPLAIN option: " + name);
+        }
     }
 
     protected Object recoverFromMismatchedToken(IntStream input, int ttype, BitSet follow)
@@ -472,19 +552,44 @@ oneStatement returns [BindableStatement ret]
     |	s=use_schema_node
     |   s=update_statistics_node
     |   s=execute_upgrade_node
+    |   s=protobuf_descriptor_node
     |   s=explain_node) { $ret = s; }
     ;
 finally{ contextStack.pop(); }
+
+// Sub-rule so PROTOBUF DDL alternatives do not push oneStatement past javac's 64KB method limit.
+protobuf_descriptor_node returns [BindableStatement ret]
+    :   ( cp=create_protobuf_node            { $ret = cp; }
+        | a=alter_protobuf_descriptor_node   { $ret = a; }
+        | d=drop_protobuf_descriptor_node    { $ret = d; }
+        )
+    ;
+
+// Disambiguates `CREATE PROTOBUF DESCRIPTOR ...` vs `CREATE PROTOBUF BUNDLE ...` by the third token.
+create_protobuf_node returns [BindableStatement ret]
+    :   ( {isKw(input.LT(3), "bundle")}?=> b=create_protobuf_bundle_node { $ret = b; }
+        | c=create_protobuf_descriptor_node { $ret = c; }
+        )
+    ;
     
 explain_node returns [BindableStatement ret]
-    :   EXPLAIN (w=WITH)? (r=REGIONS)? q=oneStatement
+@init { ExplainOptsAcc opts = new ExplainOptsAcc(); }
+    :   EXPLAIN
+        (
+            (LPAREN explain_option[opts] (COMMA explain_option[opts])* RPAREN)
+          | (WITH REGIONS                   { opts.mark(ExplainOpt.REGIONS); opts.regions = true; })
+        )?
+        q=oneStatement
      {
-        if ((w==null && r!=null) || (w!=null && r==null)) {
-            throw new RuntimeException("Valid usage: EXPLAIN {query} OR EXPLAIN WITH REGIONS {query}");
-        }
-        ret = (w==null && r==null) ? factory.explain(q, ExplainType.DEFAULT)
-         : factory.explain(q, ExplainType.WITH_REGIONS);
+        ret = factory.explain(q, opts.build());
      }
+    ;
+
+// A single EXPLAIN option. REGIONS is a global keyword token. The remaining option keywords
+// (VERBOSE, FORMAT, TEXT, JSON) are not reserved and arrive as NAME tokens, validated in the action.
+explain_option[ExplainOptsAcc opts]
+    :   REGIONS                 { opts.mark(ExplainOpt.REGIONS); opts.regions = true; }
+    |   k=NAME (v=NAME)?        { parseExplainOption(opts, k.getText(), v == null ? null : v.getText()); }
     ;
 
 // Parse a create table statement.
@@ -594,8 +699,9 @@ create_cdc_node returns [CreateCDCStatement ret]
     :   CREATE CDC (IF NOT ex=EXISTS)? o=cdc_name ON t=from_table_name
         (INCLUDE LPAREN v=cdc_change_scopes RPAREN)?
         (p=fam_properties)?
+        (SPLIT ON s=value_expression_list)?
         {
-            ret = factory.createCDC(o, t, v, p, ex != null, getBindCount());
+            ret = factory.createCDC(o, t, v, p, s, ex != null, getBindCount());
         }
     ;
 
@@ -707,6 +813,50 @@ drop_schema_node returns [DropSchemaStatement ret]
         {ret = factory.dropSchema(s, ex!=null, c!=null); }
     ;
 
+// No inline .proto text; FROM is a pre-compiled FileDescriptorSet URL.
+create_protobuf_descriptor_node returns [CreateProtobufDescriptorStatement ret]
+    :   CREATE p=NAME k=NAME { matchKw(p, "protobuf"); matchKw(k, "descriptor"); } (IF NOT ex=EXISTS)? pn=proto_message_name
+        FROM url=STRING_LITERAL
+        {
+            $ret = factory.createProtobufDescriptor(pn, ex != null, url.getText());
+        }
+    ;
+
+// IF EXISTS is a silent no-op; IF NOT EXISTS is not valid on ALTER.
+alter_protobuf_descriptor_node returns [AlterProtobufDescriptorStatement ret]
+    :   ALTER p=NAME k=NAME { matchKw(p, "protobuf"); matchKw(k, "descriptor"); } (IF ex=EXISTS)? pn=proto_message_name
+        FROM url=STRING_LITERAL
+        {
+            $ret = factory.alterProtobufDescriptor(pn, ex != null, url.getText());
+        }
+    ;
+
+// In-use check is a PROTO_DESC_LINK prefix scan, never SYSTEM.CATALOG.
+drop_protobuf_descriptor_node returns [DropProtobufDescriptorStatement ret]
+    :   DROP p=NAME k=NAME { matchKw(p, "protobuf"); matchKw(k, "descriptor"); } (IF ex=EXISTS)? pn=proto_message_name
+        { $ret = factory.dropProtobufDescriptor(pn, ex != null); }
+    ;
+
+// Registers every listed name from one FileDescriptorSet, atomically.
+create_protobuf_bundle_node returns [CreateProtobufBundleStatement ret]
+    :   CREATE p=NAME k=NAME { matchKw(p, "protobuf"); matchKw(k, "bundle"); } (IF NOT ex=EXISTS)?
+        LPAREN nl=proto_message_name_list RPAREN
+        FROM url=STRING_LITERAL
+        {
+            $ret = factory.createProtobufBundle(nl, ex != null, url.getText());
+        }
+    ;
+
+// Comma-separated list of qualified proto message names. List order matches source-text
+// order (used for deterministic error messages); registration semantics are order-
+// independent. The list must be non-empty (the LPAREN/RPAREN around it makes the grammar
+// require at least one name).
+proto_message_name_list returns [java.util.List<String> ret]
+@init { $ret = new java.util.ArrayList<String>(); }
+    :   first=proto_message_name { $ret.add($first.ret); }
+        (COMMA next=proto_message_name { $ret.add($next.ret); })*
+    ;
+
 
 // Parse a drop index statement
 drop_index_node returns [DropIndexStatement ret]
@@ -730,7 +880,7 @@ alter_index_node returns [AlterIndexStatement ret]
 // Parse a trace statement.
 trace_node returns [TraceStatement ret]
     :   TRACE ((flag = ON  ( WITH SAMPLING s = sampling_rate)?) | flag = OFF)
-       {ret = factory.trace(Tracing.isTraceOn(flag.getText()), s == null ? Tracing.isTraceOn(flag.getText()) ? 1.0 : 0.0 : (((BigDecimal)s.getValue())).doubleValue());}
+       {ret = factory.trace(PhoenixTracing.isTraceOn(flag.getText()), s == null ? PhoenixTracing.isTraceOn(flag.getText()) ? 1.0 : 0.0 : (((BigDecimal)s.getValue())).doubleValue());}
     ;
 
 // Parse a create function statement.
@@ -813,10 +963,11 @@ indexes returns [List<NamedNode> ret]
 ;
 
 column_def returns [ColumnDef ret]
-    :   c=column_name dt=identifier (LPAREN l=NUMBER (COMMA s=NUMBER)? RPAREN)? ar=ARRAY? (lsq=LSQUARE (a=NUMBER)? RSQUARE)? (nn=NOT? n=NULL)? (DEFAULT df=expression)? ((pk=PRIMARY KEY (order=ASC|order=DESC)? rr=ROW_TIMESTAMP?)|(ENCODED_QUALIFIER eq=NUMBER))?
+    :   c=column_name dt=identifier (LT pn=proto_message_name GT)? (LPAREN l=NUMBER (COMMA s=NUMBER)? RPAREN)? ar=ARRAY? (lsq=LSQUARE (a=NUMBER)? RSQUARE)? (nn=NOT? n=NULL)? (DEFAULT df=expression)? ((pk=PRIMARY KEY (order=ASC|order=DESC)? rr=ROW_TIMESTAMP?)|(ENCODED_QUALIFIER eq=NUMBER))?
         { $ret = factory.columnDef(
             c,
             dt,
+            pn,
             ar != null || lsq != null,
             a == null ? null :  Integer.parseInt( a.getText() ),
             nn!=null ? Boolean.FALSE : n!=null ? Boolean.TRUE : null,
@@ -827,6 +978,36 @@ column_def returns [ColumnDef ret]
             df == null ? null : df.toString(),
             eq == null ? null : Integer.parseInt( eq.getText() ),
             rr != null); }
+    ;
+
+// Case-preserving parts so reserved words like Order stay valid in PROTOBUF<...>.
+proto_message_name returns [String ret]
+@init{StringBuilder buf = new StringBuilder();}
+    :   first=proto_message_name_part {buf.append(first);}
+        (DOT next=proto_message_name_part {buf.append('.').append(next);})*
+        {$ret = buf.toString();}
+    ;
+
+proto_message_name_part returns [String ret]
+    :   any=~(EOF) {
+            // STRING_LITERAL text has quotes stripped; reject literals so PROTOBUF<'x'>
+            // cannot parse as PROTOBUF<x>. Accept NAME or reserved-word tokens only.
+            int tt = $any.getType();
+            if (tt == STRING_LITERAL || tt == NUMBER || tt == DECIMAL || tt == DOUBLE
+                    || tt == HEX_LITERAL || tt == BIN_LITERAL || tt == BIND_NAME) {
+                throw new RuntimeException(
+                    "Invalid PROTOBUF message-name part: literals (" + $any.getText()
+                        + ") are not allowed. Each dot-separated part must be an unquoted "
+                        + "identifier matching [A-Za-z_][A-Za-z0-9_]*.");
+            }
+            String text = $any.getText();
+            if (text == null || !text.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+                throw new RuntimeException(
+                    "Invalid PROTOBUF message-name part: '" + text
+                        + "'. Each dot-separated part must match [A-Za-z_][A-Za-z0-9_]*.");
+            }
+            $ret = text;
+        }
     ;
 
 dyn_column_defs returns [List<ColumnDef> ret]

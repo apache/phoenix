@@ -20,6 +20,7 @@ package org.apache.phoenix.end2end.index;
 import static org.apache.phoenix.end2end.index.GlobalIndexCheckerIT.assertExplainPlan;
 import static org.apache.phoenix.end2end.index.GlobalIndexCheckerIT.assertExplainPlanWithLimit;
 import static org.apache.phoenix.hbase.index.IndexRegionObserver.PHOENIX_INDEX_CDC_CONSUMER_ENABLED;
+import static org.apache.phoenix.query.explain.ExplainPlanTestUtil.assertPlan;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -29,6 +30,7 @@ import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -38,6 +40,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -62,11 +65,11 @@ import org.apache.phoenix.exception.PhoenixParserException;
 import org.apache.phoenix.filter.SkipScanFilter;
 import org.apache.phoenix.hbase.index.IndexRegionObserver;
 import org.apache.phoenix.iterate.ScanningResultPostDummyResultCaller;
+import org.apache.phoenix.optimize.OptimizerReasons;
 import org.apache.phoenix.query.BaseTest;
 import org.apache.phoenix.query.KeyRange;
 import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.util.EnvironmentEdgeManager;
-import org.apache.phoenix.util.QueryUtil;
 import org.apache.phoenix.util.ReadOnlyProps;
 import org.apache.phoenix.util.TestUtil;
 import org.junit.After;
@@ -325,7 +328,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
           + "PHOENIX_ROW_TIMESTAMP() < TO_DATE('" + after + "','yyyy-MM-dd HH:mm:ss.SSS', '"
           + timeZoneID + "')";
       // Verify that we will read from the index table
-      assertExplainPlan(conn, query, dataTableName, indexTableName);
+      assertIndexPlan(conn, query, dataTableName, indexTableName, "PHOENIX_ROW_TIMESTAMP()");
       ResultSet rs = conn.createStatement().executeQuery(query);
       assertTrue(rs.next());
       moveRegionsOfTable(dataTableName);
@@ -346,7 +349,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
       conn.createStatement()
         .execute("upsert into " + dataTableName + " values ('c', 'bc', 'ccc', 'cccc')");
       conn.commit();
-      assertExplainPlan(conn, query, dataTableName, indexTableName);
+      assertIndexPlan(conn, query, dataTableName, indexTableName, "PHOENIX_ROW_TIMESTAMP()");
       rs = conn.createStatement().executeQuery(query);
       assertTrue(rs.next());
       moveRegionsOfTable(dataTableName);
@@ -363,7 +366,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
           + "PHOENIX_ROW_TIMESTAMP() > TO_DATE('" + after + "','yyyy-MM-dd HH:mm:ss.SSS', '"
           + timeZoneID + "')";
       // Verify that we will read from the index table
-      assertExplainPlan(conn, query, dataTableName, indexTableName);
+      assertIndexPlan(conn, query, dataTableName, indexTableName, "PHOENIX_ROW_TIMESTAMP()");
       rs = conn.createStatement().executeQuery(query);
       assertTrue(rs.next());
       moveRegionsOfTable(dataTableName);
@@ -377,9 +380,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
         + dataTableName + " WHERE val1 = 'bc' AND " + "PHOENIX_ROW_TIMESTAMP() > TO_DATE('" + after
         + "','yyyy-MM-dd HH:mm:ss.SSS', '" + timeZoneID + "')";
       // Verify that we will read from the data table
-      rs = conn.createStatement().executeQuery("EXPLAIN " + noIndexQuery);
-      String explainPlan = QueryUtil.getExplainPlan(rs);
-      assertTrue(explainPlan.contains("FULL SCAN OVER " + dataTableName));
+      assertPlan(conn, noIndexQuery).scanType("FULL SCAN").table(dataTableName);
       rs = conn.createStatement().executeQuery(noIndexQuery);
       assertTrue(rs.next());
       assertEquals("bc", rs.getString(1));
@@ -397,7 +398,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
         "SELECT" + (uncovered ? " " : "/*+ INDEX(" + dataTableName + " " + indexTableName + ")*/ ")
           + " val1, val2, PHOENIX_ROW_TIMESTAMP()  from " + dataTableName + " WHERE val1 = 'de'";
       // Verify that we will read from the index table
-      assertExplainPlan(conn, query, dataTableName, indexTableName);
+      assertIndexPlan(conn, query, dataTableName, indexTableName, "PHOENIX_ROW_TIMESTAMP()");
       rs = conn.createStatement().executeQuery(query);
       assertTrue(rs.next());
       moveRegionsOfTable(dataTableName);
@@ -426,7 +427,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
           + "PHOENIX_ROW_TIMESTAMP() > TO_DATE('" + initial + "','yyyy-MM-dd HH:mm:ss.SSS', '"
           + timeZoneID + "')";
       // Verify that we will read from the index table
-      assertExplainPlan(conn, query, dataTableName, indexTableName);
+      assertIndexPlan(conn, query, dataTableName, indexTableName, "PHOENIX_ROW_TIMESTAMP()");
       rs = conn.createStatement().executeQuery(query);
       assertTrue(rs.next());
 
@@ -539,7 +540,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
           + "PHOENIX_ROW_TIMESTAMP() < TO_DATE('" + after + "','yyyy-MM-dd HH:mm:ss.SSS', '"
           + timeZoneID + "')";
       // Verify that we will read from the index table
-      assertExplainPlan(conn, query, dataTableName, indexTableName);
+      assertIndexPlan(conn, query, dataTableName, indexTableName, "PHOENIX_ROW_TIMESTAMP()");
       ResultSet rs = conn.createStatement().executeQuery(query);
       assertTrue(rs.next());
       moveRegionsOfTable(dataTableName);
@@ -560,7 +561,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
       conn.createStatement()
         .execute("upsert into " + dataTableName + " values ('c', 'bc', 'ccc', 'cccc')");
       conn.commit();
-      assertExplainPlan(conn, query, dataTableName, indexTableName);
+      assertIndexPlan(conn, query, dataTableName, indexTableName, "PHOENIX_ROW_TIMESTAMP()");
       rs = conn.createStatement().executeQuery(query);
       assertTrue(rs.next());
       assertEquals("bc", rs.getString(1));
@@ -575,7 +576,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
           + "PHOENIX_ROW_TIMESTAMP() > TO_DATE('" + after + "','yyyy-MM-dd HH:mm:ss.SSS', '"
           + timeZoneID + "')";
       // Verify that we will read from the index table
-      assertExplainPlan(conn, query, dataTableName, indexTableName);
+      assertIndexPlan(conn, query, dataTableName, indexTableName, "PHOENIX_ROW_TIMESTAMP()");
       rs = conn.createStatement().executeQuery(query);
       assertTrue(rs.next());
       assertEquals("bc", rs.getString(1));
@@ -587,9 +588,8 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
         + dataTableName + " WHERE val1 = 'bc' AND " + "PHOENIX_ROW_TIMESTAMP() > TO_DATE('" + after
         + "','yyyy-MM-dd HH:mm:ss.SSS', '" + timeZoneID + "')";
       // Verify that we will read from the data table
-      rs = conn.createStatement().executeQuery("EXPLAIN " + noIndexQuery);
-      String explainPlan = QueryUtil.getExplainPlan(rs);
-      assertTrue(explainPlan.contains(salted ? "RANGE" : "FULL" + " SCAN OVER " + dataTableName));
+      assertPlan(conn, noIndexQuery).scanType(salted ? "RANGE SCAN" : "FULL SCAN")
+        .table(dataTableName);
       rs = conn.createStatement().executeQuery(noIndexQuery);
       assertTrue(rs.next());
       assertEquals("bc", rs.getString(1));
@@ -607,7 +607,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
         "SELECT" + (uncovered ? " " : "/*+ INDEX(" + dataTableName + " " + indexTableName + ")*/ ")
           + " val1, val2, PHOENIX_ROW_TIMESTAMP()  from " + dataTableName + " WHERE val1 = 'de'";
       // Verify that we will read from the index table
-      assertExplainPlan(conn, query, dataTableName, indexTableName);
+      assertIndexPlan(conn, query, dataTableName, indexTableName, "PHOENIX_ROW_TIMESTAMP()");
       rs = conn.createStatement().executeQuery(query);
       assertTrue(rs.next());
       assertEquals("de", rs.getString(1));
@@ -634,7 +634,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
           + "PHOENIX_ROW_TIMESTAMP() > TO_DATE('" + initial + "','yyyy-MM-dd HH:mm:ss.SSS', '"
           + timeZoneID + "')";
       // Verify that we will read from the index table
-      assertExplainPlan(conn, query, dataTableName, indexTableName);
+      assertIndexPlan(conn, query, dataTableName, indexTableName, "PHOENIX_ROW_TIMESTAMP()");
       rs = conn.createStatement().executeQuery(query);
       assertTrue(rs.next());
       moveRegionsOfTable(dataTableName);
@@ -712,6 +712,22 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
     }
   }
 
+  /**
+   * Asserts the query is served by the index, disclosing the optimizer's selection rule (and, for a
+   * functional index, the separate {@code matches <expr>}).
+   */
+  private void assertIndexPlan(Connection conn, String sql, String dataTableName,
+    String indexTableName, String functionalExpr) throws SQLException {
+    String rule = sql.contains("/*+ INDEX(")
+      ? OptimizerReasons.RULE_HINT
+      : OptimizerReasons.RULE_MORE_BOUND_PK_COLUMNS;
+    if (functionalExpr == null) {
+      assertExplainPlan(conn, sql, dataTableName, indexTableName, rule);
+    } else {
+      assertExplainPlan(conn, sql, dataTableName, indexTableName, rule, functionalExpr);
+    }
+  }
+
   @Test
   public void testUncoveredQuery() throws Exception {
     String dataTableName = generateUniqueName();
@@ -767,7 +783,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
           + " WHERE val1 = 'bc' AND (val2 = 'bcd' OR val3 ='bcde')";
       }
       // Verify that we will read from the index table
-      assertExplainPlan(conn, selectSql, dataTableName, indexTableName);
+      assertIndexPlan(conn, selectSql, dataTableName, indexTableName, null);
       rs = conn.createStatement().executeQuery(selectSql);
       assertTrue(rs.next());
       assertEquals("b", rs.getString(1));
@@ -787,7 +803,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
         selectSql = "SELECT count(val3) from " + dataTableName + " where val1 > '0' GROUP BY val1";
       }
       // Verify that we will read from the index table
-      assertExplainPlan(conn, selectSql, dataTableName, indexTableName);
+      assertIndexPlan(conn, selectSql, dataTableName, indexTableName, null);
       rs = conn.createStatement().executeQuery(selectSql);
       assertTrue(rs.next());
       moveRegionsOfTable(dataTableName);
@@ -805,7 +821,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
         selectSql = "SELECT count(val3) from " + dataTableName + " where val1 > '0'";
       }
       // Verify that we will read from the index table
-      assertExplainPlan(conn, selectSql, dataTableName, indexTableName);
+      assertIndexPlan(conn, selectSql, dataTableName, indexTableName, null);
       rs = conn.createStatement().executeQuery(selectSql);
       assertTrue(rs.next());
       assertEquals(3, rs.getInt(1));
@@ -820,7 +836,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
         selectSql = "SELECT val3 from " + dataTableName + " where val1 > '0' ORDER BY val1";
       }
       // Verify that we will read from the index table
-      assertExplainPlan(conn, selectSql, dataTableName, indexTableName);
+      assertIndexPlan(conn, selectSql, dataTableName, indexTableName, null);
       rs = conn.createStatement().executeQuery(selectSql);
       assertTrue(rs.next());
       moveRegionsOfTable(dataTableName);
@@ -865,11 +881,11 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
         // is not included by the index table
         selectSql = "SELECT /*+ INDEX(" + dataTableName + " " + indexTableName + ")*/ val4 from "
           + dataTableName + " WHERE val1 = 'bc' AND val2 = 'bcdd'";
-        assertExplainPlan(conn, selectSql, dataTableName, indexTableName);
+        assertIndexPlan(conn, selectSql, dataTableName, indexTableName, null);
       } else {
         // Verify that an index hint is not necessary for an uncovered index
         selectSql = "SELECT  val4 from " + dataTableName + " WHERE val1 = 'bc' AND val2 = 'bcdd'";
-        assertExplainPlan(conn, selectSql, dataTableName, indexTableName);
+        assertIndexPlan(conn, selectSql, dataTableName, indexTableName, null);
       }
 
       ResultSet rs = conn.createStatement().executeQuery(selectSql);
@@ -930,7 +946,11 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
 
   @Test
   public void testCount() throws Exception {
-    try (Connection conn = DriverManager.getConnection(getUrl())) {
+    // This test loads many rows and moves regions during the scan.
+    // This connection needs a longer query timeout.
+    Properties props = new Properties();
+    props.setProperty(QueryServices.THREAD_TIMEOUT_MS_ATTRIB, Long.toString(10L * 60L * 1000L));
+    try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
       String dataTableName = generateUniqueName();
       conn.createStatement().execute(
         "CREATE TABLE " + dataTableName + "(k1 BIGINT NOT NULL, k2 BIGINT NOT NULL, v1 INTEGER, "
@@ -961,7 +981,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
         "SELECT" + (uncovered ? " " : "/*+ INDEX(" + dataTableName + " " + indexTableName + ")*/ ")
           + "Count(v3) from " + dataTableName + " where v1 = 5";
       // Verify that we will read from the index table
-      assertExplainPlan(conn, selectSql, dataTableName, indexTableName);
+      assertIndexPlan(conn, selectSql, dataTableName, indexTableName, null);
       rs = conn.createStatement().executeQuery(selectSql);
       assertTrue(rs.next());
       assertEquals(count, rs.getInt(1));
@@ -999,7 +1019,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
         "SELECT" + (uncovered ? " " : "/*+ INDEX(" + dataTableName + " " + indexTableName + ")*/ ")
           + "val2, val3 from " + dataTableName + " WHERE val1  = 'ab'";
       // Verify that we will read from the first index table
-      assertExplainPlan(conn, selectSql, dataTableName, indexTableName);
+      assertIndexPlan(conn, selectSql, dataTableName, indexTableName, null);
       ResultSet rs = conn.createStatement().executeQuery(selectSql);
       assertTrue(rs.next());
       moveRegionsOfTable(dataTableName);
@@ -1024,7 +1044,7 @@ public class UncoveredGlobalIndexRegionScanner2IT extends BaseTest {
       String selectSql = "SELECT id from " + dataTableName + " WHERE val1  = 'ab'";
 
       // Verify that we will read from the index table
-      assertExplainPlan(conn, selectSql, dataTableName, indexTableName);
+      assertIndexPlan(conn, selectSql, dataTableName, indexTableName, null);
       ResultSet rs = conn.createStatement().executeQuery(selectSql);
       assertTrue(rs.next());
       assertEquals("a", rs.getString(1));

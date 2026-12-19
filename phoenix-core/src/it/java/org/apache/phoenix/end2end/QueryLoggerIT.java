@@ -117,7 +117,7 @@ public class QueryLoggerIT extends BaseTest {
 
     // sleep for sometime to let query log committed
     Thread.sleep(delay);
-    try (ResultSet explainRS = conn.createStatement().executeQuery("Explain with regions " + query);
+    try (ResultSet explainRS = conn.createStatement().executeQuery("Explain " + query);
       ResultSet rs = conn.createStatement().executeQuery(logQuery)) {
       boolean foundQueryLog = false;
 
@@ -127,6 +127,8 @@ public class QueryLoggerIT extends BaseTest {
           assertEquals(rs.getString(BIND_PARAMETERS), null);
           assertEquals(rs.getString(USER), System.getProperty("user.name"));
           assertEquals(rs.getString(CLIENT_IP), InetAddress.getLocalHost().getHostAddress());
+          // The EXPLAIN_PLAN column logged by the query logger must be equal to a freshly
+          // computed plan.
           assertEquals(rs.getString(EXPLAIN_PLAN), QueryUtil.getExplainPlan(explainRS));
           assertEquals(rs.getString(GLOBAL_SCAN_DETAILS), context.getScan().toJSON());
           assertEquals(rs.getLong(NO_OF_RESULTS_ITERATED), 10);
@@ -278,7 +280,9 @@ public class QueryLoggerIT extends BaseTest {
     props.setProperty(QueryServices.LOG_LEVEL, loglevel.name());
     Connection conn = DriverManager.getConnection(getUrl(), props);
     assertEquals(conn.unwrap(PhoenixConnection.class).getLogLevel(), loglevel);
-    final MyClock clock = new MyClock(100);
+    // The fixed clock also drives the server clock. Start it at the current time, so server
+    // calls do not expire when the test resets the clock.
+    final MyClock clock = new MyClock(EnvironmentEdgeManager.currentTimeMillis());
     EnvironmentEdgeManager.injectEdge(clock);
     try {
       String query = "SELECT * FROM " + tableName + " where V = ?";
@@ -299,8 +303,8 @@ public class QueryLoggerIT extends BaseTest {
 
       // sleep for sometime to let query log committed
       Thread.sleep(delay);
-      String explainQuery =
-        "EXPLAIN WITH REGIONS " + "SELECT * FROM " + tableName + " where V = 'value5'";
+      // Compare against a plain EXPLAIN (no REGIONS) to match the logged plan.
+      String explainQuery = "EXPLAIN " + "SELECT * FROM " + tableName + " where V = 'value5'";
       try (ResultSet explainRS = conn.createStatement().executeQuery(explainQuery);
         ResultSet rs = conn.createStatement().executeQuery(logQuery)) {
         boolean foundQueryLog = false;
@@ -311,6 +315,8 @@ public class QueryLoggerIT extends BaseTest {
               loglevel == LogLevel.TRACE ? "value5" : null);
             assertEquals(rs.getString(USER), System.getProperty("user.name"));
             assertEquals(rs.getString(CLIENT_IP), InetAddress.getLocalHost().getHostAddress());
+            // The EXPLAIN_PLAN column logged by the query logger must be equal to a freshly
+            // computed plan.
             assertEquals(rs.getString(EXPLAIN_PLAN), QueryUtil.getExplainPlan(explainRS));
             assertEquals(rs.getString(GLOBAL_SCAN_DETAILS), context.getScan().toJSON());
             assertEquals(rs.getLong(NO_OF_RESULTS_ITERATED), 1);
@@ -319,7 +325,7 @@ public class QueryLoggerIT extends BaseTest {
             assertTrue(LogLevel.TRACE == loglevel
               ? rs.getString(SCAN_METRICS_JSON).contains("scanMetrics")
               : rs.getString(SCAN_METRICS_JSON) == null);
-            assertEquals(rs.getTimestamp(START_TIME).getTime(), 100);
+            assertEquals(clock.time, rs.getTimestamp(START_TIME).getTime());
             assertEquals(rs.getString(TENANT_ID), null);
           }
         }

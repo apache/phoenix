@@ -20,6 +20,8 @@ package org.apache.phoenix.coprocessor;
 import static org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants.CDC_DATA_TABLE_DEF;
 import static org.apache.phoenix.util.ScanUtil.getPageSizeMsForFilter;
 
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.context.Scope;
 import java.io.IOException;
 import java.util.List;
 import org.apache.hadoop.conf.Configuration;
@@ -48,8 +50,6 @@ import org.apache.hadoop.hbase.regionserver.compactions.CompactionLifeCycleTrack
 import org.apache.hadoop.hbase.regionserver.compactions.CompactionRequest;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.hbase.util.EnvironmentEdgeManager;
-import org.apache.htrace.Span;
-import org.apache.htrace.Trace;
 import org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants;
 import org.apache.phoenix.execute.TupleProjector;
 import org.apache.phoenix.filter.PagingFilter;
@@ -60,11 +60,14 @@ import org.apache.phoenix.iterate.RegionScannerFactory;
 import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.query.QueryServicesOptions;
 import org.apache.phoenix.schema.StaleRegionBoundaryCacheException;
+import org.apache.phoenix.trace.PhoenixTracing;
 import org.apache.phoenix.util.CDCUtil;
 import org.apache.phoenix.util.ClientUtil;
 import org.apache.phoenix.util.ScanUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import org.apache.phoenix.thirdparty.com.google.common.annotations.VisibleForTesting;
 
 abstract public class BaseScannerRegionObserver implements RegionObserver {
 
@@ -78,8 +81,8 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
     return this.getClass().getName();
   }
 
-  private static void throwIfScanOutOfRegion(Scan scan, Region region)
-    throws DoNotRetryIOException {
+  @VisibleForTesting
+  static void throwIfScanOutOfRegion(Scan scan, Region region) throws DoNotRetryIOException {
     boolean isLocalIndex = ScanUtil.isLocalIndex(scan);
     byte[] lowerInclusiveScanKey = scan.getStartRow();
     byte[] upperExclusiveScanKey = scan.getStopRow();
@@ -89,13 +92,15 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
     if (isLocalIndex) {
       // For local indexes we have to abort any scan that was open during a split.
       // We detect that condition as follows:
-      // 1. The scanner's stop row has to always match the region's end key.
+      // 1. The EXPECTED_UPPER_REGION_KEY attribute has to always match the region's end key.
+      // Older clients do not set the attribute. For them, the region end key is the fallback.
+      // A reversed scan has its boundaries swapped, so the end key is in the start row.
       // 2. Phoenix sets the SCAN_ACTUAL_START_ROW attribute to the scan's original start row
       // We cannot directly compare that with the region's start key, but can enforce that
       // the original start row still falls within the new region.
       byte[] expectedUpperRegionKey =
         scan.getAttribute(BaseScannerRegionObserverConstants.EXPECTED_UPPER_REGION_KEY) == null
-          ? scan.getStopRow()
+          ? (scan.isReversed() ? scan.getStartRow() : scan.getStopRow())
           : scan.getAttribute(BaseScannerRegionObserverConstants.EXPECTED_UPPER_REGION_KEY);
 
       byte[] actualStartRow =
@@ -212,10 +217,9 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
       // and region servers to crash. See https://issues.apache.org/jira/browse/PHOENIX-1596
       // TraceScope can't be used here because closing the scope will end up calling
       // currentSpan.stop() and that should happen only when we are closing the scanner.
-      final Span savedSpan = Trace.currentSpan();
       final Span child =
-        Trace.startSpan(BaseScannerRegionObserverConstants.SCANNER_OPENED_TRACE_INFO, savedSpan)
-          .getSpan();
+        PhoenixTracing.createSpan(BaseScannerRegionObserverConstants.SCANNER_OPENED_TRACE_INFO);
+      final Scope childScope = child.makeCurrent();
       try {
         RegionScanner scanner = doPostScannerOpen(c, scan, delegate);
         scanner = new DelegateRegionScanner(scanner) {
@@ -226,9 +230,7 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
             try {
               delegate.close();
             } finally {
-              if (child != null) {
-                child.stop();
-              }
+              child.end();
             }
           }
         };
@@ -239,11 +241,11 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
         ClientUtil.throwIOException(c.getEnvironment().getRegionInfo().getRegionNameAsString(), t);
       } finally {
         try {
-          if (!success && child != null) {
-            child.stop();
+          if (!success) {
+            child.end();
           }
         } finally {
-          Trace.continueSpan(savedSpan);
+          childScope.close();
         }
       }
     }
@@ -383,6 +385,14 @@ abstract public class BaseScannerRegionObserver implements RegionObserver {
     options.setTTL(HConstants.FOREVER);
     options.setMaxVersions(Integer.MAX_VALUE);
     options.setMinVersions(Integer.MAX_VALUE);
+    // Prevent HBase from purging orphaned delete markers (those without corresponding
+    // puts) during compaction. Without this, DropDeletesCompactionScanQueryMatcher drops
+    // delete markers whose timestamp < earliestPutTs, before Phoenix CompactionScanner
+    // can see them. Once delivered to CompactionScanner, orphaned markers within the
+    // max-lookback window are retained by getLastRowVersionInMaxLookbackWindow (which
+    // unconditionally retains all cells with timestamp > maxLookbackWindowStart), and
+    // markers outside max-lookback are purged — same lifecycle as normal deleted rows.
+    options.setTimeToPurgeDeletes(Long.MAX_VALUE);
   }
 
   @Override

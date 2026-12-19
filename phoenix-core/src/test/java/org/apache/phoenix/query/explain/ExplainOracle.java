@@ -27,36 +27,20 @@ import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import org.apache.phoenix.compile.ExplainPlan;
 import org.apache.phoenix.compile.ExplainPlanAttributes;
 
-/**
- * Backward compatibility test for Phoenix EXPLAIN output.
- * <p>
- * For each case, the test compares the current EXPLAIN output against an expected baseline supplied
- * by the caller (embedded directly in the test).
- * <p>
- * The {@link ExplainChangeRule} chain is applied to the expected side before comparison, so a
- * future EXPLAIN change appends one rule transforming the embedded baseline into its new expected
- * form.
- */
+/** Backward compatibility test for Phoenix EXPLAIN output. */
 public final class ExplainOracle {
 
-  private final List<ExplainChangeRule> rules;
   private final ExplainTextNormalizer textNormalizer;
   private final ExplainJsonNormalizer jsonNormalizer;
   private final ObjectMapper mapper;
   private final ObjectWriter prettyWriter;
 
   public ExplainOracle() {
-    this(Collections.<ExplainChangeRule> emptyList());
-  }
-
-  public ExplainOracle(List<ExplainChangeRule> rules) {
-    this.rules = new ArrayList<>(rules);
     this.textNormalizer = new ExplainTextNormalizer();
     this.jsonNormalizer = new ExplainJsonNormalizer();
     this.mapper = new ObjectMapper();
@@ -82,17 +66,8 @@ public final class ExplainOracle {
     JsonNode expectedJson) throws IOException {
     List<String> textCurrent = textNormalizer.normalize(plan.getPlanSteps());
     JsonNode jsonCurrent = serializeNormalized(plan.getPlanStepsAsAttributes());
-
     List<String> textExpected = new ArrayList<>(expectedText);
     JsonNode jsonExpected = expectedJson == null ? null : expectedJson.deepCopy();
-
-    for (ExplainChangeRule rule : rules) {
-      textExpected = rule.applyText(caseId, textExpected);
-      if (jsonExpected != null) {
-        jsonExpected = rule.applyJson(caseId, jsonExpected);
-      }
-    }
-
     if (!textExpected.equals(textCurrent)) {
       fail(textDiffMessage(caseId, textExpected, textCurrent));
     }
@@ -198,10 +173,5 @@ public final class ExplainOracle {
     }
     sb.append("  ").append(pointer.isEmpty() ? "/" : pointer).append(" expected=").append(expected)
       .append(" actual=").append(actual).append('\n');
-  }
-
-  /** Assemble an ExplainOracle with the given rule chain. */
-  public static ExplainOracle forRules(ExplainChangeRule... rules) {
-    return new ExplainOracle(Arrays.asList(rules));
   }
 }

@@ -26,7 +26,9 @@ import java.util.Properties;
 import org.apache.phoenix.util.PropertiesUtil;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 
+@Category(NeedsOwnMiniClusterTest.class)
 public class MixedCaseInnerJoinAliasesIT extends ParallelStatsDisabledIT {
   @BeforeClass
   public static void setUp() throws Exception {

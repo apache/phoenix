@@ -26,6 +26,7 @@ import static org.apache.phoenix.query.QueryServices.QUERY_SERVICES_NAME;
 import static org.apache.phoenix.thirdparty.com.google.common.base.Preconditions.checkArgument;
 import static org.apache.phoenix.thirdparty.com.google.common.base.Preconditions.checkNotNull;
 
+import io.opentelemetry.api.trace.Span;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -65,8 +66,6 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.client.Consistency;
-import org.apache.htrace.Sampler;
-import org.apache.htrace.TraceScope;
 import org.apache.phoenix.call.CallRunner;
 import org.apache.phoenix.coprocessorclient.MetaDataProtocol;
 import org.apache.phoenix.exception.FailoverSQLException;
@@ -89,6 +88,9 @@ import org.apache.phoenix.monitoring.TableMetricsManager;
 import org.apache.phoenix.monitoring.connectionqueryservice.ConnectionQueryServicesMetricsManager;
 import org.apache.phoenix.parse.PFunction;
 import org.apache.phoenix.parse.PSchema;
+import org.apache.phoenix.protobuf.descriptor.ProtoDescriptorRegistry;
+import org.apache.phoenix.protobuf.descriptor.ProtoDescriptorRegistryHolder;
+import org.apache.phoenix.protobuf.descriptor.SystemProtoDescriptorsJdbcLoader;
 import org.apache.phoenix.query.ConnectionQueryServices;
 import org.apache.phoenix.query.DelegateConnectionQueryServices;
 import org.apache.phoenix.query.MetaDataMutated;
@@ -120,7 +122,7 @@ import org.apache.phoenix.schema.types.PUnsignedDate;
 import org.apache.phoenix.schema.types.PUnsignedTime;
 import org.apache.phoenix.schema.types.PUnsignedTimestamp;
 import org.apache.phoenix.schema.types.PVarbinary;
-import org.apache.phoenix.trace.util.Tracing;
+import org.apache.phoenix.trace.PhoenixTracing;
 import org.apache.phoenix.transaction.PhoenixTransactionContext;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.DateUtil;
@@ -153,6 +155,7 @@ public class PhoenixConnection
   private String schema;
   private final ConnectionQueryServices services;
   private final Properties info;
+  private volatile ProtoDescriptorRegistry protoDescriptorRegistry;
   private final Map<PDataType<?>, Format> formatters = new HashMap<>();
   private final int mutateBatchSize;
   private final long mutateBatchSizeBytes;
@@ -168,10 +171,9 @@ public class PhoenixConnection
   private final String timePattern;
   private final String timestampPattern;
   private int statementExecutionCounter;
-  private TraceScope traceScope = null;
+  private Span traceSpan = null;
   private volatile boolean isClosed = false;
   private volatile boolean isClosing = false;
-  private Sampler<?> sampler;
   private boolean readOnly = false;
   private Consistency consistency = Consistency.STRONG;
   private Map<String, String> customTracingAnnotations = emptyMap();
@@ -187,6 +189,9 @@ public class PhoenixConnection
   private String sourceOfOperation;
   private volatile SQLException reasonForClose;
   private static final String[] CONNECTION_PROPERTIES;
+  private static final String[] PROTO_DESCRIPTOR_LOADER_EXCLUDED_PROPS =
+    { PhoenixRuntime.TENANT_ID_ATTRIB, PhoenixRuntime.CURRENT_SCN_ATTRIB,
+      PhoenixRuntime.BUILD_INDEX_AT_ATTRIB, PhoenixRuntime.CONSISTENCY_ATTRIB };
   private final int slowestScanMetricsCount;
   private final boolean isScanMetricsByRegionEnabled;
 
@@ -201,7 +206,8 @@ public class PhoenixConnection
   private ConnectionActivityLogger connectionActivityLogger = ConnectionActivityLogger.NO_OP_LOGGER;
 
   static {
-    Tracing.addTraceMetricsSource();
+    // OpenTelemetry tracing is initialized via the Java Agent at runtime.
+    // No explicit initialization needed here.
     CONNECTION_PROPERTIES = PhoenixRuntime.getConnectionProperties();
   }
 
@@ -218,7 +224,6 @@ public class PhoenixConnection
       connection.buildingIndex, true);
     this.isAutoCommit = connection.isAutoCommit;
     this.isAutoFlush = connection.isAutoFlush;
-    this.sampler = connection.sampler;
     this.statementExecutionCounter = connection.statementExecutionCounter;
   }
 
@@ -243,7 +248,6 @@ public class PhoenixConnection
       connection.buildingIndex, true);
     this.isAutoCommit = connection.isAutoCommit;
     this.isAutoFlush = connection.isAutoFlush;
-    this.sampler = connection.sampler;
     this.statementExecutionCounter = connection.statementExecutionCounter;
   }
 
@@ -373,7 +377,6 @@ public class PhoenixConnection
     this.services.addConnection(this);
 
     // setup tracing, if its enabled
-    this.sampler = Tracing.getConfiguredSampler(this);
     this.customTracingAnnotations = getImmutableCustomTracingAnnotations();
     this.scannerQueue = new LinkedBlockingQueue<>();
     this.tableResultIteratorFactory = new DefaultTableResultIteratorFactory();
@@ -475,14 +478,6 @@ public class PhoenixConnection
   @VisibleForTesting
   public int getChildConnectionsCount() {
     return childConnections.size();
-  }
-
-  public Sampler<?> getSampler() {
-    return this.sampler;
-  }
-
-  public void setSampler(Sampler<?> sampler) throws SQLException {
-    this.sampler = sampler;
   }
 
   public Map<String, String> getCustomTracingAnnotations() {
@@ -618,9 +613,10 @@ public class PhoenixConnection
 
   /**
    * Returns the PTable as of the timestamp provided. This method can be used to fetch tenant
-   * specific PTable through a global connection. A null timestamp would result in the client side
-   * metadata cache being used (ie. in case table metadata is already present it'll be returned). To
-   * get the latest metadata use {@link #getTable(String, String)}
+   * specific PTable through a global connection. A null timestamp uses the client side metadata
+   * cache when the connection can see the cached PTable. A global connection cannot see tenant
+   * PTables in the cache, so it always fetches a tenant PTable from the server. To get the latest
+   * metadata use {@link #getTable(String, String)}
    * @throws NullPointerException     if conn or fullTableName is null
    * @throws IllegalArgumentException if timestamp is negative
    */
@@ -640,7 +636,13 @@ public class PhoenixConnection
         throw new TableNotFoundException(fullTableName);
       }
     } catch (TableNotFoundException e) {
-      table = getTableNoCache(pTenantId, fullTableName, timestamp);
+      // timestamp is @Nullable Long; avoid a Long -> long auto-unboxing NPE when the caller
+      // asked for the latest table (null timestamp) and the cache missed.
+      if (timestamp == null) {
+        table = getTableNoCache(pTenantId, fullTableName);
+      } else {
+        table = getTableNoCache(pTenantId, fullTableName, timestamp);
+      }
     }
     return table;
   }
@@ -761,6 +763,45 @@ public class PhoenixConnection
     return services;
   }
 
+  /**
+   * Returns a view of the JVM-wide descriptor cache that loads misses through this connection's
+   * query services, without its tenant, SCN or consistency, since the latest descriptor decodes
+   * data written under any earlier one.
+   * <p>
+   * The cache is keyed by descriptor name only, not by cluster. This keeps it simple for HA, where
+   * replication peers are expected to hold the same descriptors. If clusters have different schemas
+   * for the same name, a JVM can read with a stale one after an HA failover, until the cache TTL
+   * expires.
+   */
+  public ProtoDescriptorRegistry getProtoDescriptorRegistry() {
+    ProtoDescriptorRegistry registry = protoDescriptorRegistry;
+    if (registry != null) {
+      return registry;
+    }
+    String loaderUrl = url;
+    Properties loaderProps = PropertiesUtil.deepCopy(info);
+    for (String prop : PROTO_DESCRIPTOR_LOADER_EXCLUDED_PROPS) {
+      loaderUrl = JDBCUtil.removeProperty(loaderUrl, prop);
+      loaderProps.remove(prop);
+    }
+    ConnectionQueryServices cqs = services;
+    String jdbcUrl = loaderUrl;
+    ProtoDescriptorRegistry.Loader loader = new SystemProtoDescriptorsJdbcLoader(() -> {
+      try {
+        return cqs.connect(jdbcUrl, loaderProps);
+      } catch (SQLException e) {
+        throw new RuntimeException(e);
+      }
+    });
+    registry = ProtoDescriptorRegistryHolder
+      .getOrInstall(() -> new ProtoDescriptorRegistry(cqs.getConfiguration(), name -> {
+        throw new IOException(
+          ProtoDescriptorRegistryHolder.ENDPOINT_NOT_REGISTERED + ", cannot load " + name);
+      })).withLoader(loader);
+    protoDescriptorRegistry = registry;
+    return registry;
+  }
+
   @Override
   public void clearWarnings() throws SQLException {
   }
@@ -831,8 +872,8 @@ public class PhoenixConnection
         if (childConnections != null) {
           SQLCloseables.closeAllQuietly(childConnections);
         }
-        if (traceScope != null) {
-          traceScope.close();
+        if (traceSpan != null) {
+          traceSpan.end();
         }
       } finally {
         services.removeConnection(this);
@@ -875,7 +916,7 @@ public class PhoenixConnection
         }
         return null;
       }
-    }, Tracing.withTracing(this, "committing mutations"));
+    }, PhoenixTracing.withTracing("phoenix.connection.commit"));
     statementExecutionCounter = 0;
   }
 
@@ -1156,7 +1197,7 @@ public class PhoenixConnection
         mutationState.rollback();
         return null;
       }
-    }, Tracing.withTracing(this, "rolling back"));
+    }, PhoenixTracing.withTracing("phoenix.connection.rollback"));
     statementExecutionCounter = 0;
   }
 
@@ -1362,12 +1403,12 @@ public class PhoenixConnection
     }
   }
 
-  public TraceScope getTraceScope() {
-    return traceScope;
+  public Span getTraceSpan() {
+    return traceSpan;
   }
 
-  public void setTraceScope(TraceScope traceScope) {
-    this.traceScope = traceScope;
+  public void setTraceSpan(Span traceSpan) {
+    this.traceSpan = traceSpan;
   }
 
   @Override

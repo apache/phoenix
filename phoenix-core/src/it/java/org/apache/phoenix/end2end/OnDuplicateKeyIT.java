@@ -17,6 +17,7 @@
  */
 package org.apache.phoenix.end2end;
 
+import static org.apache.phoenix.query.explain.ExplainPlanTestUtil.assertPlan;
 import static org.apache.phoenix.util.TestUtil.TEST_PROPERTIES;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -36,6 +37,7 @@ import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.client.Result;
@@ -48,7 +50,8 @@ import org.apache.phoenix.util.EncodedColumnsUtil;
 import org.apache.phoenix.util.EnvironmentEdgeManager;
 import org.apache.phoenix.util.PhoenixRuntime;
 import org.apache.phoenix.util.PropertiesUtil;
-import org.apache.phoenix.util.QueryUtil;
+import org.apache.phoenix.util.SchemaUtil;
+import org.junit.After;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.junit.runner.RunWith;
@@ -64,6 +67,18 @@ public class OnDuplicateKeyIT extends ParallelStatsDisabledIT {
 
   public OnDuplicateKeyIT(String indexDDL) {
     this.indexDDL = indexDDL;
+  }
+
+  // Each test case creates new tables. Drop them after each case, because hundreds of open
+  // regions in one class exhaust the heap of the test JVM. The test driver keeps the HBase
+  // table when Phoenix drops a table, so drop the HBase tables also.
+  // This class creates no schemas, so the cleanup does not drop schemas. Other classes in the
+  // same test JVM can leave catalog rows that name a schema with no schema row. A drop of such a
+  // schema fails.
+  @After
+  public void dropTables() throws Exception {
+    deletePriorTables(HConstants.LATEST_TIMESTAMP, getUrl());
+    disableAndDropNonSystemTables();
   }
 
   @Parameters
@@ -561,10 +576,13 @@ public class OnDuplicateKeyIT extends ParallelStatsDisabledIT {
     ResultSet rs;
     String selectSql = "SELECT * FROM " + tableName + " WHERE counter1 >= 0";
     if (isIndexCreated) {
-      rs = conn.createStatement().executeQuery("EXPLAIN " + selectSql);
-      String actualExplainPlan = QueryUtil.getExplainPlan(rs);
-      IndexToolIT.assertExplainPlan(this.indexDDL.contains("local"), actualExplainPlan, tableName,
-        tableName + "_IDX");
+      // Verify the query is served by a RANGE SCAN over the index table. For a local index the
+      // scanned name carries the data table in parentheses, e.g. IDX(DATA).
+      boolean localIndex = this.indexDDL.contains("local");
+      String index = SchemaUtil.normalizeIdentifier(tableName + "_IDX");
+      String expectedTable =
+        localIndex ? index + "(" + SchemaUtil.normalizeIdentifier(tableName) + ")" : index;
+      assertPlan(conn, selectSql).scanType("RANGE SCAN").tableContains(expectedTable);
     }
     rs = conn.createStatement().executeQuery(selectSql);
     assertTrue(rs.next());
@@ -980,6 +998,30 @@ public class OnDuplicateKeyIT extends ParallelStatsDisabledIT {
       Result result = resultScanner.next();
       return result.getColumnLatestCell(QueryConstants.DEFAULT_COLUMN_FAMILY_BYTES, cq)
         .getTimestamp();
+    }
+  }
+
+  @Test
+  public void testUpdateFromDescendingPrimaryKeyColumn() throws Exception {
+    Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
+    String tableName = generateUniqueName();
+    try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
+      conn.createStatement().execute("create table " + tableName + "(k integer not null,"
+        + " counter1 bigint, counter2 integer constraint pk primary key (k desc))");
+      createIndex(conn, tableName);
+      conn.createStatement().execute("UPSERT INTO " + tableName + " VALUES(5, 0, 3)");
+      conn.commit();
+      // The update reads a descending key column of another type than the target column.
+      conn.createStatement().execute(
+        "UPSERT INTO " + tableName + " VALUES(5, 0, 0) ON DUPLICATE KEY UPDATE counter1 = k");
+      conn.commit();
+      ResultSet rs = conn.createStatement()
+        .executeQuery("SELECT k, counter1, counter2 FROM " + tableName + " WHERE counter1 > -100");
+      assertTrue(rs.next());
+      assertEquals(5, rs.getInt(1));
+      assertEquals(5L, rs.getLong(2));
+      assertEquals(3, rs.getInt(3));
+      assertFalse(rs.next());
     }
   }
 }

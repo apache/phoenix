@@ -76,6 +76,13 @@ def findFileInPathWithoutRecursion(pattern, path):
 
     return ""
 
+def findFilesInPathWithoutRecursion(pattern, path):
+    if not os.path.exists(path):
+        return ""
+    files = [f for f in os.listdir(path) if os.path.isfile(os.path.join(path,f))]
+    files.sort()
+    return os.pathsep.join(os.path.join(path, name) for name in files if fnmatch.fnmatch(name, pattern))
+
 def which(command):
     for path in os.environ["PATH"].split(os.pathsep):
         if os.path.exists(os.path.join(path, command)):
@@ -90,7 +97,7 @@ def findClasspath(command_name):
     command = "%s%s" %(command_path, ' classpath')
     return tryDecode(subprocess.Popen(command, shell=True, stdout=subprocess.PIPE).stdout.read())
 
-def setPath():
+def setPath(): # pylint: disable=too-many-statements,too-many-branches
     PHOENIX_CLIENT_EMBEDDED_JAR_PATTERN = "phoenix-client-embedded-hbase-*[!s].jar"
     PHOENIX_CLIENT_LITE_JAR_PATTERN = "phoenix-client-lite-hbase-*[!s].jar"
     PHOENIX_TRACESERVER_JAR_PATTERN = "phoenix-tracing-webapp-*-runnable.jar"
@@ -103,6 +110,8 @@ def setPath():
     LOGGING_JAR_PATTERN4 = "jul-to-slf4j*.jar"
     LOGGING_JAR_PATTERN5 = "jcl-over-slf4j*.jar"
     SQLLINE_WITH_DEPS_PATTERN = "sqlline-*-jar-with-dependencies.jar"
+    OTEL_JAR_PATTERN = "opentelemetry-*.jar"
+    BSON_JAR_PATTERN = "bson-*.jar"
 
 
     OVERRIDE_SLF4J_BACKEND = "OVERRIDE_SLF4J_BACKEND_JAR_LOCATION"
@@ -132,7 +141,11 @@ def setPath():
     hbase_site_file = os.path.join(hbase_conf_dir, "hbase-site.xml")
     try:
         global zk_tls_args
-        root = ET.parse(hbase_site_file).getroot()
+        # hbase-site.xml is optional; without it there are no ZK TLS properties to apply
+        if os.path.isfile(hbase_site_file):
+            root = ET.parse(hbase_site_file).getroot()
+        else:
+            root = ET.Element("configuration")
         zk_hbase_prefix = "hbase.zookeeper.property."
         zkcfg = {
             prop.find("name").text[len(zk_hbase_prefix):]: prop.find("value").text
@@ -230,6 +243,14 @@ def setPath():
     slf4j_backend_jar = os.environ.get(OVERRIDE_SLF4J_BACKEND)
     if slf4j_backend_jar is None or slf4j_backend_jar == "":
         slf4j_backend_jar = findFileInPathWithoutRecursion(SLF4J_BACKEND_JAR_PATTERN, os.path.join(current_dir, "..","lib"))
+
+    # The client jars do not bundle the OpenTelemetry API, so add the copies from lib.
+    global otel_jars
+    otel_jars = findFilesInPathWithoutRecursion(OTEL_JAR_PATTERN, os.path.join(current_dir, "..", "lib"))
+
+    # Include the unbundled BSON library from lib on the client runtime classpath.
+    global bson_jar
+    bson_jar = findFileInPathWithoutRecursion(BSON_JAR_PATTERN, os.path.join(current_dir, "..", "lib"))
 
     global logging_jar
     logging_jar = os.environ.get(OVERRIDE_LOGGING)
@@ -351,6 +372,8 @@ if __name__ == "__main__":
     print("sqlline_with_deps_jar:", sqlline_with_deps_jar)
     print("slf4j_backend_jar:", slf4j_backend_jar)
     print("logging_jar:", logging_jar)
+    print("otel_jars:", otel_jars)
+    print("bson_jar:", bson_jar)
     print("java_home:", java_home)
     print("java:", java)
     print("jvm_module_flags:", jvm_module_flags)

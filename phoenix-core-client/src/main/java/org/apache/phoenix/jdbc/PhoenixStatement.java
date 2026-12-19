@@ -90,6 +90,7 @@ import org.apache.phoenix.compile.CreateTableCompiler;
 import org.apache.phoenix.compile.DeclareCursorCompiler;
 import org.apache.phoenix.compile.DeleteCompiler;
 import org.apache.phoenix.compile.DropSequenceCompiler;
+import org.apache.phoenix.compile.ExplainJsonRenderer;
 import org.apache.phoenix.compile.ExplainPlan;
 import org.apache.phoenix.compile.ExplainPlanAttributes;
 import org.apache.phoenix.compile.ExpressionProjector;
@@ -135,6 +136,7 @@ import org.apache.phoenix.parse.AddColumnStatement;
 import org.apache.phoenix.parse.AddJarsStatement;
 import org.apache.phoenix.parse.AliasedNode;
 import org.apache.phoenix.parse.AlterIndexStatement;
+import org.apache.phoenix.parse.AlterProtobufDescriptorStatement;
 import org.apache.phoenix.parse.AlterSessionStatement;
 import org.apache.phoenix.parse.BindableStatement;
 import org.apache.phoenix.parse.ChangePermsStatement;
@@ -144,6 +146,8 @@ import org.apache.phoenix.parse.ColumnName;
 import org.apache.phoenix.parse.CreateCDCStatement;
 import org.apache.phoenix.parse.CreateFunctionStatement;
 import org.apache.phoenix.parse.CreateIndexStatement;
+import org.apache.phoenix.parse.CreateProtobufBundleStatement;
+import org.apache.phoenix.parse.CreateProtobufDescriptorStatement;
 import org.apache.phoenix.parse.CreateSchemaStatement;
 import org.apache.phoenix.parse.CreateSequenceStatement;
 import org.apache.phoenix.parse.CreateTableStatement;
@@ -156,12 +160,13 @@ import org.apache.phoenix.parse.DropCDCStatement;
 import org.apache.phoenix.parse.DropColumnStatement;
 import org.apache.phoenix.parse.DropFunctionStatement;
 import org.apache.phoenix.parse.DropIndexStatement;
+import org.apache.phoenix.parse.DropProtobufDescriptorStatement;
 import org.apache.phoenix.parse.DropSchemaStatement;
 import org.apache.phoenix.parse.DropSequenceStatement;
 import org.apache.phoenix.parse.DropTableStatement;
 import org.apache.phoenix.parse.ExecuteUpgradeStatement;
+import org.apache.phoenix.parse.ExplainOptions;
 import org.apache.phoenix.parse.ExplainStatement;
-import org.apache.phoenix.parse.ExplainType;
 import org.apache.phoenix.parse.FetchStatement;
 import org.apache.phoenix.parse.FilterableStatement;
 import org.apache.phoenix.parse.HintNode;
@@ -225,7 +230,7 @@ import org.apache.phoenix.schema.types.IndexConsistency;
 import org.apache.phoenix.schema.types.PDataType;
 import org.apache.phoenix.schema.types.PLong;
 import org.apache.phoenix.schema.types.PVarchar;
-import org.apache.phoenix.trace.util.Tracing;
+import org.apache.phoenix.trace.PhoenixTracing;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.CDCUtil;
 import org.apache.phoenix.util.ClientUtil;
@@ -306,6 +311,10 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
   protected final Calendar localCalendar = Calendar.getInstance();
   private boolean validateLastDdlTimestamp;
   private long sqlQueryParsingTime = 0;
+  // Flipped on by ExecutableExplainStatement.compilePlan (and read by StatementContext) so that
+  // compile-time diagnostic recording only runs when we are actually producing an EXPLAIN.
+  // Normal queries pay no cost for these recording sites.
+  private boolean collectDiagnostics = false;
 
   public PhoenixStatement(PhoenixConnection connection) {
     this.connection = connection;
@@ -332,6 +341,18 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
 
   private long getSqlQueryParsingTime() {
     return this.sqlQueryParsingTime;
+  }
+
+  /**
+   * True when compile time diagnostic recording is enabled for this statement. Off by default.
+   * Normal queries pay no recording cost.
+   */
+  public boolean isCollectDiagnostics() {
+    return collectDiagnostics;
+  }
+
+  public void setCollectDiagnostics(boolean value) {
+    this.collectDiagnostics = value;
   }
 
   public PhoenixResultSet newResultSet(ResultIterator iterator, RowProjector projector,
@@ -391,8 +412,8 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
             // Send mutations to hbase, so they are visible to subsequent reads.
             // Use original plan for data table so that data and immutable indexes will be sent
             // TODO: for joins, we need to iterate through all tables, but we need the original
-            // table,
-            // not the projected table, so plan.getContext().getResolver().getTables() won't work.
+            // table, not the projected table, so plan.getContext().getResolver().getTables()
+            // won't work.
             if (plan.getContext().getScanRanges().isPointLookup()) {
               pointLookup = true;
             }
@@ -443,12 +464,10 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
             overallQuerymetrics.startQuery();
             overallQuerymetrics.setQueryParsingTimeMS(getSqlQueryParsingTime());
             rs = newResultSet(resultIterator, plan.getProjector(), plan.getContext());
-            // newResultset sets lastResultset
-            // ExecutableShowCreateTable/ExecutableShowTablesStatement/ExecutableShowSchemasStatement
-            // using a delegateStmt
+            // newResultset sets lastResultset ExecutableShowCreateTable /
+            // ExecutableShowTablesStatement / ExecutableShowSchemasStatement using a delegateStmt
             // to compile a queryPlan, the resultSet will set to the delegateStmt, so need set
-            // resultSet
-            // to the origin statement.
+            // resultSet to the origin statement.
             setLastResultSet(rs);
             setLastQueryPlan(plan);
             setLastUpdateCount(NO_UPDATE);
@@ -769,11 +788,9 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
                   ) {
                     TableMetricsManager.updateLatencyHistogramForMutations(tableName,
                       executeMutationTimeSpent, false);
-                    // We won't have size histograms for delete mutations when auto commit is set to
-                    // true and
-                    // if plan is of ServerSelectDeleteMutationPlan or
-                    // ServerUpsertSelectMutationPlan
-                    // since the update happens on server.
+                    // We won't have size histograms for delete mutations when auto commit is set
+                    // to true and if plan is of ServerSelectDeleteMutationPlan or
+                    // ServerUpsertSelectMutationPlan since the update happens on server.
                   } else {
                     state.addExecuteMutationTime(executeMutationTimeSpent, tableName);
                   }
@@ -782,7 +799,8 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
 
             }
           }
-        }, PhoenixContextExecutor.inContext(), Tracing.withTracing(connection, this.toString()));
+        }, PhoenixContextExecutor.inContext(),
+          PhoenixTracing.withTracing("phoenix.statement.execute"));
     } catch (Exception e) {
       if (queryLogger.isAuditLoggingEnabled()) {
         queryLogger.log(QueryLogInfo.TABLE_NAME_I, getTargetForAudit(stmt));
@@ -865,12 +883,16 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
       if (!getUdfParseNodes().isEmpty()) {
         phoenixStatement.throwIfUnallowedUserDefinedFunctions(getUdfParseNodes());
       }
-
-      RewriteResult rewriteResult = ParseNodeUtil.rewrite(this, phoenixStatement.getConnection());
+      // Pre-build the top-level StatementContext so the early SubselectRewriter/SubqueryRewriter
+      // pass can record top of plan rewrite breadcrumbs onto it. The same accumulator is then
+      // adopted by the compilation context via QueryCompiler.withRewriteContext.
+      StatementContext rewriteContext = StatementContext.forRewrite(phoenixStatement);
+      RewriteResult rewriteResult = ParseNodeUtil.rewrite(this, rewriteContext);
       QueryPlan queryPlan = new QueryCompiler(phoenixStatement,
         rewriteResult.getRewrittenSelectStatement(), rewriteResult.getColumnResolver(),
         Collections.<PDatum> emptyList(), phoenixStatement.getConnection().getIteratorFactory(),
-        new SequenceManager(phoenixStatement), true, false, null).compile();
+        new SequenceManager(phoenixStatement), true, false, null).withRewriteContext(rewriteContext)
+          .compile();
       queryPlan.getContext().getSequenceManager().validateSequences(seqAction);
       return queryPlan;
     }
@@ -887,6 +909,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
       return true;
     }
 
+    @SuppressWarnings("rawtypes")
     @Override
     public PDataType getDataType() {
       return PVarchar.INSTANCE;
@@ -954,8 +977,8 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
   private static class ExecutableExplainStatement extends ExplainStatement
     implements CompilableStatement {
 
-    ExecutableExplainStatement(BindableStatement statement, ExplainType explainType) {
-      super(statement, explainType);
+    ExecutableExplainStatement(BindableStatement statement, ExplainOptions options) {
+      super(statement, options);
     }
 
     @Override
@@ -972,63 +995,93 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
     @Override
     public QueryPlan compilePlan(PhoenixStatement stmt, Sequence.ValueOp seqAction)
       throws SQLException {
-      CompilableStatement compilableStmt = getStatement();
-      StatementPlan compilePlan =
-        compilableStmt.compilePlan(stmt, Sequence.ValueOp.VALIDATE_SEQUENCE);
-      // if client is validating timestamps, ensure its metadata cache is up to date.
-      if (ValidateLastDDLTimestampUtil.getValidateLastDdlTimestampEnabled(stmt.getConnection())) {
-        Set<TableRef> tableRefs = compilePlan.getSourceRefs();
-        for (TableRef tableRef : tableRefs) {
-          new MetaDataClient(stmt.getConnection()).updateCache(stmt.getConnection().getTenantId(),
-            tableRef.getTable().getSchemaName().getString(),
-            tableRef.getTable().getTableName().getString(), true);
+      // Enable diagnostic recording only around the inner compile/optimize so that
+      // EXPLAIN sees full origin tags, optimizer decisions, and rejected-index reasons.
+      // try/finally scopes the flag to this compile so nested compiles (e.g. a partial-index
+      // predicate check) do not leak the flag beyond the EXPLAIN.
+      final boolean prevCollectDiagnostics = stmt.isCollectDiagnostics();
+      stmt.setCollectDiagnostics(true);
+      final StatementPlan plan;
+      try {
+        CompilableStatement compilableStmt = getStatement();
+        StatementPlan compilePlan =
+          compilableStmt.compilePlan(stmt, Sequence.ValueOp.VALIDATE_SEQUENCE);
+        // if client is validating timestamps, ensure its metadata cache is up to date.
+        if (ValidateLastDDLTimestampUtil.getValidateLastDdlTimestampEnabled(stmt.getConnection())) {
+          Set<TableRef> tableRefs = compilePlan.getSourceRefs();
+          for (TableRef tableRef : tableRefs) {
+            new MetaDataClient(stmt.getConnection()).updateCache(stmt.getConnection().getTenantId(),
+              tableRef.getTable().getSchemaName().getString(),
+              tableRef.getTable().getTableName().getString(), true);
+          }
+          compilePlan = compilableStmt.compilePlan(stmt, Sequence.ValueOp.VALIDATE_SEQUENCE);
         }
-        compilePlan = compilableStmt.compilePlan(stmt, Sequence.ValueOp.VALIDATE_SEQUENCE);
+        // For a QueryPlan we need to get its optimized plan. For a MutationPlan its enclosed
+        // QueryPlan has already been optimized during compilation.
+        if (compilePlan instanceof QueryPlan) {
+          QueryPlan dataPlan = (QueryPlan) compilePlan;
+          compilePlan =
+            stmt.getConnection().getQueryServices().getOptimizer().optimize(stmt, dataPlan);
+        }
+        plan = compilePlan;
+      } finally {
+        stmt.setCollectDiagnostics(prevCollectDiagnostics);
       }
-      // For a QueryPlan, we need to get its optimized plan; for a MutationPlan, its enclosed
-      // QueryPlan
-      // has already been optimized during compilation.
-      if (compilePlan instanceof QueryPlan) {
-        QueryPlan dataPlan = (QueryPlan) compilePlan;
-        compilePlan =
-          stmt.getConnection().getQueryServices().getOptimizer().optimize(stmt, dataPlan);
+      // Propagate the parsed EXPLAIN options onto the resolved plan's context so the renderer has
+      // access to the requested options.
+      if (plan.getContext() != null) {
+        plan.getContext().setExplainOptions(getOptions());
       }
-      final StatementPlan plan = compilePlan;
-      List<String> planSteps = plan.getExplainPlan().getPlanSteps();
-      ExplainType explainType = getExplainType();
-      if (explainType == ExplainType.DEFAULT) {
-        List<String> updatedExplainPlanSteps = new ArrayList<>(planSteps);
-        updatedExplainPlanSteps.removeIf(
-          planStep -> planStep != null && planStep.contains(ExplainTable.REGION_LOCATIONS));
-        planSteps = Collections.unmodifiableList(updatedExplainPlanSteps);
+      ExplainPlan explainPlan = plan.getExplainPlan();
+      List<String> planSteps;
+      if (getOptions().getFormat() == ExplainOptions.Format.JSON) {
+        // FORMAT JSON returns a single row whose cell carries the serialized attributes tree. The
+        // top-of-plan disclosure block is already inside the attributes, so renderTopOfPlanText is
+        // not invoked here.
+        planSteps = Collections
+          .singletonList(ExplainJsonRenderer.render(explainPlan.getPlanStepsAsAttributes()));
+      } else {
+        // Prepend the top-of-plan disclosure blocks. This is the only place the disclosure text is
+        // emitted.
+        planSteps = new ArrayList<>(explainPlan.getPlanSteps());
+        ExplainTable.renderTopOfPlanText(planSteps, explainPlan.getPlanStepsAsAttributes());
+        planSteps = Collections.unmodifiableList(planSteps);
       }
       List<Tuple> tuples = Lists.newArrayListWithExpectedSize(planSteps.size());
       Long estimatedBytesToScan = plan.getEstimatedBytesToScan();
       Long estimatedRowsToScan = plan.getEstimatedRowsToScan();
       Long estimateInfoTimestamp = plan.getEstimateInfoTimestamp();
+      // The three estimate columns are plan totals, not per-step values. Emit them only on the
+      // top-of-plan. Subsequent rows carry just the plan step column.
+      boolean firstRow = true;
       for (String planStep : planSteps) {
         byte[] row = PVarchar.INSTANCE.toBytes(planStep);
-        List<Cell> cells = Lists.newArrayListWithCapacity(3);
+        // The top-of-plan row carries the plan step plus up to three estimate cells. Every other
+        // row carries only the plan step.
+        List<Cell> cells = Lists.newArrayListWithCapacity(firstRow ? 4 : 1);
         cells.add(PhoenixKeyValueUtil.newKeyValue(row, EXPLAIN_PLAN_FAMILY, EXPLAIN_PLAN_COLUMN,
           MetaDataProtocol.MIN_TABLE_TIMESTAMP, ByteUtil.EMPTY_BYTE_ARRAY));
-        if (estimatedBytesToScan != null) {
-          cells.add(
-            PhoenixKeyValueUtil.newKeyValue(row, EXPLAIN_PLAN_FAMILY, EXPLAIN_PLAN_BYTES_ESTIMATE,
-              MetaDataProtocol.MIN_TABLE_TIMESTAMP, PLong.INSTANCE.toBytes(estimatedBytesToScan)));
-        }
-        if (estimatedRowsToScan != null) {
-          cells.add(
-            PhoenixKeyValueUtil.newKeyValue(row, EXPLAIN_PLAN_FAMILY, EXPLAIN_PLAN_ROWS_ESTIMATE,
-              MetaDataProtocol.MIN_TABLE_TIMESTAMP, PLong.INSTANCE.toBytes(estimatedRowsToScan)));
-        }
-        if (estimateInfoTimestamp != null) {
-          cells.add(
-            PhoenixKeyValueUtil.newKeyValue(row, EXPLAIN_PLAN_FAMILY, EXPLAIN_PLAN_ESTIMATE_INFO_TS,
-              MetaDataProtocol.MIN_TABLE_TIMESTAMP, PLong.INSTANCE.toBytes(estimateInfoTimestamp)));
+        if (firstRow) {
+          if (estimatedBytesToScan != null) {
+            cells.add(PhoenixKeyValueUtil.newKeyValue(row, EXPLAIN_PLAN_FAMILY,
+              EXPLAIN_PLAN_BYTES_ESTIMATE, MetaDataProtocol.MIN_TABLE_TIMESTAMP,
+              PLong.INSTANCE.toBytes(estimatedBytesToScan)));
+          }
+          if (estimatedRowsToScan != null) {
+            cells.add(
+              PhoenixKeyValueUtil.newKeyValue(row, EXPLAIN_PLAN_FAMILY, EXPLAIN_PLAN_ROWS_ESTIMATE,
+                MetaDataProtocol.MIN_TABLE_TIMESTAMP, PLong.INSTANCE.toBytes(estimatedRowsToScan)));
+          }
+          if (estimateInfoTimestamp != null) {
+            cells.add(PhoenixKeyValueUtil.newKeyValue(row, EXPLAIN_PLAN_FAMILY,
+              EXPLAIN_PLAN_ESTIMATE_INFO_TS, MetaDataProtocol.MIN_TABLE_TIMESTAMP,
+              PLong.INSTANCE.toBytes(estimateInfoTimestamp)));
+          }
         }
         Collections.sort(cells, CellComparator.getInstance());
         Tuple tuple = new MultiKeyValueTuple(cells);
         tuples.add(tuple);
+        firstRow = false;
       }
       final Long estimatedBytes = estimatedBytesToScan;
       final Long estimatedRows = estimatedRowsToScan;
@@ -1263,7 +1316,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
       return new BaseMutationPlan(context, this.getOperation()) {
         @Override
         public ExplainPlan getExplainPlan() throws SQLException {
-          return new ExplainPlan(Collections.singletonList("Truncate Table"));
+          return new ExplainPlan(Collections.singletonList("TRUNCATE TABLE"));
         }
 
         @Override
@@ -1299,14 +1352,16 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
     implements CompilableStatement {
     public ExecutableCreateCDCStatement(NamedNode cdcObjName, TableName dataTable,
       Set<PTable.CDCChangeScope> includeScopes, ListMultimap<String, Pair<String, Object>> props,
-      boolean ifNotExists, int bindCount) {
-      super(cdcObjName, dataTable, includeScopes, props, ifNotExists, bindCount);
+      List<ParseNode> splits, boolean ifNotExists, int bindCount) {
+      super(cdcObjName, dataTable, includeScopes, props, splits, ifNotExists, bindCount);
     }
 
+    @SuppressWarnings("unchecked")
     @Override
     public MutationPlan compilePlan(PhoenixStatement stmt, Sequence.ValueOp seqAction)
       throws SQLException {
       final StatementContext context = new StatementContext(stmt);
+      final byte[][] splits = CreateTableCompiler.compileSplits(context, getSplitNodes());
       return new BaseMutationPlan(context, this.getOperation()) {
 
         @Override
@@ -1317,7 +1372,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
         @Override
         public MutationState execute() throws SQLException {
           MetaDataClient client = new MetaDataClient(getContext().getConnection());
-          return client.createCDC(ExecutableCreateCDCStatement.this);
+          return client.createCDC(ExecutableCreateCDCStatement.this, splits);
         }
       };
     }
@@ -1464,6 +1519,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
       super(cursor, select);
     }
 
+    @SuppressWarnings("unchecked")
     @Override
     public MutationPlan compilePlan(PhoenixStatement stmt, Sequence.ValueOp seqAction)
       throws SQLException {
@@ -1481,6 +1537,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
       super(cursor);
     }
 
+    @SuppressWarnings("unchecked")
     @Override
     public MutationPlan compilePlan(PhoenixStatement stmt, Sequence.ValueOp seqAction)
       throws SQLException {
@@ -1495,6 +1552,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
       super(cursor);
     }
 
+    @SuppressWarnings("unchecked")
     @Override
     public MutationPlan compilePlan(PhoenixStatement stmt, Sequence.ValueOp seqAction)
       throws SQLException {
@@ -1509,6 +1567,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
       super(cursor, isNext, fetchLimit);
     }
 
+    @SuppressWarnings("unchecked")
     @Override
     public QueryPlan compilePlan(PhoenixStatement stmt, Sequence.ValueOp seqAction)
       throws SQLException {
@@ -1604,6 +1663,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
       super(schema, pattern);
     }
 
+    @SuppressWarnings("unchecked")
     @Override
     public QueryPlan compilePlan(final PhoenixStatement stmt, Sequence.ValueOp seqAction)
       throws SQLException {
@@ -1621,6 +1681,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
       super(pattern);
     }
 
+    @SuppressWarnings("unchecked")
     @Override
     public QueryPlan compilePlan(final PhoenixStatement stmt, Sequence.ValueOp seqAction)
       throws SQLException {
@@ -1637,6 +1698,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
       super(tableName);
     }
 
+    @SuppressWarnings("unchecked")
     @Override
     public QueryPlan compilePlan(final PhoenixStatement stmt, Sequence.ValueOp seqAction)
       throws SQLException {
@@ -1735,6 +1797,92 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
     }
   }
 
+  private interface ProtobufDdlAction {
+    MutationState run(MetaDataClient client) throws SQLException;
+  }
+
+  private static MutationPlan protobufDdlPlan(PhoenixStatement stmt, Operation operation,
+    String explain, ProtobufDdlAction action) {
+    return new BaseMutationPlan(new StatementContext(stmt), operation) {
+      @Override
+      public ExplainPlan getExplainPlan() {
+        return new ExplainPlan(Collections.singletonList(explain));
+      }
+
+      @Override
+      public MutationState execute() throws SQLException {
+        return action.run(new MetaDataClient(getContext().getConnection()));
+      }
+    };
+  }
+
+  private static class ExecutableCreateProtobufDescriptorStatement
+    extends CreateProtobufDescriptorStatement implements CompilableStatement {
+
+    ExecutableCreateProtobufDescriptorStatement(String protoMessageName, boolean ifNotExists,
+      String sourceUrl) {
+      super(protoMessageName, ifNotExists, sourceUrl);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Override
+    public MutationPlan compilePlan(final PhoenixStatement stmt, Sequence.ValueOp seqAction)
+      throws SQLException {
+      return protobufDdlPlan(stmt, getOperation(), "CREATE PROTOBUF DESCRIPTOR",
+        client -> client.createProtobufDescriptor(this));
+    }
+  }
+
+  private static class ExecutableAlterProtobufDescriptorStatement
+    extends AlterProtobufDescriptorStatement implements CompilableStatement {
+
+    ExecutableAlterProtobufDescriptorStatement(String protoMessageName, boolean ifExists,
+      String sourceUrl) {
+      super(protoMessageName, ifExists, sourceUrl);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Override
+    public MutationPlan compilePlan(final PhoenixStatement stmt, Sequence.ValueOp seqAction)
+      throws SQLException {
+      return protobufDdlPlan(stmt, getOperation(), "ALTER PROTOBUF DESCRIPTOR",
+        client -> client.alterProtobufDescriptor(this));
+    }
+  }
+
+  private static class ExecutableDropProtobufDescriptorStatement
+    extends DropProtobufDescriptorStatement implements CompilableStatement {
+
+    ExecutableDropProtobufDescriptorStatement(String protoMessageName, boolean ifExists) {
+      super(protoMessageName, ifExists);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Override
+    public MutationPlan compilePlan(final PhoenixStatement stmt, Sequence.ValueOp seqAction)
+      throws SQLException {
+      return protobufDdlPlan(stmt, getOperation(), "DROP PROTOBUF DESCRIPTOR",
+        client -> client.dropProtobufDescriptor(this));
+    }
+  }
+
+  private static class ExecutableCreateProtobufBundleStatement extends CreateProtobufBundleStatement
+    implements CompilableStatement {
+
+    ExecutableCreateProtobufBundleStatement(List<String> protoMessageNames, boolean ifNotExists,
+      String sourceUrl) {
+      super(protoMessageNames, ifNotExists, sourceUrl);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Override
+    public MutationPlan compilePlan(final PhoenixStatement stmt, Sequence.ValueOp seqAction)
+      throws SQLException {
+      return protobufDdlPlan(stmt, getOperation(), "CREATE PROTOBUF BUNDLE",
+        client -> client.createProtobufBundle(this));
+    }
+  }
+
   private static class ExecutableDropSchemaStatement extends DropSchemaStatement
     implements CompilableStatement {
 
@@ -1801,6 +1949,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
         isGrantStatement);
     }
 
+    @SuppressWarnings("unchecked")
     @Override
     public MutationPlan compilePlan(PhoenixStatement stmt, Sequence.ValueOp seqAction)
       throws SQLException {
@@ -2234,9 +2383,9 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
     @Override
     public CreateCDCStatement createCDC(NamedNode cdcObj, TableName dataTable,
       Set<PTable.CDCChangeScope> includeScopes, ListMultimap<String, Pair<String, Object>> props,
-      boolean ifNotExists, int bindCount) {
-      return new ExecutableCreateCDCStatement(cdcObj, dataTable, includeScopes, props, ifNotExists,
-        bindCount);
+      List<ParseNode> splits, boolean ifNotExists, int bindCount) {
+      return new ExecutableCreateCDCStatement(cdcObj, dataTable, includeScopes, props, splits,
+        ifNotExists, bindCount);
     }
 
     @Override
@@ -2316,6 +2465,31 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
     }
 
     @Override
+    public CreateProtobufDescriptorStatement createProtobufDescriptor(String protoMessageName,
+      boolean ifNotExists, String sourceUrl) {
+      return new ExecutableCreateProtobufDescriptorStatement(protoMessageName, ifNotExists,
+        sourceUrl);
+    }
+
+    @Override
+    public AlterProtobufDescriptorStatement alterProtobufDescriptor(String protoMessageName,
+      boolean ifExists, String sourceUrl) {
+      return new ExecutableAlterProtobufDescriptorStatement(protoMessageName, ifExists, sourceUrl);
+    }
+
+    @Override
+    public DropProtobufDescriptorStatement dropProtobufDescriptor(String protoMessageName,
+      boolean ifExists) {
+      return new ExecutableDropProtobufDescriptorStatement(protoMessageName, ifExists);
+    }
+
+    @Override
+    public CreateProtobufBundleStatement createProtobufBundle(List<String> protoMessageNames,
+      boolean ifNotExists, String sourceUrl) {
+      return new ExecutableCreateProtobufBundleStatement(protoMessageNames, ifNotExists, sourceUrl);
+    }
+
+    @Override
     public DropSchemaStatement dropSchema(String schemaName, boolean ifExists, boolean cascade) {
       return new ExecutableDropSchemaStatement(schemaName, ifExists, cascade);
     }
@@ -2368,8 +2542,8 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
     }
 
     @Override
-    public ExplainStatement explain(BindableStatement statement, ExplainType explainType) {
-      return new ExecutableExplainStatement(statement, explainType);
+    public ExplainStatement explain(BindableStatement statement, ExplainOptions options) {
+      return new ExecutableExplainStatement(statement, options);
     }
 
     @Override
@@ -2428,6 +2602,7 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
     }
   }
 
+  @SuppressWarnings("rawtypes")
   public Format getFormatter(PDataType type) {
     return connection.getFormatter(type);
   }
@@ -3000,10 +3175,6 @@ public class PhoenixStatement implements PhoenixMonitoredStatement, SQLCloseable
 
   private void setLastUpdateCount(int lastUpdateCount) {
     this.lastUpdateCount = lastUpdateCount;
-  }
-
-  private String getLastUpdateTable() {
-    return lastUpdateTable;
   }
 
   private void setLastUpdateTable(String lastUpdateTable) {

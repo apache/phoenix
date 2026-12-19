@@ -91,8 +91,10 @@ public abstract class PDataType<T> implements DataType<T>, Comparable<PDataType<
   }
 
   public boolean isBytesComparableWith(PDataType otherType) {
-    return equalsAny(this, otherType, PVarbinary.INSTANCE, PBinary.INSTANCE,
-      PVarbinaryEncoded.INSTANCE);
+    if (this == PVarbinaryEncoded.INSTANCE || otherType == PVarbinaryEncoded.INSTANCE) {
+      return this.equals(otherType);
+    }
+    return equalsAny(this, otherType, PVarbinary.INSTANCE, PBinary.INSTANCE);
   }
 
   /** Returns true if {@link PDataType} can be declared as primary key otherwise false. */
@@ -565,6 +567,7 @@ public abstract class PDataType<T> implements DataType<T>, Comparable<PDataType<
   public static final int JSON_TYPE = 5000;
   public static final int BSON_TYPE = 7000;
   public static final int VARBINARY_ENCODED_TYPE = 9000;
+  public static final int PROTOBUF_TYPE = 9500;
   public static final String ARRAY_TYPE_SUFFIX = "ARRAY";
 
   protected static final ThreadLocal<Random> RANDOM = new ThreadLocal<Random>() {

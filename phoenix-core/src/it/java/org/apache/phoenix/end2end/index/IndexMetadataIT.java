@@ -41,6 +41,7 @@ import java.util.Properties;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.hadoop.hbase.util.Bytes;
+import org.apache.phoenix.end2end.IndexRebuildTaskIT;
 import org.apache.phoenix.end2end.ParallelStatsDisabledIT;
 import org.apache.phoenix.end2end.ParallelStatsDisabledTest;
 import org.apache.phoenix.exception.SQLExceptionCode;
@@ -767,7 +768,15 @@ public class IndexMetadataIT extends ParallelStatsDisabledIT {
       assertEquals(testTable, rs.getString(TABLE_NAME));
       assertFalse(rs.next());
 
+      // The scheduled self-healing task is off by default in tests. The test runs the task once
+      // to start the rebuild job.
+      TestUtil.runSelfHealingTaskOnce();
+
       TestUtil.waitForIndexState(conn, indexName, PIndexState.ACTIVE);
+      // The rebuild job sets the index ACTIVE before it marks the task COMPLETED.
+      // Wait for the task status too, so that the check below does not race the job.
+      IndexRebuildTaskIT.waitForTaskState(conn, PTable.TaskType.INDEX_REBUILD, testTable,
+        PTable.TaskStatus.COMPLETED);
 
       // Check task status
       String query = "SELECT * " + " FROM " + PhoenixDatabaseMetaData.SYSTEM_TASK_NAME + " WHERE "

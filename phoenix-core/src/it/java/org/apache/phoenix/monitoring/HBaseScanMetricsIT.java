@@ -17,6 +17,8 @@
  */
 package org.apache.phoenix.monitoring;
 
+import static org.apache.phoenix.query.explain.ExplainPlanTestUtil.assertPlan;
+
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -33,11 +35,8 @@ import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.regionserver.CompactSplit;
 import org.apache.hadoop.hbase.regionserver.HRegion;
 import org.apache.hadoop.hbase.util.VersionInfo;
-import org.apache.phoenix.compile.ExplainPlan;
-import org.apache.phoenix.compile.ExplainPlanAttributes;
 import org.apache.phoenix.end2end.NeedsOwnMiniClusterTest;
 import org.apache.phoenix.hbase.index.IndexRegionObserver;
-import org.apache.phoenix.jdbc.PhoenixStatement;
 import org.apache.phoenix.query.BaseTest;
 import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.util.PhoenixRuntime;
@@ -285,11 +284,7 @@ public class HBaseScanMetricsIT extends BaseTest {
       stmt.execute("UPSERT INTO " + tableName + " (k1, k2, v1, v2) VALUES (3, 'c', 'c1', 'c2')");
       conn.commit();
       String sql = "SELECT k1, k2, v1, v2 FROM " + tableName + " WHERE v1 = 'b1'";
-      ExplainPlan explainPlan =
-        stmt.unwrap(PhoenixStatement.class).optimizeQuery(sql).getExplainPlan();
-      ExplainPlanAttributes planAttributes = explainPlan.getPlanStepsAsAttributes();
-      String tableNameFromExplainPlan = planAttributes.getTableName();
-      Assert.assertEquals(indexName, tableNameFromExplainPlan);
+      assertPlan(conn, sql).table(indexName);
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(indexName, getQueryReadMetrics(rs));
       TestUtil.flush(utility, TableName.valueOf(tableName));
@@ -316,11 +311,7 @@ public class HBaseScanMetricsIT extends BaseTest {
       stmt.execute("UPSERT INTO " + tableName + " (k1, k2, v1, v2) VALUES (3, 'c', 'c1', 'c2')");
       conn.commit();
       String sql = "SELECT k1, k2, v1, v2 FROM " + tableName + " WHERE v1 = 'b1'";
-      ExplainPlan explainPlan =
-        stmt.unwrap(PhoenixStatement.class).optimizeQuery(sql).getExplainPlan();
-      ExplainPlanAttributes planAttributes = explainPlan.getPlanStepsAsAttributes();
-      String tableNameFromExplainPlan = planAttributes.getTableName();
-      Assert.assertEquals(indexName, tableNameFromExplainPlan);
+      assertPlan(conn, sql).table(indexName);
       ResultSet rs = stmt.executeQuery(sql);
       assertOnReadsFromMemstore(indexName, getQueryReadMetrics(rs));
       TestUtil.flush(utility, TableName.valueOf(tableName));
@@ -492,8 +483,11 @@ public class HBaseScanMetricsIT extends BaseTest {
       Assert.assertEquals(0,
         (long) readMetrics.get(tableName).get(MetricType.BYTES_READ_FROM_BLOCKCACHE));
     }
-    Assert.assertTrue(readMetrics.get(tableName).get(MetricType.RPC_SCAN_PROCESSING_TIME) > 0);
-    Assert.assertTrue(readMetrics.get(tableName).get(MetricType.FS_READ_TIME) > 0);
+    // HBase measures these times in whole milliseconds, so a fast read can record zero. These
+    // checks make sure that the metrics are present. The block read count and the bytes read
+    // from the file system show that the reads occurred.
+    Assert.assertTrue(readMetrics.get(tableName).get(MetricType.RPC_SCAN_PROCESSING_TIME) >= 0);
+    Assert.assertTrue(readMetrics.get(tableName).get(MetricType.FS_READ_TIME) >= 0);
   }
 
   private void assertOnReadsFromBlockcache(String tableName,

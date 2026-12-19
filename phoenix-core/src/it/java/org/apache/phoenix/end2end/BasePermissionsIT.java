@@ -17,6 +17,7 @@
  */
 package org.apache.phoenix.end2end;
 
+import static org.apache.phoenix.query.explain.ExplainPlanTestUtil.assertPlan;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -28,6 +29,7 @@ import com.google.protobuf.RpcCallback;
 import com.google.protobuf.RpcController;
 import java.io.IOException;
 import java.lang.reflect.UndeclaredThrowableException;
+import java.net.URL;
 import java.security.PrivilegedExceptionAction;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -85,7 +87,6 @@ import org.junit.runners.MethodSorters;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.phoenix.thirdparty.com.google.common.base.Joiner;
 import org.apache.phoenix.thirdparty.com.google.common.base.Throwables;
 import org.apache.phoenix.thirdparty.com.google.common.collect.Lists;
 import org.apache.phoenix.thirdparty.com.google.common.collect.Maps;
@@ -754,12 +755,13 @@ public abstract class BasePermissionsIT extends BaseTest {
           ResultSet rs = stmt.executeQuery(readTableSQL);
           assertNotNull(rs);
           int i = 0;
-          String explainPlan = Joiner.on(" ")
-            .join(((PhoenixStatement) stmt).getQueryPlan().getExplainPlan().getPlanSteps());
+          String scannedTable = ((PhoenixStatement) stmt).getQueryPlan().getExplainPlan()
+            .getPlanStepsAsAttributes().getTableName();
           rs = stmt.executeQuery(readTableSQL);
           if (tenantId != null) {
             rs.next();
-            assertFalse(explainPlan.contains("_IDX_"));
+            assertFalse("expected scanned table <" + scannedTable + "> to not be a view index",
+              scannedTable != null && scannedTable.contains("_IDX_"));
             assertEquals(((PhoenixConnection) conn).getTenantId().toString(), tenantId);
             // For tenant ID "o3", the value in table will be 3
             assertEquals(Character.toString(tenantId.charAt(1)), rs.getString(1));
@@ -796,9 +798,7 @@ public abstract class BasePermissionsIT extends BaseTest {
           ResultSet rs = stmt.executeQuery(readTableSQL);
           assertNotNull(rs);
           int i = 0;
-          String explainPlan = Joiner.on(" ")
-            .join(((PhoenixStatement) stmt).getQueryPlan().getExplainPlan().getPlanSteps());
-          assertTrue(explainPlan.contains("_IDX_"));
+          assertPlan(((PhoenixStatement) stmt).getQueryPlan()).tableContains("_IDX_");
           rs = stmt.executeQuery(readTableSQL);
           if (tenantId != null) {
             rs.next();
@@ -1215,12 +1215,14 @@ public abstract class BasePermissionsIT extends BaseTest {
   public void testReadPermsOnTableIndexAndView() throws Exception {
     grantSystemTableAccess(superUser1, regularUser1, regularUser2, unprivilegedUser);
 
-    // Create new schema and grant CREATE permissions to a user
+    // Create new schema and grant READ, WRITE and CREATE permissions to a user.
+    // The owner grant on a new table reaches the region servers asynchronously.
+    // The schema grant lets the creator use the new table before the owner grant arrives.
     if (isNamespaceMapped) {
       verifyAllowed(createSchema(schemaName), superUser1);
-      verifyAllowed(grantPermissions("C", regularUser1, schemaName, true), superUser1);
+      verifyAllowed(grantPermissions("RWC", regularUser1, schemaName, true), superUser1);
     } else {
-      verifyAllowed(grantPermissions("C", regularUser1,
+      verifyAllowed(grantPermissions("RWC", regularUser1,
         surroundWithDoubleQuotes(SchemaUtil.SCHEMA_FOR_DEFAULT_NAMESPACE), true), superUser1);
     }
 
@@ -1286,12 +1288,14 @@ public abstract class BasePermissionsIT extends BaseTest {
     schemaName = "\"" + schemaName.toLowerCase() + "\"";
     fullTableName = schemaName + "." + tableName;
 
-    // Create new schema and grant CREATE permissions to a user
+    // Create new schema and grant READ, WRITE and CREATE permissions to a user.
+    // The owner grant on a new table reaches the region servers asynchronously.
+    // The schema grant lets the creator use the new table before the owner grant arrives.
     if (isNamespaceMapped) {
       verifyAllowed(createSchema(schemaName), superUser1);
-      verifyAllowed(grantPermissions("C", regularUser1, schemaName, true), superUser1);
+      verifyAllowed(grantPermissions("RWC", regularUser1, schemaName, true), superUser1);
     } else {
-      verifyAllowed(grantPermissions("C", regularUser1,
+      verifyAllowed(grantPermissions("RWC", regularUser1,
         surroundWithDoubleQuotes(SchemaUtil.SCHEMA_FOR_DEFAULT_NAMESPACE), true), superUser1);
     }
 
@@ -1705,6 +1709,106 @@ public abstract class BasePermissionsIT extends BaseTest {
     verifyAllowed(readTable(phoenixTableName), unprivilegedUser);
   }
 
+  private static final String PROTO_DESC_BUNDLE_RESOURCE =
+    "/protobuf/acmewidgets/acmewidgets_v1.desc";
+  private static final String PROTO_DESC_ACCOUNT = "com.example.acmewidgets.account.v1.Account";
+  private static final String PROTO_DESC_CUSTOMER = "com.example.acmewidgets.orders.v1.Customer";
+
+  private static String protoDescFixtureUrl() {
+    URL res = BasePermissionsIT.class.getResource(PROTO_DESC_BUNDLE_RESOURCE);
+    assertTrue("missing test fixture " + PROTO_DESC_BUNDLE_RESOURCE, res != null);
+    return res.toString();
+  }
+
+  private String protoDescTable() {
+    return isNamespaceMapped
+      ? SchemaUtil
+        .getPhysicalTableName(PhoenixDatabaseMetaData.SYSTEM_PROTO_DESCRIPTORS_NAME_BYTES, true)
+        .getNameAsString()
+      : PhoenixDatabaseMetaData.SYSTEM_PROTO_DESCRIPTORS_NAME;
+  }
+
+  private AccessTestAction protoDescLinkCount(final String tableName, final int expected) {
+    return () -> {
+      try (Connection conn = getConnection(); ResultSet rs = conn.createStatement().executeQuery(
+        "SELECT COUNT(*) FROM SYSTEM.PROTO_DESC_LINK WHERE TABLE_NAME = '" + tableName + "'")) {
+        assertTrue(rs.next());
+        assertEquals(expected, rs.getInt(1));
+      }
+      return null;
+    };
+  }
+
+  private AccessTestAction protoDescDdl(final String sql) {
+    return new AccessTestAction() {
+      @Override
+      public Object run() throws Exception {
+        try (Connection conn = getConnection(); Statement stmt = conn.createStatement()) {
+          assertFalse(stmt.execute(sql));
+        }
+        return null;
+      }
+    };
+  }
+
+  @Test
+  public void testProtobufDescriptorDdlRequiresGlobalAdmin() throws Throwable {
+    final String url = protoDescFixtureUrl();
+    final String create =
+      "CREATE PROTOBUF DESCRIPTOR " + PROTO_DESC_ACCOUNT + " FROM '" + url + "'";
+    final String alter = "ALTER PROTOBUF DESCRIPTOR " + PROTO_DESC_ACCOUNT + " FROM '" + url + "'";
+    final String drop = "DROP PROTOBUF DESCRIPTOR " + PROTO_DESC_ACCOUNT;
+    final String dropIfExists = "DROP PROTOBUF DESCRIPTOR IF EXISTS " + PROTO_DESC_CUSTOMER;
+    final String bundle =
+      "CREATE PROTOBUF BUNDLE IF NOT EXISTS (" + PROTO_DESC_CUSTOMER + ") FROM '" + url + "'";
+
+    grantSystemTableAccess(superUser1, regularUser1, unprivilegedUser);
+    // Full rights on the descriptor table are not enough; only global ADMIN passes.
+    String descTable = protoDescTable();
+    grantPermissions(unprivilegedUser.getShortName(), Collections.singleton(descTable),
+      Permission.Action.READ, Permission.Action.WRITE, Permission.Action.EXEC,
+      Permission.Action.CREATE, Permission.Action.ADMIN);
+    grantPermissions(regularUser1.getShortName(), Collections.singleton(descTable),
+      Permission.Action.READ, Permission.Action.WRITE, Permission.Action.EXEC);
+
+    verifyAllowed(protoDescDdl(create), superUser1);
+
+    // IF [NOT] EXISTS forms are denied too: authorization runs before the existence check.
+    for (String sql : Arrays.asList(create, alter, drop, dropIfExists, bundle)) {
+      verifyDenied(protoDescDdl(sql), AccessDeniedException.class, unprivilegedUser, regularUser1);
+    }
+
+    verifyAllowed(grantPermissions("A", regularUser1), superUser1);
+    verifyAllowed(protoDescDdl(alter), regularUser1);
+    verifyAllowed(protoDescDdl(bundle), regularUser1);
+    verifyAllowed(protoDescDdl(dropIfExists), regularUser1);
+    verifyAllowed(protoDescDdl(drop), regularUser1);
+    verifyAllowed(revokePermissions(regularUser1), superUser1);
+  }
+
+  @Test
+  public void testProtobufColumnDdlNeedsNoProtoDescLinkAccess() throws Throwable {
+    final String table = generateUniqueName();
+    // Runs before the grants so the SYSTEM regions it creates exist when ACLs are awaited.
+    verifyAllowed(protoDescDdl("CREATE PROTOBUF DESCRIPTOR IF NOT EXISTS " + PROTO_DESC_ACCOUNT
+      + " FROM '" + protoDescFixtureUrl() + "'"), superUser1);
+    grantSystemTableAccess(superUser1, regularUser1);
+    grantPermissions(regularUser1.getShortName(), Collections.singleton(protoDescTable()),
+      Permission.Action.READ, Permission.Action.EXEC);
+    grantPermissions(regularUser1.getShortName(), NamespaceDescriptor.DEFAULT_NAMESPACE.getName(),
+      Permission.Action.CREATE);
+
+    verifyAllowed(protoDescDdl("CREATE TABLE " + table
+      + " (ID BIGINT NOT NULL PRIMARY KEY, A PROTOBUF<" + PROTO_DESC_ACCOUNT + ">)"), regularUser1);
+    verifyAllowed(
+      protoDescDdl("ALTER TABLE " + table + " ADD B PROTOBUF<" + PROTO_DESC_ACCOUNT + ">"),
+      regularUser1);
+    verifyAllowed(protoDescLinkCount(table, 2), superUser1);
+    verifyAllowed(protoDescDdl("ALTER TABLE " + table + " DROP COLUMN A, B"), regularUser1);
+    verifyAllowed(protoDescLinkCount(table, 0), superUser1);
+    verifyAllowed(protoDescDdl("DROP PROTOBUF DESCRIPTOR " + PROTO_DESC_ACCOUNT), superUser1);
+  }
+
   AccessTestAction onlyCreateImmutableTable(final String tableName) throws SQLException {
     return new AccessTestAction() {
       @Override
@@ -1782,6 +1886,9 @@ public abstract class BasePermissionsIT extends BaseTest {
             request.hasNamespaceName() ? request.getNamespaceName().toStringUtf8() : null;
           perms.addAll(
             AccessControlClient.getUserPermissions(connection, AuthUtil.toGroupEntry(namespace)));
+        } else if (request.getType() == AccessControlProtos.Permission.Type.Global) {
+          // An empty table regex returns the GLOBAL-scope grants.
+          perms.addAll(AccessControlClient.getUserPermissions(connection, ""));
         }
         response = AccessControlUtil.buildGetUserPermissionsResponse(perms);
       } catch (Throwable ioe) {
@@ -1798,20 +1905,33 @@ public abstract class BasePermissionsIT extends BaseTest {
     }
   }
 
-  // Copied from org.apache.hadoop.hbase.security.access.SecureTestUtil because it's not visible
-  // there
+  // Based on org.apache.hadoop.hbase.security.access.SecureTestUtil, which is not visible here.
   private static List<AccessController> getAccessControllers(MiniHBaseCluster cluster) {
     List<AccessController> result = Lists.newArrayList();
+    // The master checks grant, revoke and DDL requests against its own permission cache.
+    // Thus the wait must also include the master.
+    // The lookup uses the class type. Thus it also finds subclasses of AccessController.
+    AccessController masterAc =
+      cluster.getMaster().getMasterCoprocessorHost().findCoprocessor(AccessController.class);
+    if (masterAc != null) {
+      result.add(masterAc);
+    }
     for (RegionServerThread t : cluster.getLiveRegionServerThreads()) {
       for (HRegion region : t.getRegionServer().getOnlineRegionsLocalContext()) {
-        Coprocessor cp =
-          region.getCoprocessorHost().findCoprocessor(AccessController.class.getName());
+        Coprocessor cp = region.getCoprocessorHost().findCoprocessor(AccessController.class);
         if (cp != null) {
           result.add((AccessController) cp);
         }
       }
     }
     return result;
+  }
+
+  // Identify the controller in log messages. The master controller has no region.
+  private static String describe(AccessController ac) {
+    return ac.getRegion() == null
+      ? "master"
+      : "region " + ac.getRegion().getRegionInfo().getRegionNameAsString();
   }
 
   // Copied from org.apache.hadoop.hbase.security.access.SecureTestUtil because it's not visible
@@ -1841,17 +1961,16 @@ public abstract class BasePermissionsIT extends BaseTest {
         Map<AccessController, Long> mtimes = getAuthManagerMTimes(util.getHBaseCluster());
         for (Map.Entry<AccessController, Long> e : mtimes.entrySet()) {
           if (!oldMTimes.containsKey(e.getKey())) {
-            LOGGER.error("Snapshot of AccessController state does not include instance on region "
-              + e.getKey().getRegion().getRegionInfo().getRegionNameAsString());
+            LOGGER.error("Snapshot of AccessController state does not include instance on "
+              + describe(e.getKey()));
             // Error out the predicate, we will try again
             return false;
           }
           long old = oldMTimes.get(e.getKey());
           long now = e.getValue();
           if (now <= old) {
-            LOGGER.info("AccessController on region "
-              + e.getKey().getRegion().getRegionInfo().getRegionNameAsString()
-              + " has not updated: mtime=" + now);
+            LOGGER.info(
+              "AccessController on " + describe(e.getKey()) + " has not updated: mtime=" + now);
             return false;
           }
         }
