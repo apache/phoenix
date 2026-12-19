@@ -28,6 +28,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.KeyValueUtil;
 import org.apache.hadoop.hbase.filter.Filter.ReturnCode;
 import org.apache.hadoop.hbase.util.Bytes;
@@ -179,6 +181,23 @@ public class SkipScanFilterHintsTest {
   }
 
   @Test
+  public void noRowReadOnKeptRow() throws IOException {
+    SkipScanFilter filter = threeCharRanges();
+    filter.setUseRowHints(true);
+    assertFalse(filter.filterRowKey(firstOnRow("eee")));
+    CountingCell kept = new CountingCell("eee");
+    assertNull(filter.getSkipHint(kept));
+    assertEquals("a kept row is answered without reading the cell", 0, kept.rowReads);
+    assertTrue("control: the gate rejects", filter.filterRowKey(firstOnRow("ggg")));
+    CountingCell gap = new CountingCell("ggg");
+    Cell hint = filter.getSkipHint(gap);
+    assertTrue("control: a rejected row is read", gap.rowReads > 0);
+    assertEquals(firstOnRow("mmm"), hint);
+    assertEquals(ReturnCode.SEEK_NEXT_USING_HINT, filter.filterCell(firstOnRow("ggg")));
+    assertEquals(hint, filter.getNextCellHint(firstOnRow("ggg")));
+  }
+
+  @Test
   public void skipHintsAreCopies() {
     SkipScanFilter filter = threeCharRanges();
     Cell first = filter.getSkipHint(firstOnRow("aaa"));
@@ -254,6 +273,22 @@ public class SkipScanFilterHintsTest {
   private static KeyRange descPoint(String value) {
     return PVarchar.INSTANCE.getKeyRange(PVarchar.INSTANCE.toBytes(value, SortOrder.DESC),
       SortOrder.DESC);
+  }
+
+  /** Counts getRowArray calls, which clone the row on ByteBufferKeyValue. */
+  private static final class CountingCell extends KeyValue {
+    int rowReads;
+
+    CountingCell(String row) {
+      super(Bytes.toBytes(row), 0, row.length(), null, 0, 0, null, 0, 0,
+        HConstants.LATEST_TIMESTAMP, KeyValue.Type.Maximum, null, 0, 0);
+    }
+
+    @Override
+    public byte[] getRowArray() {
+      rowReads++;
+      return super.getRowArray();
+    }
   }
 
   private static Cell firstOnRow(String row) {
