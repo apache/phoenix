@@ -17,6 +17,7 @@
  */
 package org.apache.phoenix.filter;
 
+import static org.apache.phoenix.filter.SkipScanFilterTest.assertSkipHintMatches;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -24,12 +25,15 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.KeyValueUtil;
 import org.apache.hadoop.hbase.filter.Filter.ReturnCode;
 import org.apache.hadoop.hbase.util.Bytes;
+import org.apache.phoenix.compile.ScanRanges;
 import org.apache.phoenix.query.KeyRange;
+import org.apache.phoenix.query.QueryConstants;
 import org.apache.phoenix.schema.PDatum;
 import org.apache.phoenix.schema.RowKeySchema;
 import org.apache.phoenix.schema.RowKeySchema.RowKeySchemaBuilder;
@@ -38,7 +42,10 @@ import org.apache.phoenix.schema.SortOrder;
 import org.apache.phoenix.schema.types.PBinary;
 import org.apache.phoenix.schema.types.PChar;
 import org.apache.phoenix.schema.types.PDataType;
+import org.apache.phoenix.schema.types.PVarbinary;
 import org.apache.phoenix.schema.types.PVarchar;
+import org.apache.phoenix.util.ScanUtil;
+import org.apache.phoenix.util.SchemaUtil;
 import org.junit.Test;
 
 import org.apache.phoenix.thirdparty.com.google.common.collect.Lists;
@@ -56,15 +63,21 @@ public class SkipScanFilterHintsTest {
 
   /** A salted key: slot 0 is the salt byte in 0..3, slot 1 is the points x and z. */
   static SkipScanFilter saltedFilter() {
+    return saltedFilter(SaltingUtil.generateAllSaltingRanges(4));
+  }
+
+  private static SkipScanFilter saltedFilter(List<KeyRange> salts) {
     List<KeyRange> names =
       Lists.newArrayList(range(PVarchar.INSTANCE, "x", "x"), range(PVarchar.INSTANCE, "z", "z"));
+    return new SkipScanFilter(Lists.<List<KeyRange>> newArrayList(salts, names), saltedSchema(),
+      false);
+  }
+
+  private static RowKeySchema saltedSchema() {
     RowKeySchemaBuilder builder = new RowKeySchemaBuilder(2);
     builder.addField(datum(PBinary.INSTANCE, 1, false), false, SortOrder.getDefault());
     builder.addField(datum(PVarchar.INSTANCE, null, true), true, SortOrder.getDefault());
-    RowKeySchema schema = builder.build();
-    return new SkipScanFilter(
-      Lists.<List<KeyRange>> newArrayList(SaltingUtil.generateAllSaltingRanges(4), names), schema,
-      false);
+    return builder.build();
   }
 
   @Test
@@ -116,6 +129,131 @@ public class SkipScanFilterHintsTest {
     assertEquals(salted(1, "z"), filter.getHintForRejectedRow(salted(1, "y")));
     assertTrue(filter.filterRowKey(salted(9, "a")));
     assertTrue(filter.filterAllRemaining());
+  }
+
+  @Test
+  public void nullInsideRanges() {
+    SkipScanFilter filter = threeCharRanges();
+    assertEquals("control: a gap hints", firstOnRow("bbb"), filter.getSkipHint(firstOnRow("aaa")));
+    for (String row : new String[] { "bbb", "ddd", "eee", "fff", "mmm" }) {
+      assertNull(row, filter.getSkipHint(firstOnRow(row)));
+    }
+  }
+
+  @Test
+  public void gapHintsNextRange() {
+    for (boolean gate : new boolean[] { true, false }) {
+      SkipScanFilter filter = threeCharRanges();
+      filter.setUseRowHints(gate);
+      assertEquals(firstOnRow("bbb"), filter.getSkipHint(firstOnRow("aaa")));
+      assertEquals(firstOnRow("ddd"), filter.getSkipHint(firstOnRow("ccc")));
+      assertEquals(firstOnRow("mmm"), filter.getSkipHint(firstOnRow("ggg")));
+    }
+  }
+
+  @Test
+  public void nullPastLastRange() throws IOException {
+    SkipScanFilter filter = threeCharRanges();
+    assertNotNull("control: a gap hints", filter.getSkipHint(firstOnRow("ccc")));
+    assertNull(filter.getSkipHint(firstOnRow("nnn")));
+    assertFalse("a hint probe does not end the scan", filter.filterAllRemaining());
+    assertEquals(ReturnCode.NEXT_ROW, filter.filterCell(firstOnRow("nnn")));
+    assertNull(filter.getSkipHint(firstOnRow("ccc")));
+  }
+
+  @Test
+  public void nullForReversed() {
+    SkipScanFilter filter = threeCharRanges();
+    assertNotNull("control: a forward scan hints", filter.getSkipHint(firstOnRow("aaa")));
+    filter.setReversed(true);
+    assertNull(filter.getSkipHint(firstOnRow("aaa")));
+  }
+
+  @Test
+  public void nullForIncludedRow() throws IOException {
+    SkipScanFilter filter = threeCharRanges();
+    assertEquals(ReturnCode.INCLUDE_AND_NEXT_COL, filter.filterCell(firstOnRow("eee")));
+    assertNull(filter.getSkipHint(firstOnRow("eee")));
+    assertNull(filter.getSkipHint(firstOnRow("eef")));
+    assertEquals(firstOnRow("mmm"), filter.getSkipHint(firstOnRow("ggg")));
+  }
+
+  @Test
+  public void skipHintsAreCopies() {
+    SkipScanFilter filter = threeCharRanges();
+    Cell first = filter.getSkipHint(firstOnRow("aaa"));
+    assertEquals(firstOnRow("ddd"), filter.getSkipHint(firstOnRow("ccc")));
+    assertEquals(firstOnRow("bbb"), first);
+  }
+
+  @Test
+  public void worksAfterDeserialization() throws Exception {
+    SkipScanFilter filter = SkipScanFilter.parseFrom(threeCharRanges().toByteArray());
+    assertEquals(firstOnRow("bbb"), filter.getSkipHint(firstOnRow("aaa")));
+    assertNull(filter.getSkipHint(firstOnRow("bbb")));
+  }
+
+  @Test
+  public void skipHintKeepsPrefix() {
+    SkipScanFilter filter = threeCharRanges();
+    filter.setOffset(3);
+    assertEquals(firstOnRow("PREbbb"), filter.getSkipHint(firstOnRow("PREaaa")));
+    assertEquals(firstOnRow("PREmmm"), filter.getSkipHint(firstOnRow("PREggg")));
+    assertNull(filter.getSkipHint(firstOnRow("PREbbb")));
+  }
+
+  @Test
+  public void descVarWidthRows() throws IOException {
+    RowKeySchemaBuilder builder = new RowKeySchemaBuilder(2).rowKeyOrderOptimizable(true);
+    builder.addField(datum(PVarchar.INSTANCE, null, true), true, SortOrder.DESC);
+    builder.addField(datum(PVarchar.INSTANCE, null, true), true, SortOrder.getDefault());
+    RowKeySchema schema = builder.build();
+    // bb and b share a prefix, where DESC var-width order differs from byte order.
+    List<KeyRange> first = Lists.newArrayList(descPoint("d"), descPoint("bb"), descPoint("b"));
+    List<KeyRange> second = Lists.newArrayList(range(PVarchar.INSTANCE, "x", "x"));
+    SkipScanFilter filter =
+      new SkipScanFilter(Lists.<List<KeyRange>> newArrayList(first, second), schema, false);
+    List<byte[]> rows = new ArrayList<>();
+    for (String lead : new String[] { "e", "d", "c", "bbb", "bb", "b", "a" }) {
+      rows.add(Bytes.add(PVarchar.INSTANCE.toBytes(lead, SortOrder.DESC),
+        QueryConstants.DESC_SEPARATOR_BYTE_ARRAY, Bytes.toBytes("x")));
+    }
+    assertEquals(3, assertSkipHintMatches(filter, schema, ScanUtil.getDefaultSlotSpans(2), rows));
+  }
+
+  @Test
+  public void saltedRows() throws IOException {
+    List<byte[]> rows = new ArrayList<>();
+    for (int salt : new int[] { 0, 1, 2, 3, 9 }) {
+      for (String name : new String[] { "a", "x", "y", "z" }) {
+        rows.add(Bytes.add(new byte[] { (byte) salt }, Bytes.toBytes(name)));
+      }
+    }
+    List<KeyRange> salts = SaltingUtil.generateAllSaltingRanges(4);
+    List<KeyRange> missingOne = Lists.newArrayList(salts.get(0), salts.get(2));
+    assertEquals("control: the missing salt 1 hints its four rows", 4,
+      assertSkipHintMatches(saltedFilter(missingOne), saltedSchema(), null, rows));
+    assertEquals(0, assertSkipHintMatches(saltedFilter(), saltedSchema(), null, rows));
+  }
+
+  @Test
+  public void pointLookupRows() throws IOException {
+    List<KeyRange> keys = new ArrayList<>();
+    for (String key : new String[] { "k1", "k3", "k5" }) {
+      keys.add(PVarbinary.INSTANCE.getKeyRange(Bytes.toBytes(key), SortOrder.ASC));
+    }
+    SkipScanFilter filter = ScanRanges.createPointLookup(keys).getSkipScanFilter();
+    List<byte[]> rows = new ArrayList<>();
+    for (int i = 0; i <= 6; i++) {
+      rows.add(Bytes.toBytes("k" + i));
+    }
+    assertEquals(3, assertSkipHintMatches(filter, SchemaUtil.VAR_BINARY_SCHEMA,
+      ScanUtil.SINGLE_COLUMN_SLOT_SPAN, rows));
+  }
+
+  private static KeyRange descPoint(String value) {
+    return PVarchar.INSTANCE.getKeyRange(PVarchar.INSTANCE.toBytes(value, SortOrder.DESC),
+      SortOrder.DESC);
   }
 
   private static Cell firstOnRow(String row) {

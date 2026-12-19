@@ -83,6 +83,10 @@ public class SkipScanFilter extends FilterBase implements Writable {
   // Reject rows by key and hint HBase past them; false on HBase without the hooks.
   private transient boolean useRowHints;
   private transient boolean seekPending;
+  // Scratch for getSkipHint, which must not touch the state that navigate carries between cells.
+  private transient ImmutableBytesWritable hintPtr;
+  private transient int[] hintPosition;
+  private transient byte[] hintKey;
   private Map<ImmutableBytesWritable, Cell> nextCellHintMap =
     new HashMap<ImmutableBytesWritable, Cell>();
 
@@ -158,6 +162,9 @@ public class SkipScanFilter extends FilterBase implements Writable {
     this.includeMultipleVersions = includeMultipleVersions;
     this.isMultiKeyPointLookup = isPointLookup;
     this.useRowHints = FilterHints.SUPPORTED;
+    this.hintPtr = new ImmutableBytesWritable();
+    this.hintPosition = new int[slots.size()];
+    this.hintKey = new byte[maxKeyLength + 1];
   }
 
   // Exposed for testing.
@@ -233,6 +240,38 @@ public class SkipScanFilter extends FilterBase implements Writable {
     // Not through setNextCellHint: if HBase ignores this hint, filterCell rebuilds the same one
     // and the "must come after previous hint" check would throw.
     return firstOnRowHint(firstRowCell, startKey, startKeyLength);
+  }
+
+  // No @Override: HBase without HBASE-29974 has no such hook. Called per dropped cell, so it is
+  // read-only and checks only slot 0; deeper slots need navigate's position state.
+  public Cell getSkipHint(Cell skippedCell) {
+    if (isDone || isReversed()) {
+      return null;
+    }
+    byte[] row = skippedCell.getRowArray();
+    int off = skippedCell.getRowOffset() + offset;
+    int len = skippedCell.getRowLength() - offset;
+    // Still inside the range that navigate last accepted.
+    if (endKeyLength > 0 && Bytes.compareTo(row, off, len, endKey, 0, endKeyLength) < 0) {
+      return null;
+    }
+    int maxOffset = schema.iterator(row, off, len, hintPtr);
+    schema.next(hintPtr, 0, maxOffset, slotSpan[0]);
+    List<KeyRange> first = slots.get(0);
+    Field field = schema.getField(0);
+    int i = ScanUtil.searchClosestKeyRangeWithUpperHigherThanPtr(first, hintPtr, 0, field);
+    if (i >= first.size()) {
+      return null; // past the last range
+    }
+    if (first.get(i).compareLowerToUpperBound(hintPtr, ScanUtil.getComparator(field)) <= 0) {
+      return null; // inside range i
+    }
+    // The seek target navigate would pick: range i, then the first range of every later slot.
+    Arrays.fill(hintPosition, 0);
+    hintPosition[0] = i;
+    int length = ScanUtil.setKey(schema, slots, slotSpan, hintPosition, Bound.LOWER, hintKey, 0, 0,
+      slots.size());
+    return length > 0 ? firstOnRowHint(skippedCell, hintKey, length) : null; // <= 0: key overflow
   }
 
   // KeyValue copies the key bytes, so callers may reuse their scratch buffer.
