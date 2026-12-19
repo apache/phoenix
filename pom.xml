@@ -77,10 +77,10 @@
     <!-- The default hbase versions to build with (override with hbase.version) -->
     <hbase-2.5.0.runtime.version>2.5.3-hadoop3</hbase-2.5.0.runtime.version>
     <hbase-2.5.4.runtime.version>2.5.10-hadoop3</hbase-2.5.4.runtime.version>
-    <hbase-2.5.runtime.version>2.5.14-hadoop3</hbase-2.5.runtime.version>
+    <hbase-2.5.runtime.version>2.5.16-hadoop3</hbase-2.5.runtime.version>
     <hbase-2.6.0.runtime.version>2.6.1-hadoop3</hbase-2.6.0.runtime.version>
     <hbase-2.6.3.runtime.version>2.6.3-hadoop3</hbase-2.6.3.runtime.version>
-    <hbase-2.6.runtime.version>2.6.5-hadoop3</hbase-2.6.runtime.version>
+    <hbase-2.6.runtime.version>2.6.7-hadoop3</hbase-2.6.runtime.version>
 
     <compileSource>1.8</compileSource>
     <maven.compiler.source>${compileSource}</maven.compiler.source>
@@ -1621,6 +1621,14 @@
               <java.io.tmpdir>${test.tmp.dir}</java.io.tmpdir>
             </systemPropertyVariables>
           </configuration>
+          <dependencies>
+            <!-- Same JUnit 4 pin as surefire -->
+            <dependency>
+              <groupId>org.apache.maven.surefire</groupId>
+              <artifactId>surefire-junit47</artifactId>
+              <version>${surefire.version}</version>
+            </dependency>
+          </dependencies>
           <executions>
             <execution>
               <id>ParallelStatsEnabledTest</id>
@@ -1947,6 +1955,14 @@
             <java.io.tmpdir>${test.tmp.dir}</java.io.tmpdir>
           </systemPropertyVariables>
         </configuration>
+        <dependencies>
+          <!-- HBase pulls in JUnit 5, which would switch the auto-detected provider and skip our JUnit 4 tests -->
+          <dependency>
+            <groupId>org.apache.maven.surefire</groupId>
+            <artifactId>surefire-junit47</artifactId>
+            <version>${surefire.version}</version>
+          </dependency>
+        </dependencies>
       </plugin>
       <!-- All projects create a test jar -->
       <plugin>
