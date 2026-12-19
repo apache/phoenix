@@ -83,6 +83,8 @@ public class SkipScanFilter extends FilterBase implements Writable {
   // Reject rows by key and hint HBase past them; false on HBase without the hooks.
   private transient boolean useRowHints;
   private transient boolean seekPending;
+  // Set by filterRowKey: the current row is inside a range.
+  private transient boolean rowIncluded;
   // Scratch for getSkipHint, which must not touch the state that navigate carries between cells.
   private transient ImmutableBytesWritable hintPtr;
   private transient int[] hintPosition;
@@ -218,6 +220,7 @@ public class SkipScanFilter extends FilterBase implements Writable {
 
   @Override
   public boolean filterRowKey(Cell cell) throws IOException {
+    rowIncluded = false;
     seekPending = false;
     if (isDone) {
       return true; // same as FilterBase
@@ -228,7 +231,9 @@ public class SkipScanFilter extends FilterBase implements Writable {
     ReturnCode code = navigate(cell.getRowArray(), cell.getRowOffset() + offset,
       cell.getRowLength() - offset, Terminate.AFTER);
     seekPending = code == ReturnCode.SEEK_NEXT_USING_HINT;
-    return seekPending || code == ReturnCode.NEXT_ROW; // NEXT_ROW only comes with isDone
+    boolean rejected = seekPending || code == ReturnCode.NEXT_ROW; // NEXT_ROW only with isDone
+    rowIncluded = !rejected;
+    return rejected;
   }
 
   // No @Override: HBase without HBASE-29974 has no such hook.
@@ -242,10 +247,11 @@ public class SkipScanFilter extends FilterBase implements Writable {
     return firstOnRowHint(firstRowCell, startKey, startKeyLength);
   }
 
-  // No @Override: HBase without HBASE-29974 has no such hook. Called per dropped cell, so it is
-  // read-only and checks only slot 0; deeper slots need navigate's position state.
+  // No @Override: HBase without HBASE-29974 has no such hook. Changes no filter state; checks only
+  // slot 0, as deeper slots need navigate's position.
   public Cell getSkipHint(Cell skippedCell) {
-    if (isDone || isReversed()) {
+    // Kept rows sit inside a range: answer without reading the cell, which may clone the row.
+    if (rowIncluded || isDone || isReversed()) {
       return null;
     }
     byte[] row = skippedCell.getRowArray();
