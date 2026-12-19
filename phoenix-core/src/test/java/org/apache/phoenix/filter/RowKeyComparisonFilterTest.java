@@ -27,6 +27,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.io.IOException;
 import java.sql.Connection;
@@ -44,6 +45,7 @@ import org.apache.hadoop.hbase.filter.Filter.ReturnCode;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.phoenix.compile.QueryPlan;
 import org.apache.phoenix.query.BaseConnectionlessQueryTest;
+import org.apache.phoenix.schema.types.PInteger;
 import org.apache.phoenix.util.PropertiesUtil;
 import org.apache.phoenix.util.TestUtil;
 import org.junit.Before;
@@ -172,6 +174,36 @@ public class RowKeyComparisonFilterTest extends BaseConnectionlessQueryTest {
     assertEquals(ReturnCode.NEXT_ROW, planned.filterCell(cell(row(FAIL))));
     RowKeyComparisonFilter parsed = RowKeyComparisonFilter.parseFrom(planned.toByteArray());
     assertEquals(FilterHints.SUPPORTED, parsed.filterRowKey(cell(row(FAIL))));
+  }
+
+  @Test
+  public void testEvalErrorDeferred() throws Exception {
+    RowKeyComparisonFilter divide;
+    try (Connection conn =
+      DriverManager.getConnection(getUrl(), PropertiesUtil.deepCopy(TEST_PROPERTIES))) {
+      conn.createStatement()
+        .execute("create table divide_t (k integer not null primary key, v varchar)");
+      divide =
+        (RowKeyComparisonFilter) scanFilter(conn, "select * from divide_t where 100 / k > 3");
+    }
+    divide.setUseRowHints(true);
+    assertTrue(divide.filterRowKey(intCell(-5)));
+    divide.reset();
+    assertFalse(divide.filterRowKey(intCell(5)));
+    divide.reset();
+    // HBase may hand us a row it hides later, so the error is left to filterCell.
+    assertFalse(divide.filterRowKey(intCell(0)));
+    assertFalse(divide.filterRowKey(intCell(0)));
+    try {
+      divide.filterCell(intCell(0));
+      fail("filterCell must still throw");
+    } catch (ArithmeticException expected) {
+      // same failure as with the gate off
+    }
+  }
+
+  private static Cell intCell(int k) {
+    return cell(PInteger.INSTANCE.toBytes(k));
   }
 
   private static Filter scanFilter(Connection conn, String sql) throws SQLException {
