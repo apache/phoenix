@@ -30,6 +30,7 @@ import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.KeyValueUtil;
 import org.apache.hadoop.hbase.filter.Filter.ReturnCode;
+import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.phoenix.query.KeyRange;
 import org.apache.phoenix.query.QueryConstants;
@@ -42,6 +43,8 @@ import org.apache.phoenix.schema.types.PDataType;
 import org.apache.phoenix.schema.types.PInteger;
 import org.apache.phoenix.schema.types.PVarchar;
 import org.apache.phoenix.util.ByteUtil;
+import org.apache.phoenix.util.ScanUtil;
+import org.apache.phoenix.util.ScanUtil.BytesComparator;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -150,12 +153,7 @@ public class SkipScanFilterTest extends TestCase {
     List<byte[]> all = rowKeys();
     Random random = new Random(7873L);
     for (int i = 0; i < 50; i++) {
-      List<byte[]> rows = new ArrayList<>();
-      for (byte[] row : all) {
-        if (random.nextBoolean()) {
-          rows.add(row);
-        }
-      }
+      List<byte[]> rows = subset(all, random);
       assertEquals(replay(newSkipper(0), rows, false, true, null),
         replay(newSkipper(0), rows, true, true, null));
     }
@@ -169,6 +167,31 @@ public class SkipScanFilterTest extends TestCase {
     List<String> trace = replay(multiVersion(), rows, false, true, null);
     assertEquals(trace, replay(multiVersion(), rows, true, true, null));
     assertEquals(kept, assertKept(trace, ReturnCode.INCLUDE));
+  }
+
+  @Test
+  public void testSkipHintMatchesNavigate() throws IOException {
+    assertSkipHintMatches(newSkipper(0), schema, slotSpans, rowKeys());
+  }
+
+  @Test
+  public void testSkipHintWithOffset() throws IOException {
+    assertSkipHintMatches(newSkipper(3), schema, slotSpans, rowKeys());
+  }
+
+  @Test
+  public void testSkipHintReadOnly() throws IOException {
+    assertGateRejects();
+    List<byte[]> all = rowKeys();
+    Random random = new Random(7873L);
+    for (int i = 0; i < 20; i++) {
+      List<byte[]> rows = subset(all, random);
+      long seed = random.nextLong();
+      for (boolean rowKeyFirst : new boolean[] { false, true }) {
+        assertEquals(replay(newSkipper(0), rows, rowKeyFirst, true, null),
+          replay(newSkipper(0), rows, rowKeyFirst, true, new Random(seed)));
+      }
+    }
   }
 
   @Test
@@ -237,6 +260,16 @@ public class SkipScanFilterTest extends TestCase {
     }
   }
 
+  private static List<byte[]> subset(List<byte[]> all, Random random) {
+    List<byte[]> rows = new ArrayList<>();
+    for (byte[] row : all) {
+      if (random.nextBoolean()) {
+        rows.add(row);
+      }
+    }
+    return rows;
+  }
+
   private SkipScanFilter multiVersion() {
     SkipScanFilter filter = new SkipScanFilter(newSkipper(0), true);
     filter.setUseRowHints(true);
@@ -292,7 +325,7 @@ public class SkipScanFilterTest extends TestCase {
       String name = Bytes.toStringBinary(fullRow);
       Cell cell = KeyValueUtil.createFirstOnRow(fullRow);
       filter.reset();
-      probeSkipHint(filter, cell, probe);
+      probeSkipHint(filter, rows, prefix, probe);
       Cell hint = null;
       if (rowKeyFirst && filter.filterRowKey(cell)) {
         if (filter.filterAllRemaining()) {
@@ -318,6 +351,7 @@ public class SkipScanFilterTest extends TestCase {
           break;
         } else {
           // The next cell of the same row must not advance the filter again.
+          probeSkipHint(filter, rows, prefix, probe);
           assertEquals("second cell of " + name, code, filter.filterCell(cell));
           trace.add("KEEP " + name + " " + code);
         }
@@ -332,8 +366,63 @@ public class SkipScanFilterTest extends TestCase {
     return trace;
   }
 
-  // Read-only skip-hint calls must not change the replay; a no-op until getSkipHint exists.
-  private static void probeSkipHint(SkipScanFilter filter, Cell cell, Random probe) {
+  // Skip-hint calls on any row, even one behind or ahead, must not change the replay.
+  private static void probeSkipHint(SkipScanFilter filter, List<byte[]> rows, byte[] prefix,
+    Random probe) {
+    for (int n = probe == null ? 0 : probe.nextInt(3); n > 0; n--) {
+      byte[] row = Bytes.add(prefix, rows.get(probe.nextInt(rows.size())));
+      filter.getSkipHint(KeyValueUtil.createFirstOnRow(row));
+    }
+  }
+
+  /**
+   * Checks getSkipHint, called before filterCell, against a linear scan of slot 0; returns how many
+   * rows got a hint. Rows below a seek are not fed to filterCell, as in a scan.
+   */
+  static int assertSkipHintMatches(SkipScanFilter filter, RowKeySchema schema, int[] slotSpan,
+    List<byte[]> rows) throws IOException {
+    byte[] prefix = new byte[filter.getOffset()];
+    Arrays.fill(prefix, (byte) 'P');
+    int span = slotSpan == null ? 0 : slotSpan[0];
+    int hints = 0;
+    byte[] seekTo = null;
+    for (byte[] row : rows) {
+      byte[] fullRow = Bytes.add(prefix, row);
+      String name = Bytes.toStringBinary(fullRow);
+      Cell cell = KeyValueUtil.createFirstOnRow(fullRow);
+      filter.reset();
+      Cell hint = filter.getSkipHint(cell);
+      boolean gap = hasSlotGap(filter.getSlots().get(0), schema, span, fullRow, prefix.length);
+      assertEquals(name, gap, hint != null);
+      hints += hint == null ? 0 : 1;
+      if (filter.filterAllRemaining() || seekTo != null && Bytes.compareTo(fullRow, seekTo) < 0) {
+        continue;
+      }
+      seekTo = null;
+      ReturnCode code = filter.filterCell(cell);
+      if (hint != null) {
+        assertEquals(name, ReturnCode.SEEK_NEXT_USING_HINT, code);
+        assertEquals(name, hint, filter.getNextCellHint(cell));
+      }
+      if (code == ReturnCode.SEEK_NEXT_USING_HINT) {
+        seekTo = CellUtil.cloneRow(filter.getNextCellHint(cell));
+      }
+    }
+    return hints;
+  }
+
+  // Gap: the first range whose upper bound reaches the value starts above it.
+  private static boolean hasSlotGap(List<KeyRange> first, RowKeySchema schema, int span, byte[] row,
+    int offset) {
+    ImmutableBytesWritable ptr = new ImmutableBytesWritable();
+    schema.next(ptr, 0, schema.iterator(row, offset, row.length - offset, ptr), span);
+    BytesComparator comparator = ScanUtil.getComparator(schema.getField(0));
+    for (KeyRange range : first) {
+      if (range.compareUpperToLowerBound(ptr, comparator) >= 0) {
+        return range.compareLowerToUpperBound(ptr, comparator) > 0;
+      }
+    }
+    return false;
   }
 
   @Parameters(name = "{0} {1} {3}")
