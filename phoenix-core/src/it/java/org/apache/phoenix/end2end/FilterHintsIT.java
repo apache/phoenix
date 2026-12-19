@@ -23,9 +23,14 @@ import static org.apache.phoenix.end2end.HintTestUtil.ROWS_PER_OTHER;
 import static org.apache.phoenix.end2end.HintTestUtil.ROWS_PER_TARGET;
 import static org.apache.phoenix.end2end.HintTestUtil.TARGETS;
 import static org.apache.phoenix.end2end.HintTestUtil.TARGET_ROWS;
+import static org.apache.phoenix.end2end.HintTestUtil.createTable;
+import static org.apache.phoenix.end2end.HintTestUtil.flush;
 import static org.apache.phoenix.end2end.HintTestUtil.hooksSupported;
+import static org.apache.phoenix.end2end.HintTestUtil.nonTargets;
 import static org.apache.phoenix.end2end.HintTestUtil.targetRows;
 import static org.apache.phoenix.end2end.HintTestUtil.tenant;
+import static org.apache.phoenix.end2end.HintTestUtil.tick;
+import static org.apache.phoenix.end2end.HintTestUtil.upsert;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -74,27 +79,28 @@ public class FilterHintsIT extends ParallelStatsDisabledIT {
   @Test
   public void testRawScanSkipsOtherTenants() throws Exception {
     String table = generateUniqueName();
-    HintTestUtil.createTable(url, table, false);
-    HintTestUtil.upsert(url, table, HintTestUtil.nonTargets(), ROWS_PER_OTHER);
-    long windowStart = HintTestUtil.tick();
-    HintTestUtil.upsert(url, table, TARGETS, ROWS_PER_TARGET);
-    long windowEnd = HintTestUtil.tick();
-    HintTestUtil.flush(table);
+    createTable(url, table, false);
+    upsert(url, table, nonTargets(), ROWS_PER_OTHER);
+    long windowStart = tick();
+    upsert(url, table, TARGETS, ROWS_PER_TARGET);
+    long windowEnd = tick();
+    flush(table);
     assertScanSkips(table, windowStart, windowEnd);
   }
 
   @Test
   public void testLaggingFamilySkips() throws Exception {
     String table = generateUniqueName();
-    HintTestUtil.createTable(url, table, true);
-    // Family B stays below the window, so the window prunes its store file.
-    HintTestUtil.upsert(url, table, "A.V", HintTestUtil.nonTargets(), ROWS_PER_OTHER);
-    HintTestUtil.upsert(url, table, "B.V", HintTestUtil.nonTargets(), ROWS_PER_OTHER);
-    HintTestUtil.upsert(url, table, "B.V", TARGETS, ROWS_PER_TARGET);
-    long windowStart = HintTestUtil.tick();
-    HintTestUtil.upsert(url, table, "A.V", TARGETS, ROWS_PER_TARGET);
-    long windowEnd = HintTestUtil.tick();
-    HintTestUtil.flush(table);
+    createTable(url, table, true);
+    // Family B stays old, so the window prunes its store file: the empty column lives in family A,
+    // the first family, so the in-window A.V writes never touch B.
+    upsert(url, table, "A.V", nonTargets(), ROWS_PER_OTHER);
+    upsert(url, table, "B.V", nonTargets(), ROWS_PER_OTHER);
+    upsert(url, table, "B.V", TARGETS, ROWS_PER_TARGET);
+    long windowStart = tick();
+    upsert(url, table, "A.V", TARGETS, ROWS_PER_TARGET);
+    long windowEnd = tick();
+    flush(table);
     assertScanSkips(table, windowStart, windowEnd);
   }
 
