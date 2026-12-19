@@ -19,8 +19,11 @@ package org.apache.phoenix.end2end;
 
 import static org.apache.phoenix.end2end.HintTestUtil.assertScnQuerySkips;
 import static org.apache.phoenix.end2end.HintTestUtil.hooksSupported;
+import static org.junit.Assert.assertTrue;
 
 import java.util.Collections;
+import java.util.Map;
+import org.apache.phoenix.monitoring.MetricType;
 import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.util.ReadOnlyProps;
 import org.junit.Assume;
@@ -49,6 +52,8 @@ public class FilterHintsPagingIT extends ParallelStatsDisabledIT {
 
   @Test
   public void testResumeAfterSeek() throws Exception {
-    assertScnQuerySkips(getUrl(), generateUniqueName());
+    Map<MetricType, Long> metrics = assertScnQuerySkips(getUrl(), generateUniqueName());
+    long rpcs = metrics.getOrDefault(MetricType.COUNT_RPC_CALLS, 0L);
+    assertTrue("rpc calls " + rpcs + ": page size 0 did not apply", rpcs > 1);
   }
 }

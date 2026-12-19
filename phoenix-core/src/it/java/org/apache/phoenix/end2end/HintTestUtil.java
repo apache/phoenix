@@ -28,6 +28,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -138,17 +139,29 @@ final class HintTestUtil {
     }
   }
 
-  /** Rows the region servers scanned for this query. Read it after the result set is consumed. */
-  static long rowsScanned(ResultSet rs) throws SQLException {
-    long scanned = 0;
+  /** Read metrics summed over tables. Read them after the result set is consumed. */
+  static Map<MetricType, Long> readMetrics(ResultSet rs) throws SQLException {
+    Map<MetricType, Long> total = new EnumMap<>(MetricType.class);
     for (Map<MetricType, Long> metrics : PhoenixRuntime.getRequestReadMetricInfo(rs).values()) {
-      scanned += metrics.getOrDefault(MetricType.COUNT_ROWS_SCANNED, 0L);
+      metrics.forEach((type, value) -> total.merge(type, value, Long::sum));
     }
-    return scanned;
+    return total;
   }
 
-  /** SCN query over the targets. Non-targets sit above the SCN, so the time range drops them. */
-  static void assertScnQuerySkips(String url, String table) throws Exception {
+  /** Every target row is visited, so a count below that means the metric is missing. */
+  static void assertRowsScanned(long scanned) {
+    assertTrue("rows scanned " + scanned + " < " + TARGET_ROWS + ": metric missing?",
+      scanned >= TARGET_ROWS);
+    assertTrue(
+      "HBase " + VersionInfo.getVersion() + ": rows scanned " + scanned + " > " + MAX_ROWS_SCANNED,
+      scanned <= MAX_ROWS_SCANNED);
+  }
+
+  /**
+   * SCN query over the targets. Non-targets sit above the SCN, so the time range drops them.
+   * Returns the query's read metrics.
+   */
+  static Map<MetricType, Long> assertScnQuerySkips(String url, String table) throws Exception {
     createTable(url, table, false);
     upsert(url, table, TARGETS, ROWS_PER_TARGET);
     long scn = tick();
@@ -163,16 +176,16 @@ final class HintTestUtil {
       String plan = explain(conn, sql);
       assertTrue(plan, plan.contains("SKIP SCAN ON " + TARGETS.length + " KEYS"));
       List<String> rows = new ArrayList<>();
-      long scanned;
+      Map<MetricType, Long> metrics;
       try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery(sql)) {
         while (rs.next()) {
           rows.add(rs.getString(1) + rs.getString(2));
         }
-        scanned = rowsScanned(rs);
+        metrics = readMetrics(rs);
       }
       assertEquals(targetRows(), rows);
-      assertTrue("HBase " + VersionInfo.getVersion() + ": rows scanned " + scanned + " > "
-        + MAX_ROWS_SCANNED, scanned <= MAX_ROWS_SCANNED);
+      assertRowsScanned(metrics.getOrDefault(MetricType.COUNT_ROWS_SCANNED, 0L));
+      return metrics;
     }
   }
 
