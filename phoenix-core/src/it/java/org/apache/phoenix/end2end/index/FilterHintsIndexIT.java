@@ -135,7 +135,7 @@ public class FilterHintsIndexIT extends BaseTest {
         conn.commit();
         fail("commit should fail while the data table write is down");
       } catch (SQLException expected) {
-        // expected
+        // the data-table write is forced to fail, leaving the orphan index row
       } finally {
         IndexRegionObserver.setFailDataTableUpdatesForTesting(false);
       }
