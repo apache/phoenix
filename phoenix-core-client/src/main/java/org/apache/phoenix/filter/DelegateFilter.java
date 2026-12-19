@@ -21,12 +21,14 @@ import java.io.IOException;
 import java.util.List;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.filter.Filter;
-import org.apache.phoenix.compat.hbase.CompatDelegateFilter;
+import org.apache.hadoop.hbase.filter.FilterBase;
 
-public class DelegateFilter extends CompatDelegateFilter {
+public class DelegateFilter extends FilterBase {
+
+  protected Filter delegate = null;
 
   public DelegateFilter(Filter delegate) {
-    super(delegate);
+    this.delegate = delegate;
   }
 
   @Override
