@@ -36,6 +36,8 @@ import org.apache.phoenix.schema.types.PDataType;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.ScanUtil;
 
+import org.apache.phoenix.thirdparty.com.google.common.annotations.VisibleForTesting;
+
 public class DistinctPrefixFilter extends FilterBase implements Writable {
   private static byte VERSION = 1;
 
@@ -48,6 +50,10 @@ public class DistinctPrefixFilter extends FilterBase implements Writable {
     new ImmutableBytesWritable(ByteUtil.EMPTY_BYTE_ARRAY, -1, -1);
   private byte[] emptyCF;
   private byte[] emptyCQ;
+  private transient boolean useRowHints = FilterHints.SUPPORTED;
+  private transient boolean rowIncluded;
+  // scratch pointer, one filter per scan
+  private final transient ImmutableBytesWritable prefixPtr = new ImmutableBytesWritable();
 
   public DistinctPrefixFilter() {
   }
@@ -70,11 +76,38 @@ public class DistinctPrefixFilter extends FilterBase implements Writable {
     this.offset = offset;
   }
 
+  @VisibleForTesting
+  void setUseRowHints(boolean useRowHints) {
+    this.useRowHints = useRowHints;
+  }
+
   // This is used when the DistinctPrefixFilter is present on a scan on an uncovered index
   public void reinitialize() {
     lastKey.set(ByteUtil.EMPTY_BYTE_ARRAY, -1, -1);
     lastPosition = -1;
     filterAll = false;
+    rowIncluded = false;
+  }
+
+  // lastKey spans rows, so only the per-row flag is cleared
+  @Override
+  public void reset() {
+    rowIncluded = false;
+  }
+
+  // Rejects a row whose prefix was already returned, without reading its cells
+  @Override
+  public boolean filterRowKey(Cell cell) throws IOException {
+    if (!useRowHints || rowIncluded) {
+      return false;
+    }
+    computePrefix(cell, prefixPtr);
+    return matchesLastKey(prefixPtr);
+  }
+
+  // No @Override: older HBase has no such hook
+  public Cell getHintForRejectedRow(Cell firstRowCell) throws IOException {
+    return getNextCellHint(firstRowCell);
   }
 
   // No @Override for HBase 3 compatibility
@@ -88,25 +121,30 @@ public class DistinctPrefixFilter extends FilterBase implements Writable {
       // wait for the empty column
       return ReturnCode.NEXT_COL;
     }
-    ImmutableBytesWritable ptr = new ImmutableBytesWritable();
-
-    // First determine the prefix based on the schema
-    int maxOffset =
-      schema.iterator(v.getRowArray(), v.getRowOffset() + offset, v.getRowLength() - offset, ptr);
-    int position = schema.next(ptr, 0, maxOffset, prefixLength - 1);
+    int position = computePrefix(v, prefixPtr);
 
     // now check whether we have seen this prefix before
-    if (
-      lastKey.getLength() != ptr.getLength() || !Bytes.equals(ptr.get(), ptr.getOffset(),
-        ptr.getLength(), lastKey.get(), lastKey.getOffset(), ptr.getLength())
-    ) {
+    if (!matchesLastKey(prefixPtr)) {
       // if we haven't seen this prefix, include the row and remember this prefix
-      lastKey.set(ptr.get(), ptr.getOffset(), ptr.getLength());
+      lastKey.set(prefixPtr.get(), prefixPtr.getOffset(), prefixPtr.getLength());
       lastPosition = position - 1;
+      rowIncluded = true;
       return ReturnCode.INCLUDE;
     }
     // we've seen this prefix already, seek to the next
     return ReturnCode.SEEK_NEXT_USING_HINT;
+  }
+
+  // Fills ptr with the row's prefix; the return value feeds lastPosition
+  private int computePrefix(Cell cell, ImmutableBytesWritable ptr) {
+    int maxOffset = schema.iterator(cell.getRowArray(), cell.getRowOffset() + offset,
+      cell.getRowLength() - offset, ptr);
+    return schema.next(ptr, 0, maxOffset, prefixLength - 1);
+  }
+
+  private boolean matchesLastKey(ImmutableBytesWritable ptr) {
+    return lastKey.getLength() == ptr.getLength() && Bytes.equals(ptr.get(), ptr.getOffset(),
+      ptr.getLength(), lastKey.get(), lastKey.getOffset(), ptr.getLength());
   }
 
   @Override
