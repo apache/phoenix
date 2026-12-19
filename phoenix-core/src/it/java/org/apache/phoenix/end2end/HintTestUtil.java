@@ -21,6 +21,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.hadoop.hbase.Cell;
@@ -39,7 +40,7 @@ final class HintTestUtil {
   static final int[] TARGETS = { 5, 27, 49 };
   static final int ROWS_PER_TARGET = 5;
   static final int ROWS_PER_OTHER = 20;
-  static final int TARGET_ROWS = 15;
+  static final int TARGET_ROWS = TARGETS.length * ROWS_PER_TARGET;
   /** Non-target rows between the first and last target: tenants 6..48 except 27. */
   static final int OTHER_ROWS_IN_RANGE = 840;
   /** About 4x the rows a skipping scan reads, 14x below a crawling one. */
@@ -90,10 +91,10 @@ final class HintTestUtil {
 
   static void createTable(String url, String table, boolean twoFamilies) throws SQLException {
     String cols = twoFamilies ? "A.V VARCHAR, B.V VARCHAR" : "V VARCHAR";
-    try (Connection conn = DriverManager.getConnection(url)) {
-      conn.createStatement()
-        .execute("CREATE TABLE " + table + " (TENANT_ID CHAR(15) NOT NULL, ID VARCHAR NOT NULL, "
-          + cols + ", CONSTRAINT PK PRIMARY KEY (TENANT_ID, ID))");
+    try (Connection conn = DriverManager.getConnection(url);
+      Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE " + table + " (TENANT_ID CHAR(15) NOT NULL, ID VARCHAR NOT NULL, "
+        + cols + ", CONSTRAINT PK PRIMARY KEY (TENANT_ID, ID))");
     }
   }
 
