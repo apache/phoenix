@@ -66,7 +66,6 @@ import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.PhoenixRuntime;
 import org.apache.phoenix.util.PropertiesUtil;
 import org.junit.Assume;
-import org.junit.Before;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.slf4j.Logger;
@@ -83,13 +82,9 @@ public class FilterHintsIT extends ParallelStatsDisabledIT {
 
   private final String url = getUrl();
 
-  @Before
-  public void requireHooks() {
-    Assume.assumeTrue(hooksSupported());
-  }
-
   @Test
   public void testRawScanSkipsOtherTenants() throws Exception {
+    Assume.assumeTrue(hooksSupported());
     String table = generateUniqueName();
     createTable(url, table, false);
     upsert(url, table, nonTargets(), ROWS_PER_OTHER);
@@ -102,6 +97,7 @@ public class FilterHintsIT extends ParallelStatsDisabledIT {
 
   @Test
   public void testLaggingFamilySkips() throws Exception {
+    Assume.assumeTrue(hooksSupported());
     String table = generateUniqueName();
     createTable(url, table, true);
     // Family B stays old, so the window prunes its store file: the empty column lives in family A,
@@ -118,6 +114,7 @@ public class FilterHintsIT extends ParallelStatsDisabledIT {
 
   @Test
   public void testScnQuerySkips() throws Exception {
+    Assume.assumeTrue(hooksSupported());
     assertScnQuerySkips(url, generateUniqueName());
   }
 
