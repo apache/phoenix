@@ -44,6 +44,7 @@ import org.apache.phoenix.util.ScanUtil;
 import org.apache.phoenix.util.ScanUtil.BytesComparator;
 import org.apache.phoenix.util.SchemaUtil;
 
+import org.apache.phoenix.thirdparty.com.google.common.annotations.VisibleForTesting;
 import org.apache.phoenix.thirdparty.com.google.common.base.Objects;
 import org.apache.phoenix.thirdparty.com.google.common.collect.Lists;
 import org.apache.phoenix.thirdparty.com.google.common.hash.HashFunction;
@@ -79,6 +80,9 @@ public class SkipScanFilter extends FilterBase implements Writable {
   private boolean isDone;
   private int offset;
   private boolean isMultiKeyPointLookup;
+  // Reject rows by key and hint HBase past them; false on HBase without the hooks.
+  private transient boolean useRowHints;
+  private transient boolean seekPending;
   private Map<ImmutableBytesWritable, Cell> nextCellHintMap =
     new HashMap<ImmutableBytesWritable, Cell>();
 
@@ -153,6 +157,7 @@ public class SkipScanFilter extends FilterBase implements Writable {
     this.endKeyLength = 0;
     this.includeMultipleVersions = includeMultipleVersions;
     this.isMultiKeyPointLookup = isPointLookup;
+    this.useRowHints = FilterHints.SUPPORTED;
   }
 
   // Exposed for testing.
@@ -183,17 +188,7 @@ public class SkipScanFilter extends FilterBase implements Writable {
   private void setNextCellHint(Cell kv) {
     ImmutableBytesWritable family =
       new ImmutableBytesWritable(kv.getFamilyArray(), kv.getFamilyOffset(), kv.getFamilyLength());
-    Cell nextCellHint = null;
-    if (offset == 0) {
-      nextCellHint = new KeyValue(startKey, 0, startKeyLength, null, 0, 0, null, 0, 0,
-        HConstants.LATEST_TIMESTAMP, Type.Maximum, null, 0, 0);
-    } else { // Prepend key of NextCellHint with bytes before offset
-      byte[] nextKey = new byte[offset + startKeyLength];
-      System.arraycopy(kv.getRowArray(), kv.getRowOffset(), nextKey, 0, offset);
-      System.arraycopy(startKey, 0, nextKey, offset, startKeyLength);
-      nextCellHint = new KeyValue(nextKey, 0, nextKey.length, null, 0, 0, null, 0, 0,
-        HConstants.LATEST_TIMESTAMP, Type.Maximum, null, 0, 0);
-    }
+    Cell nextCellHint = firstOnRowHint(kv, startKey, startKeyLength);
     Cell previousCellHint = nextCellHintMap.put(family, nextCellHint);
     // we should either have no previous hint, or the next hint should always come after the
     // previous hint
@@ -206,6 +201,51 @@ public class SkipScanFilter extends FilterBase implements Writable {
         + ", next=" + nextCellHint + ", kv=" + kv + ")";
       throw new IllegalStateException(msg);
     }
+  }
+
+  @VisibleForTesting
+  void setUseRowHints(boolean useRowHints) {
+    this.useRowHints = useRowHints;
+  }
+
+  @Override
+  public boolean filterRowKey(Cell cell) throws IOException {
+    seekPending = false;
+    if (isDone) {
+      return true; // same as FilterBase
+    }
+    if (!useRowHints || isReversed()) {
+      return false;
+    }
+    ReturnCode code = navigate(cell.getRowArray(), cell.getRowOffset() + offset,
+      cell.getRowLength() - offset, Terminate.AFTER);
+    seekPending = code == ReturnCode.SEEK_NEXT_USING_HINT;
+    return seekPending || code == ReturnCode.NEXT_ROW; // NEXT_ROW only comes with isDone
+  }
+
+  // No @Override: HBase without HBASE-29974 has no such hook.
+  public Cell getHintForRejectedRow(Cell firstRowCell) {
+    if (!seekPending || isDone) {
+      return null;
+    }
+    seekPending = false;
+    // Not through setNextCellHint: if HBase ignores this hint, filterCell rebuilds the same one
+    // and the "must come after previous hint" check would throw.
+    return firstOnRowHint(firstRowCell, startKey, startKeyLength);
+  }
+
+  // KeyValue copies the key bytes, so callers may reuse their scratch buffer.
+  private Cell firstOnRowHint(Cell rowCell, byte[] key, int keyLength) {
+    if (offset == 0) {
+      return new KeyValue(key, 0, keyLength, null, 0, 0, null, 0, 0, HConstants.LATEST_TIMESTAMP,
+        Type.Maximum, null, 0, 0);
+    }
+    // Prepend the bytes before offset
+    byte[] nextKey = new byte[offset + keyLength];
+    System.arraycopy(rowCell.getRowArray(), rowCell.getRowOffset(), nextKey, 0, offset);
+    System.arraycopy(key, 0, nextKey, offset, keyLength);
+    return new KeyValue(nextKey, 0, nextKey.length, null, 0, 0, null, 0, 0,
+      HConstants.LATEST_TIMESTAMP, Type.Maximum, null, 0, 0);
   }
 
   @Override
