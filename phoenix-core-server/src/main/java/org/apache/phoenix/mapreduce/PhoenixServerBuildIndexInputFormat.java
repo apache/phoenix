@@ -266,6 +266,12 @@ public class PhoenixServerBuildIndexInputFormat<T extends DBWritable> extends Ph
         }
       }
     }
+    if (keptSplits.isEmpty()) {
+      // No split means no reducer, which is what marks the index active
+      LOGGER.warn("No split can hold rows of view {}, not pruning {} splits",
+        qplan.getTableRef().getTable().getName(), splits.size());
+      return splits;
+    }
     LOGGER.info("Kept {} of {} splits that can hold rows of view {}", keptSplits.size(),
       splits.size(), qplan.getTableRef().getTable().getName());
     return keptSplits;

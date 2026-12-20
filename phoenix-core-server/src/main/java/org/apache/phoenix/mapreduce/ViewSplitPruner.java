@@ -23,6 +23,7 @@ import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.phoenix.schema.PColumn;
 import org.apache.phoenix.schema.PTable;
 import org.apache.phoenix.schema.PTableType;
+import org.apache.phoenix.schema.SortOrder;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.IndexUtil;
 
@@ -44,8 +45,8 @@ public final class ViewSplitPruner {
 
   /**
    * Returns a pruner for the given table, or null if its key ranges cannot be pruned: not a view of
-   * a multi-tenant, unsalted table with a fixed width tenant column, or no view constant on the PK
-   * column after the tenant column.
+   * a multi-tenant, unsalted table with a fixed width tenant column, or no view constant on the ASC
+   * PK column after the tenant column.
    */
   public static ViewSplitPruner create(PTable table) {
     if (
@@ -59,12 +60,13 @@ public final class ViewSplitPruner {
       return null;
     }
     // The view constants of the PK columns after the tenant column, up to the first column without
-    // one. A variable width or short value ends the prefix, as the next column's offset is unknown.
+    // one or a DESC column (auto partition constants are stored ASC regardless of sort order). A
+    // variable width or short value ends the prefix, as its separator or padding is not appended.
     byte[] prefix = ByteUtil.EMPTY_BYTE_ARRAY;
     ImmutableBytesWritable ptr = new ImmutableBytesWritable();
     for (int i = 1; i < pkColumns.size(); i++) {
       PColumn column = pkColumns.get(i);
-      if (!IndexUtil.getViewConstantValue(column, ptr)) {
+      if (column.getSortOrder() == SortOrder.DESC || !IndexUtil.getViewConstantValue(column, ptr)) {
         break;
       }
       prefix = ByteUtil.concat(prefix, ptr.copyBytes());

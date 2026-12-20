@@ -143,11 +143,9 @@ public class ViewSplitPrunerTest extends BaseConnectionlessQueryTest {
   }
 
   @Test
-  public void testDescConstant() throws Exception {
-    ViewSplitPruner pruner = pruner("VSP_VIEW_DESC");
-    // 'abc' DESC is stored inverted
-    assertTrue(pruner.canHold(key(T1, "\\x9E\\x9D\\x9C"), key(T1, "\\x9E\\x9D\\x9D")));
-    assertFalse(pruner.canHold(key(T1, "abc"), key(T1, "abd")));
+  public void testDescConstantNotUsed() throws Exception {
+    // auto partition view constants of DESC columns are stored ASC, so DESC ends the prefix
+    assertNull(pruner("VSP_VIEW_DESC"));
   }
 
   /**
