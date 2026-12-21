@@ -36,6 +36,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.ServerName;
 import org.apache.hadoop.hbase.TableName;
@@ -75,6 +76,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
   private static int countOfDummyResults = 0;
   private static int countOfValidResults = 0;
   private static final List<String> TABLE_NAMES = Collections.synchronizedList(new ArrayList<>());
+  // Moves to make on the next dummies, for tests that need restarts at exact points
+  private static final AtomicInteger DUMMY_MOVES_LEFT = new AtomicInteger();
 
   private static class TestScanningResultPostValidResultCaller
     extends ScanningResultPostValidResultCaller {
@@ -104,8 +107,9 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
     @Override
     public void postDummyProcess() {
       if (
-        hasTestStarted && (countOfDummyResults++ % 3) == 0
-          && (countOfDummyResults < 17 || countOfDummyResults > 28 && countOfDummyResults < 40)
+        DUMMY_MOVES_LEFT.getAndUpdate(n -> Math.max(n - 1, 0)) > 0
+          || hasTestStarted && (countOfDummyResults++ % 3) == 0
+            && (countOfDummyResults < 17 || countOfDummyResults > 28 && countOfDummyResults < 40)
       ) {
         LOGGER.info("Moving regions of tables {}. current count of dummy results: {}", TABLE_NAMES,
           countOfDummyResults);
@@ -140,6 +144,7 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
     hasTestStarted = false;
     countOfDummyResults = 0;
     countOfValidResults = 0;
+    DUMMY_MOVES_LEFT.set(0);
   }
 
   private void assertServerPagingMetric(String tableName, ResultSet rs, boolean isDummyRowReturned)
@@ -710,6 +715,45 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
       assertEquals(75, rs.getInt(1));
       assertFalse(rs.next());
       assertServerPagingMetric(tablename, rs, true);
+    }
+  }
+
+  @Test
+  public void testLimitOffsetWithMovesWhileSkipping() throws Exception {
+    // Region [e, i) restarts twice while it still skips offset rows
+    assertEquals("mnopqrstuv", offsetRowsWithMoves(
+      "t_id VARCHAR NOT NULL, k1 INTEGER NOT NULL CONSTRAINT pk PRIMARY KEY (t_id, k1)", 2));
+  }
+
+  @Test
+  public void testLimitOffsetWithMoveAtStartRow() throws Exception {
+    // Region [e, i) starts at the real row e, which the restarted scan must still count
+    assertEquals("mnopqrstuv",
+      offsetRowsWithMoves("t_id VARCHAR NOT NULL, k1 INTEGER CONSTRAINT pk PRIMARY KEY (t_id)", 1));
+  }
+
+  private String offsetRowsWithMoves(String columns, int moves) throws Exception {
+    final String tablename = generateUniqueName();
+    TABLE_NAMES.add(tablename);
+    Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
+    try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
+      createTestTable(getUrl(),
+        "CREATE TABLE " + tablename + " (" + columns + ") SPLIT ON ('e','i','o')");
+      for (char c = 'a'; c <= 'z'; c++) {
+        conn.createStatement()
+          .execute("UPSERT INTO " + tablename + " VALUES ('" + c + "', " + (c - 'a') + ")");
+      }
+      conn.commit();
+      DUMMY_MOVES_LEFT.set(moves);
+      // t_id >= 'e' prunes region 1, so the first dummies come from region [e, i)
+      ResultSet rs = conn.createStatement().executeQuery(
+        "SELECT t_id FROM " + tablename + " WHERE t_id >= 'e' ORDER BY t_id LIMIT 10 OFFSET 8");
+      StringBuilder rows = new StringBuilder();
+      while (rs.next()) {
+        rows.append(rs.getString(1));
+      }
+      assertEquals(0, DUMMY_MOVES_LEFT.get());
+      return rows.toString();
     }
   }
 
