@@ -47,8 +47,11 @@ import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.util.Progressable;
 import org.apache.phoenix.coprocessorclient.BaseScannerRegionObserverConstants;
 import org.apache.phoenix.jdbc.PhoenixConnection;
+import org.apache.phoenix.schema.PColumnFamily;
 import org.apache.phoenix.schema.PTable;
+import org.apache.phoenix.schema.PTable.IndexType;
 import org.apache.phoenix.util.ScanUtil;
+import org.apache.phoenix.util.SchemaUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -89,11 +92,15 @@ public final class PhoenixSyncTableChunkRepairer {
   private final boolean isReadAllVersions;
   private final int repairBatchSize;
   private final String tableName;
+  /** Repairs the table's indexes alongside its data; null when the table has none to repair. */
+  private final PhoenixSyncTableIndexRepairer indexRepairer;
   private boolean quietPerCallLogging;
 
   public PhoenixSyncTableChunkRepairer(Connection sourceConnection, Connection targetConnection,
     PTable pTable, byte[] physicalTableName, String tableName, long fromTime, long toTime,
-    boolean isRawScan, boolean isReadAllVersions, int repairBatchSize) {
+    boolean isRawScan, boolean isReadAllVersions, int repairBatchSize,
+    PhoenixSyncTableIndexRepairer indexRepairer) {
+    this.indexRepairer = indexRepairer;
     this.sourceConnection = sourceConnection;
     this.targetConnection = targetConnection;
     this.pTable = pTable;
@@ -125,10 +132,10 @@ public final class PhoenixSyncTableChunkRepairer {
 
   /**
    * Repairs one mismatched chunk. Returns a {@link ChunkRepairResult} carrying the terminal status
-   * and accumulated {@link DriftCounters}; never throws on per-chunk scan/flush failure (returns
-   * {@link ChunkRepairResult.Status#REPAIR_FAILED}). The only declared {@link SQLException}
-   * surfaces from {@link Connection#unwrap}, which indicates a misconfigured connection rather than
-   * a per-chunk fault.
+   * and accumulated {@link DriftCounters}; never throws on per-chunk scan/flush failure, nor on an
+   * unexpected runtime failure (returns {@link ChunkRepairResult.Status#REPAIR_FAILED}). The only
+   * declared {@link SQLException} surfaces from {@link Connection#unwrap}, which indicates a
+   * misconfigured connection rather than a per-chunk fault.
    */
   public ChunkRepairResult repair(ChunkRepairRequest req, Progressable progress)
     throws SQLException {
@@ -171,6 +178,14 @@ public final class PhoenixSyncTableChunkRepairer {
         Bytes.toStringBinary(req.sourceStart), Bytes.toStringBinary(req.sourceEnd), tableName,
         e.getMessage(), e);
       return ChunkRepairResult.failed(drift, e);
+    } catch (RuntimeException e) {
+      // The same isolation for a failure nobody planned for on one row (the index repair adds
+      // several): left to escape, it fails the task, and every retry meets the same row again.
+      LOGGER.error("Repair failed unexpectedly for chunk source=[{}, {}] on table {}: {}",
+        Bytes.toStringBinary(req.sourceStart), Bytes.toStringBinary(req.sourceEnd), tableName,
+        e.getMessage(), e);
+      return ChunkRepairResult.failed(drift,
+        new IOException("Unexpected failure repairing chunk of table " + tableName, e));
     }
 
     ChunkRepairResult result = ChunkRepairResult.completed(drift);
@@ -279,13 +294,13 @@ public final class PhoenixSyncTableChunkRepairer {
       }
 
       if (pendingPuts.size() + pendingDeletes.size() >= repairBatchSize) {
-        flushRepairMutations(targetHTable, pendingPuts, pendingDeletes);
+        flushRepairMutations(targetHTable, pendingPuts, pendingDeletes, drift);
       }
       if (progress != null) {
         progress.progress();
       }
     }
-    flushRepairMutations(targetHTable, pendingPuts, pendingDeletes);
+    flushRepairMutations(targetHTable, pendingPuts, pendingDeletes, drift);
   }
 
   /**
@@ -479,6 +494,7 @@ public final class PhoenixSyncTableChunkRepairer {
       !CellUtil.isDelete(cell) && rowRepairBuffer.targetRowRecord(targetHTable).wouldShadow(cell)
     ) {
       rowRepairBuffer.anyCellUnrepairable = true;
+      rowRepairBuffer.anyCellShadowed = true;
       return false;
     }
     mirrorSourceCell(cell, rowRepairBuffer);
@@ -577,16 +593,61 @@ public final class PhoenixSyncTableChunkRepairer {
     scan.setCacheBlocks(false);
     scan.setTimeRange(fromTime, toTime);
     scan.setCaching(1000);
+    restrictToDataFamilies(scan, pTable);
     ScanUtil.setScanAttributesForPhoenixTTL(scan, pTable, phoenixConn);
     scan.setAttribute(BaseScannerRegionObserverConstants.IS_STRICT_TTL, TRUE_BYTES);
     return scan;
   }
 
   /**
-   * Flushes the accumulated Put and Delete batches to target as a single mixed RPC via
-   * {@link Table#batch}. The mixed batch (rather than separate {@code put()} + {@code delete()}
-   * calls) closes the inter-RPC window where a JVM/regionserver crash between the two could leave
-   * target with Puts applied but matching Deletes missing.
+   * Limits a scan to the data families when the table has a local index. Local index rows live in
+   * the same table, in the {@code L#} family, under keys that embed the region start key, and the
+   * server builds them from the data. They are not comparable between clusters whose regions
+   * differ, so the walk neither hashes nor mirrors them. A local index synced directly has no
+   * indexes of its own and is scanned whole.
+   */
+  static void restrictToDataFamilies(Scan scan, PTable table) {
+    boolean hasLocalIndex = false;
+    for (PTable index : table.getIndexes()) {
+      hasLocalIndex |= index.getIndexType() == IndexType.LOCAL;
+    }
+    if (!hasLocalIndex) {
+      return;
+    }
+    for (PColumnFamily family : table.getColumnFamilies()) {
+      scan.addFamily(family.getName().getBytes());
+    }
+    // A table with only primary key columns has no family of its own but still has the empty column
+    scan.addFamily(SchemaUtil.getEmptyColumnFamily(table));
+  }
+
+  /**
+   * Writes the accumulated Put and Delete batches to target. A table with indexes hands them to the
+   * {@link PhoenixSyncTableIndexRepairer}, which writes the data rows together with their index
+   * rows; any other table gets them as one mixed batch.
+   */
+  private void flushRepairMutations(Table targetHTable, List<Put> puts, List<Delete> deletes,
+    DriftCounters drift) throws IOException {
+    if (puts.isEmpty() && deletes.isEmpty()) {
+      return;
+    }
+    if (indexRepairer != null) {
+      indexRepairer.repair(targetHTable, puts, deletes, drift);
+    } else {
+      List<Row> mutations = new ArrayList<>(puts.size() + deletes.size());
+      mutations.addAll(puts);
+      mutations.addAll(deletes);
+      writeBatch(targetHTable, mutations);
+    }
+    puts.clear();
+    deletes.clear();
+  }
+
+  /**
+   * Sends the mutations to the table as a single mixed RPC via {@link Table#batch}. The mixed batch
+   * (rather than separate {@code put()} + {@code delete()} calls) closes the inter-RPC window where
+   * a JVM/regionserver crash between the two could leave target with Puts applied but matching
+   * Deletes missing.
    * <p>
    * {@link Table#batch} does NOT throw for partial failures — per-mutation failures (e.g.
    * {@code NotServingRegionException} from a region split mid-batch, {@code WrongRegionException}
@@ -595,17 +656,10 @@ public final class PhoenixSyncTableChunkRepairer {
    * {@code REPAIR_FAILED} rather than silently marking it {@code REPAIRED}; on re-run the resume
    * filter excludes {@code REPAIR_FAILED} and the chunk re-enters as an unprocessed gap.
    */
-  private void flushRepairMutations(Table targetHTable, List<Put> puts, List<Delete> deletes)
-    throws IOException {
-    if (puts.isEmpty() && deletes.isEmpty()) {
-      return;
-    }
-    List<Row> mutations = new ArrayList<>(puts.size() + deletes.size());
-    mutations.addAll(puts);
-    mutations.addAll(deletes);
+  static void writeBatch(Table table, List<Row> mutations) throws IOException {
     Object[] results = new Object[mutations.size()];
     try {
-      targetHTable.batch(mutations, results);
+      table.batch(mutations, results);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IOException("Interrupted while flushing repair mutations", e);
@@ -629,8 +683,6 @@ public final class PhoenixSyncTableChunkRepairer {
           firstFailure.getMessage()),
         firstFailure);
     }
-    puts.clear();
-    deletes.clear();
   }
 
   /**
@@ -928,6 +980,8 @@ public final class PhoenixSyncTableChunkRepairer {
     Delete delete;
     TargetRowRecord targetRowRecord;
     boolean anyCellUnrepairable;
+    /** Set only when a target tombstone masks a source Put (see {@link #anyCellUnrepairable}). */
+    boolean anyCellShadowed;
 
     RowRepairBuffer(byte[] rowKey) {
       this.rowKey = rowKey;
@@ -990,6 +1044,13 @@ public final class PhoenixSyncTableChunkRepairer {
     }
 
     void flush(List<Put> pendingPuts, List<Delete> pendingDeletes) {
+      if (indexRepairer != null && anyCellShadowed) {
+        // A masked row is dropped whole: writing its unmasked cells would fix the data but leave
+        // the index rows stale. The caller has already counted the row in rowsCannotRepair.
+        LOGGER.warn("ROW_MASKED: row {} of table {} is masked by a target tombstone, not repaired",
+          Bytes.toStringBinary(rowKey), tableName);
+        return;
+      }
       if (put != null) {
         pendingPuts.add(put);
       }

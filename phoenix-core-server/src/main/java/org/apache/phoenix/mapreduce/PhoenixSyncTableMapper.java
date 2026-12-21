@@ -139,9 +139,14 @@ public class PhoenixSyncTableMapper
       connectToTargetCluster();
       globalConnection = createGlobalConnection(conf);
       syncTableOutputRepository = new PhoenixSyncTableOutputRepository(globalConnection);
+      // A dry-run never writes, so it needs no index work; a full run repairs the table's indexes.
+      PhoenixSyncTableIndexRepairer indexRepairer = isDryRun
+        ? null
+        : PhoenixSyncTableIndexRepairer
+          .createIfIndexed(targetConnection.unwrap(PhoenixConnection.class), tableName, isRawScan);
       chunkRepairer = new PhoenixSyncTableChunkRepairer(sourceConnection, targetConnection, pTable,
         physicalTableName, tableName, fromTime, toTime, isRawScan, isReadAllVersions,
-        repairBatchSize);
+        repairBatchSize, indexRepairer);
       chunkRepairer.setQuietPerCallLogging(isRowKeyMode);
     } catch (Exception e) {
       tryClosingResources();
@@ -715,6 +720,7 @@ public class PhoenixSyncTableMapper
     }
     scan.setCacheBlocks(false);
     scan.setTimeRange(fromTime, toTime);
+    PhoenixSyncTableChunkRepairer.restrictToDataFamilies(scan, pTable);
     if (isTargetScan) {
       scan.setLimit(1);
       scan.setCaching(1);

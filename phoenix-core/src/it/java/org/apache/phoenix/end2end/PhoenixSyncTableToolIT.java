@@ -83,8 +83,10 @@ import org.apache.phoenix.mapreduce.PhoenixSyncTableOutputRepository;
 import org.apache.phoenix.mapreduce.PhoenixSyncTableTool;
 import org.apache.phoenix.query.BaseTest;
 import org.apache.phoenix.query.KeyRange;
+import org.apache.phoenix.query.QueryConstants;
 import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.schema.types.PInteger;
+import org.apache.phoenix.schema.types.PLong;
 import org.apache.phoenix.util.PhoenixRuntime;
 import org.apache.phoenix.util.TestUtil;
 import org.junit.After;
@@ -457,6 +459,756 @@ public class PhoenixSyncTableToolIT {
 
     assertFalse("Should have checkpoint entries for local index", checkpointEntries.isEmpty());
     validateCheckpointEntries(indexName, null, counters, repairCounters);
+  }
+
+  /**
+   * The walk of a data table leaves its local index rows out: the server builds them from the data
+   * and their keys embed the region start key, so a local index row only source has is neither
+   * hashed nor counted as a missing row.
+   */
+  @Test
+  public void testDataTableWalkIgnoresLocalIndexRows() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    createLocalIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName,
+      uniqueTableName + "_LOCAL_IDX");
+    long ts = System.currentTimeMillis() - 60_000;
+    for (int id = 1; id <= 3; id++) {
+      plantDataRow(sourceConnection, id, "name_" + id, id * 10L, ts);
+      plantDataRow(targetConnection, id, "name_" + id, id * 10L, ts);
+    }
+    plantDataRow(sourceConnection, 4, "name_4", 40L, ts);
+    Put localRow = new Put(indexRowKey("name_1", 1));
+    localRow.addColumn(QueryConstants.DEFAULT_LOCAL_INDEX_COLUMN_FAMILY_BYTES,
+      QueryConstants.EMPTY_COLUMN_BYTES, ts, QueryConstants.VERIFIED_BYTES);
+    try (Table data = getHBaseTable(sourceConnection, uniqueTableName)) {
+      data.put(localRow);
+    }
+
+    Job dryRunJob = runSyncToolWithChunkSize(uniqueTableName, 1, "--dry-run", "--from-time", "0",
+      "--to-time", String.valueOf(waitUntilWallClockPasses(ts)));
+    SyncCountersResult counters = getSyncCounters(dryRunJob);
+    validateSyncCounters(counters, 4, 3, 3, 1);
+    assertRowDriftCounters(counters, 1, 0, 0, 0);
+  }
+
+  /**
+   * Rows that exist only on source: a dry-run writes nothing, a full run writes the data rows and
+   * their index rows, and target's index ends up cell for cell (key, value, timestamp) like
+   * source's.
+   */
+  @Test
+  public void testIndexRepairRowsMissingOnTarget() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    for (int id = 1; id <= 10; id++) {
+      sourceConnection.createStatement().execute("UPSERT INTO " + uniqueTableName
+        + " (ID, NAME, NAME_VALUE) VALUES (" + id + ", 'name_" + id + "', " + id * 10 + ")");
+    }
+    sourceConnection.commit();
+    List<String> sourceIndexCells = rawPutCells(sourceConnection, indexName);
+    assertFalse("The index of source must hold the rows", sourceIndexCells.isEmpty());
+
+    long toTime = waitUntilWallClockPasses(System.currentTimeMillis());
+    Job dryRunJob = runSyncToolWithChunkSize(uniqueTableName, 1, "--dry-run", "--from-time", "0",
+      "--to-time", String.valueOf(toTime));
+    assertRowDriftCounters(getSyncCounters(dryRunJob), 10, 0, 0, 0);
+    assertTrue("A dry-run must not write the data rows",
+      rawPutCells(targetConnection, uniqueTableName).isEmpty());
+    assertTrue("A dry-run must not write the index rows",
+      rawPutCells(targetConnection, indexName).isEmpty());
+
+    Job repairJob = runSyncToolWithChunkSize(uniqueTableName, 1, "--from-time", "0", "--to-time",
+      String.valueOf(toTime));
+    SyncCountersResult repairCounters = getSyncCounters(repairJob);
+    assertRowDriftCounters(repairCounters, 10, 0, 0, 0);
+    assertEquals("Every chunk should be repaired", repairCounters.chunksMismatched,
+      repairCounters.chunksRepaired);
+
+    verifyDataIdentical(sourceConnection, targetConnection, uniqueTableName);
+    assertEquals("Target's index must be cell for cell what source's is", sourceIndexCells,
+      rawPutCells(targetConnection, indexName));
+    assertIndexTableInSync(indexName, toTime);
+    String viaIndex = "SELECT /*+ INDEX(" + uniqueTableName + " " + indexName
+      + ") */ ID, NAME, NAME_VALUE FROM " + uniqueTableName + " ORDER BY ID";
+    String viaData =
+      "SELECT /*+ NO_INDEX */ ID, NAME, NAME_VALUE FROM " + uniqueTableName + " ORDER BY ID";
+    List<TestRow> sourceRows = queryAllRows(sourceConnection, viaData);
+    assertEquals(sourceRows, queryAllRows(targetConnection, viaIndex));
+    assertEquals(sourceRows, queryAllRows(targetConnection, viaData));
+  }
+
+  /**
+   * A row whose data cells or index row are masked by a tombstone on target is dropped whole: not
+   * even its unmasked cells are written, the chunk is UNREPAIRABLE, and the other rows are
+   * repaired. Row 3: data masked; row 4: index row masked; row 5: both.
+   */
+  @Test
+  public void testIndexRepairRowMasked() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    // One commit, so every row (and index row) of source carries the same timestamp.
+    for (int id = 1; id <= 5; id++) {
+      sourceConnection.createStatement().execute("UPSERT INTO " + uniqueTableName
+        + " (ID, NAME, NAME_VALUE) VALUES (" + id + ", 'name_" + id + "', " + id * 10 + ")");
+    }
+    sourceConnection.commit();
+    List<String> sourceDataCells = rawPutCells(sourceConnection, uniqueTableName);
+    List<String> sourceIndexCells = rawPutCells(sourceConnection, indexName);
+    final long toTime = waitUntilWallClockPasses(System.currentTimeMillis());
+    // above --to-time, so the tombstones are not part of the compared window
+    final long tombstoneTs = waitUntilWallClockPasses(toTime + 1L);
+
+    writeRawDeleteColumn(targetConnection, uniqueTableName, integerRowKey(3), "0", "NAME",
+      tombstoneTs);
+    writeRawDeleteFamily(targetConnection, indexName,
+      indexRowKeyOf(sourceConnection, indexName, "name_4"), "0", tombstoneTs);
+    writeRawDeleteFamily(targetConnection, uniqueTableName, integerRowKey(5), "0", tombstoneTs);
+    writeRawDeleteFamily(targetConnection, indexName,
+      indexRowKeyOf(sourceConnection, indexName, "name_5"), "0", tombstoneTs);
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(toTime));
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    // Row 5 has no cell left to mirror, so it is not counted as missing; all three cannot repair.
+    assertRowDriftCounters(counters, 4, 0, 0, 3);
+    assertTrue("The masked rows' chunks are unrepairable", counters.chunksUnrepairable >= 1);
+    assertTrue("The other rows' chunks are repaired", counters.chunksRepaired >= 1);
+
+    assertEquals(
+      "Only the unmasked rows reach target's data", withoutRows(sourceDataCells,
+        "\\x80\\x00\\x00\\x03", "\\x80\\x00\\x00\\x04", "\\x80\\x00\\x00\\x05"),
+      rawPutCells(targetConnection, uniqueTableName));
+    assertEquals("Only the unmasked rows reach target's index",
+      withoutRows(sourceIndexCells, "name_3\\x00", "name_4\\x00", "name_5\\x00"),
+      rawPutCells(targetConnection, indexName));
+  }
+
+  /**
+   * Rows that exist on both sides in another state: the index rows follow the data. Row 1: the
+   * indexed column changes, so the index row moves. Row 2: a covered column changes. Row 3: target
+   * lacks a covered cell. Row 4: target has a covered cell that source lacks. Row 5: target has
+   * written the row again since, and the version source has is hidden under the newer one until
+   * that one is deleted.
+   */
+  @Test
+  public void testIndexRepairChangedRows() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    long ts = System.currentTimeMillis() - 60_000;
+    plantIndexedRow(sourceConnection, indexName, 1, "new_1", 10L, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 1, "name_1", 10L, ts);
+    plantIndexedRow(sourceConnection, indexName, 2, "name_2", 25L, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 2, "name_2", 20L, ts);
+    plantIndexedRow(sourceConnection, indexName, 3, "name_3", 30L, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 3, "name_3", null, ts);
+    plantIndexedRow(sourceConnection, indexName, 4, "name_4", null, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 4, "name_4", 40L, ts);
+    plantIndexedRow(sourceConnection, indexName, 5, "name_5", 50L, ts);
+    plantIndexedRow(targetConnection, indexName, 5, "name_5", 50L, ts);
+    plantIndexedRow(targetConnection, indexName, 5, "name_5", 55L, ts + 1000);
+    assertNotEquals(visibleCells(sourceConnection, indexName),
+      visibleCells(targetConnection, indexName));
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(ts + 5000));
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 0, 0, 0, 0);
+    assertEquals("Every chunk should be repaired", counters.chunksMismatched,
+      counters.chunksRepaired);
+
+    assertEquals(visibleCells(sourceConnection, uniqueTableName),
+      visibleCells(targetConnection, uniqueTableName));
+    assertEquals("No cell of an old index row may show again",
+      visibleCells(sourceConnection, indexName), visibleCells(targetConnection, indexName));
+    assertTrue(
+      "Row 4 has no NAME_VALUE, so its index row carries the DeleteColumn that Phoenix "
+        + "writes for a null covered column",
+      hasDeleteColumn(targetConnection, indexName, indexRowKey("name_4", 4), "0:NAME_VALUE"));
+    assertIndexTableInSync(indexName, result.toTime);
+  }
+
+  /**
+   * A changed row whose new index row is masked by a tombstone on target is dropped whole, data
+   * included; the changed row next to it is repaired.
+   */
+  @Test
+  public void testIndexRepairChangedRowMasked() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    long ts = System.currentTimeMillis() - 60_000;
+    plantIndexedRow(sourceConnection, indexName, 1, "new_1", 10L, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 1, "name_1", 10L, ts);
+    plantIndexedRow(sourceConnection, indexName, 2, "name_2", 25L, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 2, "name_2", 20L, ts);
+    // above --to-time, so the tombstone is not part of the compared window
+    writeRawDeleteFamily(targetConnection, indexName,
+      Bytes.add(Bytes.toBytes("new_1"), new byte[] { 0 }, integerRowKey(1)), "0", ts + 6000);
+    List<String> targetDataBefore = rawPutCells(targetConnection, uniqueTableName);
+    List<String> targetIndexBefore = rawPutCells(targetConnection, indexName);
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(ts + 5000));
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 0, 0, 0, 1);
+    assertTrue("The masked row's chunk is unrepairable", counters.chunksUnrepairable >= 1);
+    assertTrue("The other row's chunk is repaired", counters.chunksRepaired >= 1);
+
+    assertEquals("Row 1 keeps its data", withRows(targetDataBefore, "\\x80\\x00\\x00\\x01"),
+      withRows(rawPutCells(targetConnection, uniqueTableName), "\\x80\\x00\\x00\\x01"));
+    assertEquals("Row 1 keeps its index row", withRows(targetIndexBefore, "name_1\\x00"),
+      withRows(rawPutCells(targetConnection, indexName), "name_1\\x00"));
+    assertTrue("Row 1 gets no new index row",
+      withRows(rawPutCells(targetConnection, indexName), "new_1\\x00").isEmpty());
+    assertEquals("Row 2 is repaired",
+      withRows(visibleCells(sourceConnection, uniqueTableName), "\\x80\\x00\\x00\\x02"),
+      withRows(visibleCells(targetConnection, uniqueTableName), "\\x80\\x00\\x00\\x02"));
+    assertEquals(withRows(visibleCells(sourceConnection, indexName), "name_2\\x00"),
+      withRows(visibleCells(targetConnection, indexName), "name_2\\x00"));
+  }
+
+  /**
+   * A repair that no read of the row sees leaves its index rows alone: with --read-all-versions, an
+   * old version that source has and target lacks is written to the data row only.
+   */
+  @Test
+  public void testIndexRepairChangeNoReadSees() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 3, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    long ts = System.currentTimeMillis() - 60_000;
+    plantIndexedRow(sourceConnection, indexName, 1, 10, ts);
+    plantIndexedRow(sourceConnection, indexName, 1, 20, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 1, 20, ts + 1000);
+    List<String> targetIndexBefore = rawPutCells(targetConnection, indexName);
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(ts + 5000), "--read-all-versions");
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 0, 0, 0, 0);
+    assertTrue("The drift must be found", counters.chunksMismatched >= 1);
+    assertEquals("Every chunk should be repaired", counters.chunksMismatched,
+      counters.chunksRepaired);
+
+    assertEquals(rawPutCells(sourceConnection, uniqueTableName),
+      rawPutCells(targetConnection, uniqueTableName));
+    assertEquals("The index rows are not touched", targetIndexBefore,
+      rawPutCells(targetConnection, indexName));
+  }
+
+  /**
+   * Rows whose values are right but whose timestamps differ, target older (row 1) and target newer
+   * (row 2): the index rows move to source's timestamps and no cell of the old ones shows again.
+   * The tool run on the index table itself then finds nothing to repair.
+   */
+  @Test
+  public void testIndexRepairTimestampOnlyRows() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    long ts = System.currentTimeMillis() - 60_000;
+    plantIndexedRow(sourceConnection, indexName, 1, 10, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 1, 10, ts);
+    plantIndexedRow(sourceConnection, indexName, 2, 20, ts);
+    plantIndexedRow(targetConnection, indexName, 2, 20, ts + 1000);
+    assertNotEquals(visibleCells(sourceConnection, indexName),
+      visibleCells(targetConnection, indexName));
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(ts + 5000));
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 0, 0, 0, 0);
+    assertEquals("Every chunk should be repaired", counters.chunksMismatched,
+      counters.chunksRepaired);
+
+    assertEquals(visibleCells(sourceConnection, uniqueTableName),
+      visibleCells(targetConnection, uniqueTableName));
+    assertEquals("The index rows are at the timestamps of source",
+      visibleCells(sourceConnection, indexName), visibleCells(targetConnection, indexName));
+    assertIndexTableInSync(indexName, result.toTime);
+  }
+
+  /**
+   * A row that differs only in its timestamps, and whose new index row is masked by a tombstone on
+   * target, is dropped whole, data included; the row next to it is repaired.
+   */
+  @Test
+  public void testIndexRepairTimestampOnlyRowMasked() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    long ts = System.currentTimeMillis() - 60_000;
+    plantIndexedRow(sourceConnection, indexName, 1, 10, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 1, 10, ts);
+    plantIndexedRow(sourceConnection, indexName, 2, 20, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 2, 20, ts);
+    // above --to-time, so the tombstone is not part of the compared window
+    writeRawDeleteFamily(targetConnection, indexName,
+      Bytes.add(Bytes.toBytes("name_1"), new byte[] { 0 }, integerRowKey(1)), "0", ts + 6000);
+    List<String> targetDataBefore = rawPutCells(targetConnection, uniqueTableName);
+    List<String> targetIndexBefore = rawPutCells(targetConnection, indexName);
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(ts + 5000));
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 0, 0, 0, 1);
+    assertTrue("The masked row's chunk is unrepairable", counters.chunksUnrepairable >= 1);
+    assertTrue("The other row's chunk is repaired", counters.chunksRepaired >= 1);
+
+    assertEquals("Row 1 keeps its data", withRows(targetDataBefore, "\\x80\\x00\\x00\\x01"),
+      withRows(rawPutCells(targetConnection, uniqueTableName), "\\x80\\x00\\x00\\x01"));
+    assertEquals("Row 1 keeps its index row", withRows(targetIndexBefore, "name_1\\x00"),
+      withRows(rawPutCells(targetConnection, indexName), "name_1\\x00"));
+    assertEquals("Row 2 is repaired",
+      withRows(visibleCells(sourceConnection, uniqueTableName), "\\x80\\x00\\x00\\x02"),
+      withRows(visibleCells(targetConnection, uniqueTableName), "\\x80\\x00\\x00\\x02"));
+    assertEquals(withRows(visibleCells(sourceConnection, indexName), "name_2\\x00"),
+      withRows(visibleCells(targetConnection, indexName), "name_2\\x00"));
+  }
+
+  /**
+   * Rows that exist only on target are removed together with their index rows, including the old
+   * versions an index row keeps, which would show again under a deleted newer one. A row missing
+   * from target is mirrored in the same chunk.
+   */
+  @Test
+  public void testIndexRepairRowsExtraOnTarget() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    long ts = System.currentTimeMillis() - 60_000;
+    // target is only compared inside the chunks of source, so source needs a row
+    plantIndexedRow(sourceConnection, indexName, 1, 10, ts);
+    // the second write changes a covered column, so each index row holds two versions of it
+    for (int id = 2; id <= 4; id++) {
+      plantIndexedRow(targetConnection, indexName, id, id * 10, ts);
+      plantIndexedRow(targetConnection, indexName, id, id * 20, ts + 1000);
+    }
+    assertEquals(3 * 2, visibleCells(targetConnection, indexName).size());
+    assertTrue("The index rows must hold old versions",
+      rawPutCells(targetConnection, indexName).size() > 3 * 2);
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(ts + 5000));
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 1, 3, 0, 0);
+    assertEquals("Every chunk should be repaired", counters.chunksMismatched,
+      counters.chunksRepaired);
+
+    verifyDataIdentical(sourceConnection, targetConnection, uniqueTableName);
+    assertEquals(visibleCells(sourceConnection, uniqueTableName),
+      visibleCells(targetConnection, uniqueTableName));
+    assertEquals("No index cell of a removed row may be visible again",
+      visibleCells(sourceConnection, indexName), visibleCells(targetConnection, indexName));
+    assertIndexTableInSync(indexName, result.toTime);
+  }
+
+  /**
+   * A row whose delete would leave cells behind, because they are above --to-time, is not repaired
+   * yet: its data and index rows stay as they are while the other extra row goes.
+   */
+  @Test
+  public void testIndexRepairExtraRowWithCellsAboveToTime() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    long ts = System.currentTimeMillis() - 60_000;
+    plantIndexedRow(sourceConnection, indexName, 1, 10, ts);
+    plantIndexedRow(targetConnection, indexName, 2, 20, ts);
+    plantIndexedRow(targetConnection, indexName, 3, 30, ts);
+    // a write after --to-time: every visible cell of row 2 is now above it
+    plantIndexedRow(targetConnection, indexName, 2, 21, ts + 9000);
+    List<String> expectedData = new ArrayList<>(visibleCells(sourceConnection, uniqueTableName));
+    expectedData
+      .addAll(withRows(visibleCells(targetConnection, uniqueTableName), "\\x80\\x00\\x00\\x02"));
+    List<String> expectedIndex = new ArrayList<>(visibleCells(sourceConnection, indexName));
+    expectedIndex.addAll(withRows(visibleCells(targetConnection, indexName), "name_2\\x00"));
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(ts + 5000));
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 1, 2, 0, 1);
+    assertTrue("The chunk that keeps row 2 is unrepairable", counters.chunksUnrepairable >= 1);
+
+    assertEquals("Row 3 is gone and row 2 keeps its data", expectedData,
+      visibleCells(targetConnection, uniqueTableName));
+    assertEquals("Row 3 is gone and row 2 keeps its index row", expectedIndex,
+      visibleCells(targetConnection, indexName));
+  }
+
+  /**
+   * The indexes of a table are repaired from the rows the scan returns, so --raw-scan is refused.
+   */
+  @Test
+  public void testIndexRepairRefusesRawScan() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName,
+      uniqueTableName + "_IDX");
+    insertTestData(sourceConnection, uniqueTableName, 1, 3);
+    String[] args = new String[] { "--table-name", uniqueTableName, "--target-cluster",
+      targetZkQuorum, "--run-foreground", "--raw-scan", "--to-time",
+      String.valueOf(waitUntilWallClockPasses(System.currentTimeMillis())) };
+    assertSyncToolFails(args, "A full run with --raw-scan must fail on a table with indexes");
+  }
+
+  /**
+   * A table with an uncovered index cannot have its indexes repaired. A full run is refused before
+   * a job is submitted, not inside every mapper attempt; a dry-run writes nothing and goes on.
+   */
+  @Test
+  public void testIndexRepairRefusesUncoveredIndexBeforeSubmittingAJob() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexDdl = "CREATE UNCOVERED INDEX IF NOT EXISTS " + uniqueTableName
+      + "_UNCOVERED_IDX ON " + uniqueTableName + " (NAME)";
+    sourceConnection.createStatement().execute(indexDdl);
+    targetConnection.createStatement().execute(indexDdl);
+    insertTestData(sourceConnection, uniqueTableName, 1, 3);
+    String toTime = String.valueOf(waitUntilWallClockPasses(System.currentTimeMillis()));
+
+    PhoenixSyncTableTool fullRun = new PhoenixSyncTableTool();
+    fullRun.setConf(sourceClusterConf());
+    int exitCode = fullRun.run(new String[] { "--table-name", uniqueTableName, "--target-cluster",
+      targetZkQuorum, "--run-foreground", "--to-time", toTime });
+    assertTrue("A full run on a table with an uncovered index must be refused", exitCode != 0);
+    assertNull("No job is submitted for a refused table", fullRun.getJob());
+
+    PhoenixSyncTableTool dryRun = new PhoenixSyncTableTool();
+    dryRun.setConf(sourceClusterConf());
+    dryRun.run(new String[] { "--table-name", uniqueTableName, "--target-cluster", targetZkQuorum,
+      "--run-foreground", "--dry-run", "--to-time", toTime });
+    assertNotNull("A dry-run of the same table goes on", dryRun.getJob());
+  }
+
+  /**
+   * Local index rows are rows of the data table, in family L#0. Rows that exist only on source: a
+   * dry-run writes nothing, a full run writes the data rows and their local index rows, and target
+   * ends up cell for cell (key, value, timestamp) like source, data table and index alike.
+   */
+  @Test
+  public void testIndexRepairLocalIndexRowsMissingOnTarget() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_LOCAL_IDX";
+    createLocalIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    for (int id = 1; id <= 10; id++) {
+      sourceConnection.createStatement().execute("UPSERT INTO " + uniqueTableName
+        + " (ID, NAME, NAME_VALUE) VALUES (" + id + ", 'name_" + id + "', " + id * 10 + ")");
+    }
+    sourceConnection.commit();
+    List<String> sourceCells = rawPutCells(sourceConnection, uniqueTableName);
+    assertTrue("Source must hold local index rows next to the data rows",
+      sourceCells.stream().anyMatch(cell -> cell.contains("|L#0|")));
+
+    long toTime = waitUntilWallClockPasses(System.currentTimeMillis());
+    Job dryRunJob = runSyncToolWithChunkSize(uniqueTableName, 1, "--dry-run", "--from-time", "0",
+      "--to-time", String.valueOf(toTime));
+    assertRowDriftCounters(getSyncCounters(dryRunJob), 10, 0, 0, 0);
+    assertTrue("A dry-run must not write anything",
+      rawPutCells(targetConnection, uniqueTableName).isEmpty());
+
+    Job repairJob = runSyncToolWithChunkSize(uniqueTableName, 1, "--from-time", "0", "--to-time",
+      String.valueOf(toTime));
+    SyncCountersResult repairCounters = getSyncCounters(repairJob);
+    assertRowDriftCounters(repairCounters, 10, 0, 0, 0);
+    assertEquals("Every chunk should be repaired", repairCounters.chunksMismatched,
+      repairCounters.chunksRepaired);
+
+    assertEquals("Target must hold what the server wrote on source, local index rows included",
+      sourceCells, rawPutCells(targetConnection, uniqueTableName));
+    String viaIndex = "SELECT /*+ INDEX(" + uniqueTableName + " " + indexName
+      + ") */ ID, NAME, NAME_VALUE FROM " + uniqueTableName + " ORDER BY ID";
+    String viaData =
+      "SELECT /*+ NO_INDEX */ ID, NAME, NAME_VALUE FROM " + uniqueTableName + " ORDER BY ID";
+    List<TestRow> sourceRows = queryAllRows(sourceConnection, viaData);
+    assertEquals(sourceRows, queryAllRows(targetConnection, viaIndex));
+    assertEquals(sourceRows, queryAllRows(targetConnection, viaData));
+  }
+
+  /**
+   * Rows that exist only on target are removed together with their local index rows, including the
+   * old versions such a row keeps, which would show again under a deleted newer one. A row missing
+   * from target is mirrored in the same chunk.
+   */
+  @Test
+  public void testIndexRepairLocalIndexRowsExtraOnTarget() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    createLocalIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName,
+      uniqueTableName + "_LOCAL_IDX");
+    // target is only compared inside the chunks of source, so source needs a row
+    upsertNow(sourceConnection,
+      "UPSERT INTO " + uniqueTableName + " (ID, NAME, NAME_VALUE) VALUES (1, 'name_1', 10)");
+    // the second write changes a covered column, so each index row holds two versions of it
+    for (int id = 2; id <= 4; id++) {
+      upsertNow(targetConnection, "UPSERT INTO " + uniqueTableName
+        + " (ID, NAME, NAME_VALUE) VALUES (" + id + ", 'name_" + id + "', " + id * 10 + ")");
+      upsertNow(targetConnection, "UPSERT INTO " + uniqueTableName
+        + " (ID, NAME, NAME_VALUE) VALUES (" + id + ", 'name_" + id + "', " + id * 20 + ")");
+    }
+    assertTrue("The local index rows must hold old versions",
+      rawPutCells(targetConnection, uniqueTableName).size()
+          > visibleCells(targetConnection, uniqueTableName).size());
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0");
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 1, 3, 0, 0);
+    assertEquals("Every chunk should be repaired", counters.chunksMismatched,
+      counters.chunksRepaired);
+
+    assertEquals("No data or local index cell of a removed row may be visible again",
+      visibleCells(sourceConnection, uniqueTableName),
+      visibleCells(targetConnection, uniqueTableName));
+  }
+
+  /**
+   * Rows that exist on both sides in another state: the local index rows follow the data. Row 1:
+   * the indexed column changes, so the index row moves. Row 2: a covered column changes. Row 3:
+   * target lacks a covered cell. Row 4: target has a covered cell that source lacks.
+   */
+  @Test
+  public void testIndexRepairLocalIndexChangedRows() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    createLocalIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName,
+      uniqueTableName + "_LOCAL_IDX");
+    String upsert = "UPSERT INTO " + uniqueTableName;
+    // target is written first, so source's rows are the newer ones
+    upsertNow(targetConnection, upsert + " (ID, NAME, NAME_VALUE) VALUES (1, 'name_1', 10)");
+    upsertNow(targetConnection, upsert + " (ID, NAME, NAME_VALUE) VALUES (2, 'name_2', 20)");
+    upsertNow(targetConnection, upsert + " (ID, NAME) VALUES (3, 'name_3')");
+    upsertNow(targetConnection, upsert + " (ID, NAME, NAME_VALUE) VALUES (4, 'name_4', 40)");
+    upsertNow(sourceConnection, upsert + " (ID, NAME, NAME_VALUE) VALUES (1, 'new_1', 10)");
+    upsertNow(sourceConnection, upsert + " (ID, NAME, NAME_VALUE) VALUES (2, 'name_2', 25)");
+    upsertNow(sourceConnection, upsert + " (ID, NAME, NAME_VALUE) VALUES (3, 'name_3', 30)");
+    upsertNow(sourceConnection, upsert + " (ID, NAME) VALUES (4, 'name_4')");
+    assertNotEquals(visibleCells(sourceConnection, uniqueTableName),
+      visibleCells(targetConnection, uniqueTableName));
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0");
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 0, 0, 0, 0);
+    assertEquals("Every chunk should be repaired", counters.chunksMismatched,
+      counters.chunksRepaired);
+
+    assertEquals("No cell of an old local index row may show again",
+      visibleCells(sourceConnection, uniqueTableName),
+      visibleCells(targetConnection, uniqueTableName));
+  }
+
+  /**
+   * A row whose local index row is masked by a tombstone on target is dropped whole, data included;
+   * the rows next to it are repaired.
+   */
+  @Test
+  public void testIndexRepairLocalIndexRowMasked() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    createLocalIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName,
+      uniqueTableName + "_LOCAL_IDX");
+    // One commit, so every row (and index row) of source carries the same timestamp.
+    for (int id = 1; id <= 3; id++) {
+      sourceConnection.createStatement().execute("UPSERT INTO " + uniqueTableName
+        + " (ID, NAME, NAME_VALUE) VALUES (" + id + ", 'name_" + id + "', " + id * 10 + ")");
+    }
+    sourceConnection.commit();
+    List<String> sourceCells = rawPutCells(sourceConnection, uniqueTableName);
+    byte[] maskedIndexRow = indexRowKeyOf(sourceConnection, uniqueTableName, "name_2");
+    final long toTime = waitUntilWallClockPasses(System.currentTimeMillis());
+    // above --to-time, so the tombstone is not part of the compared window
+    final long tombstoneTs = waitUntilWallClockPasses(toTime + 1L);
+    writeRawDeleteFamily(targetConnection, uniqueTableName, maskedIndexRow, "L#0", tombstoneTs);
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(toTime));
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 3, 0, 0, 1);
+    assertTrue("The masked row's chunk is unrepairable", counters.chunksUnrepairable >= 1);
+    assertTrue("The other rows' chunks are repaired", counters.chunksRepaired >= 1);
+
+    assertEquals("Only the unmasked rows reach target, data and local index rows alike",
+      withoutRows(sourceCells, "\\x80\\x00\\x00\\x02", Bytes.toStringBinary(maskedIndexRow)),
+      rawPutCells(targetConnection, uniqueTableName));
+  }
+
+  /**
+   * A run that follows one that died part-way finishes the job, and the run after that writes
+   * nothing but the delete of an extra row again. The states a dead run leaves are planted straight
+   * in HBase. Row 1: its index row is written, its data row is not. Row 2: the new index row is
+   * written and the old one deleted, the data row still has the old state. Row 3: its index row is
+   * deleted, its data row is not.
+   */
+  @Test
+  public void testIndexRepairFinishesWhatADeadRunStarted() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    long ts = System.currentTimeMillis() - 60_000;
+    plantIndexedRow(sourceConnection, indexName, 1, "name_1", 10L, ts);
+    plantIndexedRow(sourceConnection, indexName, 2, "new_2", 20L, ts + 1000);
+    plantIndexRow(targetConnection, indexName, 1, "name_1", 10L, ts,
+      QueryConstants.UNVERIFIED_BYTES);
+    plantDataRow(targetConnection, 2, "name_2", 20L, ts);
+    plantIndexRow(targetConnection, indexName, 2, "new_2", 20L, ts + 1000,
+      QueryConstants.UNVERIFIED_BYTES);
+    plantIndexRow(targetConnection, indexName, 2, "name_2", 20L, ts, QueryConstants.VERIFIED_BYTES);
+    writeRawDeleteFamilyVersion(targetConnection, indexName, indexRowKey("name_2", 2), "0", ts);
+    plantIndexedRow(targetConnection, indexName, 3, "name_3", 30L, ts);
+    writeRawDeleteFamilyVersion(targetConnection, indexName, indexRowKey("name_3", 3), "0", ts);
+
+    String[] window = { "--from-time", "0", "--to-time", String.valueOf(ts + 5000) };
+    SyncCountersResult counters =
+      getSyncCounters(runSyncToolWithRepair(uniqueTableName, 1, window).repairJob);
+    assertRowDriftCounters(counters, 1, 1, 0, 0);
+    assertEquals("Every chunk should be repaired", counters.chunksMismatched,
+      counters.chunksRepaired);
+    assertEquals(visibleCells(sourceConnection, uniqueTableName),
+      visibleCells(targetConnection, uniqueTableName));
+    assertEquals(visibleCells(sourceConnection, indexName),
+      visibleCells(targetConnection, indexName));
+
+    List<String> dataAfterRepair = rawPutCells(targetConnection, uniqueTableName);
+    List<String> indexAfterRepair = rawPutCells(targetConnection, indexName);
+
+    // The same window again, as after a crash that lost the checkpoints. The delete of row 3 is at
+    // --to-time, which a scan of the window does not apply, so row 3 is extra once more: only its
+    // delete is written again.
+    cleanupCheckpointTable(sourceConnection, uniqueTableName, targetZkQuorum, null);
+    SyncCountersResult sameWindow =
+      getSyncCounters(runSyncToolWithRepair(uniqueTableName, 1, window).repairJob);
+    assertRowDriftCounters(sameWindow, 0, 1, 0, 0);
+    assertEquals("A row already removed is not unrepairable", 0, sameWindow.chunksUnrepairable);
+    assertEquals("The second run writes no data", dataAfterRepair,
+      rawPutCells(targetConnection, uniqueTableName));
+    assertEquals("The second run writes no index cell", indexAfterRepair,
+      rawPutCells(targetConnection, indexName));
+
+    RepairRunResult laterWindow = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(waitUntilWallClockPasses(System.currentTimeMillis())));
+    assertEquals("Nothing is left to repair", 0,
+      getSyncCounters(laterWindow.dryRunJob).chunksMismatched);
+  }
+
+  /**
+   * Every index of the table is repaired, each with its own cells: the first covers NAME_VALUE, the
+   * second covers nothing. Row 1 is missing from target, row 2 has another NAME so its index rows
+   * move, row 3 is extra on target.
+   */
+  @Test
+  public void testIndexRepairTwoIndexes() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    String secondIndexName = uniqueTableName + "_IDX2";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    String secondIndexDdl =
+      "CREATE INDEX IF NOT EXISTS " + secondIndexName + " ON " + uniqueTableName + " (NAME)";
+    for (Connection conn : Arrays.asList(sourceConnection, targetConnection)) {
+      conn.createStatement().execute(secondIndexDdl);
+      conn.commit();
+    }
+    long ts = System.currentTimeMillis() - 60_000;
+    plantIndexedRow(sourceConnection, indexName, 1, "name_1", 10L, ts);
+    plantIndexRow(sourceConnection, secondIndexName, 1, "name_1", null, ts,
+      QueryConstants.VERIFIED_BYTES);
+    plantIndexedRow(sourceConnection, indexName, 2, "new_2", 20L, ts + 1000);
+    plantIndexRow(sourceConnection, secondIndexName, 2, "new_2", null, ts + 1000,
+      QueryConstants.VERIFIED_BYTES);
+    plantIndexedRow(targetConnection, indexName, 2, "name_2", 20L, ts);
+    plantIndexRow(targetConnection, secondIndexName, 2, "name_2", null, ts,
+      QueryConstants.VERIFIED_BYTES);
+    plantIndexedRow(targetConnection, indexName, 3, "name_3", 30L, ts);
+    plantIndexRow(targetConnection, secondIndexName, 3, "name_3", null, ts,
+      QueryConstants.VERIFIED_BYTES);
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(ts + 5000));
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 1, 1, 0, 0);
+    assertEquals("Every chunk should be repaired", counters.chunksMismatched,
+      counters.chunksRepaired);
+
+    assertEquals(visibleCells(sourceConnection, uniqueTableName),
+      visibleCells(targetConnection, uniqueTableName));
+    assertEquals(visibleCells(sourceConnection, indexName),
+      visibleCells(targetConnection, indexName));
+    assertEquals(visibleCells(sourceConnection, secondIndexName),
+      visibleCells(targetConnection, secondIndexName));
+  }
+
+  /**
+   * In row-key mode the indexes of the listed keys are repaired and no others. Row 1: missing,
+   * listed. Row 2: missing, not listed. Row 3: another NAME, so its index row moves, listed. Row 4:
+   * extra on target, listed. Row 5: another NAME, not listed.
+   */
+  @Test
+  public void testIndexRepairRowKeyMode() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 1, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    long ts = System.currentTimeMillis() - 60_000;
+    plantIndexedRow(sourceConnection, indexName, 1, "name_1", 10L, ts);
+    plantIndexedRow(sourceConnection, indexName, 2, "name_2", 20L, ts);
+    plantIndexedRow(sourceConnection, indexName, 3, "new_3", 30L, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 3, "name_3", 30L, ts);
+    plantIndexedRow(targetConnection, indexName, 4, "name_4", 40L, ts);
+    plantIndexedRow(sourceConnection, indexName, 5, "new_5", 50L, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 5, "name_5", 50L, ts);
+    String[] unlistedData = { "\\x80\\x00\\x00\\x02", "\\x80\\x00\\x00\\x05" };
+    String[] unlistedIndex = { "name_2\\x00", "name_5\\x00", "new_5\\x00" };
+    List<String> unlistedDataBefore =
+      withRows(rawPutCells(targetConnection, uniqueTableName), unlistedData);
+    List<String> unlistedIndexBefore =
+      withRows(rawPutCells(targetConnection, indexName), unlistedIndex);
+
+    String keyFile = writeKeyFile(integerRowKey(1), integerRowKey(3), integerRowKey(4));
+    Job job = runSyncToolWithRowKeys(uniqueTableName, "--row-keys-file", keyFile, "--from-time",
+      "0", "--to-time", String.valueOf(ts + 5000));
+    assertKeyCounters(getSyncCounters(job), 0, 0, 3, 0, 0);
+
+    String[] listedData = { "\\x80\\x00\\x00\\x01", "\\x80\\x00\\x00\\x03" };
+    String[] listedIndex = { "name_1\\x00", "new_3\\x00" };
+    assertEquals(withRows(visibleCells(sourceConnection, uniqueTableName), listedData),
+      withRows(visibleCells(targetConnection, uniqueTableName), listedData));
+    assertEquals(withRows(visibleCells(sourceConnection, indexName), listedIndex),
+      withRows(visibleCells(targetConnection, indexName), listedIndex));
+    assertTrue("Row 4 is gone",
+      withRows(visibleCells(targetConnection, uniqueTableName), "\\x80\\x00\\x00\\x04").isEmpty());
+    assertTrue("The index row of row 4 is gone",
+      withRows(visibleCells(targetConnection, indexName), "name_4\\x00").isEmpty());
+    assertTrue("The old index row of row 3 is gone",
+      withRows(visibleCells(targetConnection, indexName), "name_3\\x00").isEmpty());
+    assertEquals("The rows that are not listed keep their data", unlistedDataBefore,
+      withRows(rawPutCells(targetConnection, uniqueTableName), unlistedData));
+    assertEquals("The rows that are not listed keep their index rows", unlistedIndexBefore,
+      withRows(rawPutCells(targetConnection, indexName), unlistedIndex));
+  }
+
+  /**
+   * With --read-all-versions the old versions of a row are mirrored too, while the index rows still
+   * follow what a read sees, the newest version. Row 1: target lacks the newer version. Row 2:
+   * target lacks the row, which has two versions on source.
+   */
+  @Test
+  public void testIndexRepairReadAllVersions() throws Exception {
+    createRepairTestTableOnBothClusters(uniqueTableName, 3, null);
+    String indexName = uniqueTableName + "_IDX";
+    createIndexOnBothClusters(sourceConnection, targetConnection, uniqueTableName, indexName);
+    long ts = System.currentTimeMillis() - 60_000;
+    plantIndexedRow(sourceConnection, indexName, 1, 10, ts);
+    plantIndexedRow(sourceConnection, indexName, 1, 20, ts + 1000);
+    plantIndexedRow(targetConnection, indexName, 1, 10, ts);
+    plantIndexedRow(sourceConnection, indexName, 2, 30, ts);
+    plantIndexedRow(sourceConnection, indexName, 2, 40, ts + 1000);
+
+    RepairRunResult result = runSyncToolWithRepair(uniqueTableName, 1, "--from-time", "0",
+      "--to-time", String.valueOf(ts + 5000), "--read-all-versions");
+    SyncCountersResult counters = getSyncCounters(result.repairJob);
+    assertRowDriftCounters(counters, 1, 0, 0, 0);
+    assertEquals("Every chunk should be repaired", counters.chunksMismatched,
+      counters.chunksRepaired);
+
+    assertEquals(rawPutCells(sourceConnection, uniqueTableName),
+      rawPutCells(targetConnection, uniqueTableName));
+    assertEquals("No cell of an old index version may show again",
+      visibleCells(sourceConnection, indexName), visibleCells(targetConnection, indexName));
   }
 
   @Test
@@ -4677,6 +5429,59 @@ public class PhoenixSyncTableToolIT {
   }
 
   /**
+   * Plants a row of the indexed test table and its index row straight in HBase at {@code ts}, so no
+   * index coprocessor takes part: the index rows of Phoenix upserts on the two mini clusters can
+   * end up in the other cluster's index table.
+   */
+  private void plantIndexedRow(Connection conn, String indexName, int id, long value, long ts)
+    throws Exception {
+    plantIndexedRow(conn, indexName, id, "name_" + id, value, ts);
+  }
+
+  /** A row with the given NAME, and without NAME_VALUE, hence without a covered cell, if null. */
+  private void plantIndexedRow(Connection conn, String indexName, int id, String nameValue,
+    Long value, long ts) throws Exception {
+    plantDataRow(conn, id, nameValue, value, ts);
+    plantIndexRow(conn, indexName, id, nameValue, value, ts, QueryConstants.VERIFIED_BYTES);
+  }
+
+  private void plantDataRow(Connection conn, int id, String nameValue, Long value, long ts)
+    throws Exception {
+    byte[] family = Bytes.toBytes("0");
+    Put dataPut = new Put(integerRowKey(id));
+    dataPut.addColumn(family, Bytes.toBytes("NAME"), ts, Bytes.toBytes(nameValue));
+    if (value != null) {
+      dataPut.addColumn(family, Bytes.toBytes("NAME_VALUE"), ts, PLong.INSTANCE.toBytes(value));
+    }
+    dataPut.addColumn(family, QueryConstants.EMPTY_COLUMN_BYTES, ts,
+      QueryConstants.EMPTY_COLUMN_VALUE_BYTES);
+    try (Table data = getHBaseTable(conn, uniqueTableName)) {
+      data.put(dataPut);
+    }
+  }
+
+  /**
+   * The row of an index on NAME that covers NAME_VALUE, marked with {@code emptyColumnValue}; with
+   * a null {@code value} it has no covered cell, as for an index that covers nothing.
+   */
+  private void plantIndexRow(Connection conn, String indexName, int id, String nameValue,
+    Long value, long ts, byte[] emptyColumnValue) throws Exception {
+    byte[] family = Bytes.toBytes("0");
+    Put indexPut = new Put(indexRowKey(nameValue, id));
+    if (value != null) {
+      indexPut.addColumn(family, Bytes.toBytes("0:NAME_VALUE"), ts, PLong.INSTANCE.toBytes(value));
+    }
+    indexPut.addColumn(family, QueryConstants.EMPTY_COLUMN_BYTES, ts, emptyColumnValue);
+    try (Table index = getHBaseTable(conn, indexName)) {
+      index.put(indexPut);
+    }
+  }
+
+  private static byte[] indexRowKey(String nameValue, int id) {
+    return Bytes.add(Bytes.toBytes(nameValue), new byte[] { 0 }, integerRowKey(id));
+  }
+
+  /**
    * Spins until {@code System.currentTimeMillis() > minTs} and returns the new wall clock. Used for
    * {@code --to-time} when tests plant cells at handcrafted future timestamps — the value must
    * cover every planted cell and satisfy {@code endTime <= currentTimeMillis()}
@@ -4687,6 +5492,16 @@ public class PhoenixSyncTableToolIT {
       // spin
     }
     return System.currentTimeMillis();
+  }
+
+  /**
+   * Executes an UPSERT and commits it, then waits for the clock to move on, so the next write gets
+   * a later timestamp. An SCN connection cannot be used for a table with indexes.
+   */
+  private void upsertNow(Connection conn, String upsertSql) throws SQLException {
+    conn.createStatement().execute(upsertSql);
+    conn.commit();
+    waitUntilWallClockPasses(System.currentTimeMillis());
   }
 
   /**
@@ -4951,6 +5766,130 @@ public class PhoenixSyncTableToolIT {
    */
   private static byte[] integerRowKey(int id) {
     return PInteger.INSTANCE.toBytes(id);
+  }
+
+  /**
+   * Every Put cell of a table as {@code row|family|qualifier|timestamp|value}, in scan order,
+   * tombstones left out. Read straight from HBase, so it shows what is stored, not what a query
+   * sees.
+   */
+  private List<String> rawPutCells(Connection phoenixConn, String tableName) throws Exception {
+    return putCells(phoenixConn, tableName, true);
+  }
+
+  /**
+   * The tool, run on the index table itself without the repair, finds it equal to source's: values
+   * and timestamps.
+   */
+  private void assertIndexTableInSync(String indexName, long toTime) throws Exception {
+    SyncCountersResult counters = getSyncCounters(
+      runSyncTool(indexName, "--dry-run", "--from-time", "0", "--to-time", String.valueOf(toTime)));
+    assertEquals("The index table is in sync", 0, counters.chunksMismatched);
+    assertTrue("The index table was compared", counters.chunksVerified >= 1);
+  }
+
+  /** Whether a row of a table holds a DeleteColumn marker for a column of family "0". */
+  private boolean hasDeleteColumn(Connection phoenixConn, String tableName, byte[] row,
+    String qualifier) throws Exception {
+    Scan scan = new Scan().withStartRow(row).withStopRow(row, true).setRaw(true);
+    try (Table hTable = getHBaseTable(phoenixConn, tableName);
+      ResultScanner scanner = hTable.getScanner(scan)) {
+      for (Result result = scanner.next(); result != null; result = scanner.next()) {
+        for (Cell cell : result.rawCells()) {
+          if (
+            cell.getType() == Cell.Type.DeleteColumn
+              && CellUtil.matchingQualifier(cell, Bytes.toBytes(qualifier))
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * The cells a plain HBase read of a table returns, in the format of {@link #rawPutCells}: the
+   * newest version of each column that no tombstone hides.
+   */
+  private List<String> visibleCells(Connection phoenixConn, String tableName) throws Exception {
+    return putCells(phoenixConn, tableName, false);
+  }
+
+  private List<String> putCells(Connection phoenixConn, String tableName, boolean raw)
+    throws Exception {
+    List<String> cells = new ArrayList<>();
+    Scan scan = new Scan();
+    if (raw) {
+      scan.setRaw(true);
+      scan.readAllVersions();
+    }
+    try (Table hTable = getHBaseTable(phoenixConn, tableName);
+      ResultScanner scanner = hTable.getScanner(scan)) {
+      for (Result result = scanner.next(); result != null; result = scanner.next()) {
+        for (Cell cell : result.rawCells()) {
+          if (!CellUtil.isDelete(cell)) {
+            cells.add(String.format("%s|%s|%s|%d|%s", Bytes.toStringBinary(CellUtil.cloneRow(cell)),
+              Bytes.toStringBinary(CellUtil.cloneFamily(cell)),
+              Bytes.toStringBinary(CellUtil.cloneQualifier(cell)), cell.getTimestamp(),
+              Bytes.toStringBinary(CellUtil.cloneValue(cell))));
+          }
+        }
+      }
+    }
+    return cells;
+  }
+
+  /** The cells of {@link #rawPutCells} that belong to none of the rows starting with a prefix. */
+  private static List<String> withoutRows(List<String> cells, String... rowPrefixes) {
+    List<String> kept = new ArrayList<>();
+    for (String cell : cells) {
+      if (!startsWithAny(cell, rowPrefixes)) {
+        kept.add(cell);
+      }
+    }
+    return kept;
+  }
+
+  /** The cells of {@link #rawPutCells} that belong to a row starting with one of the prefixes. */
+  private static List<String> withRows(List<String> cells, String... rowPrefixes) {
+    List<String> kept = new ArrayList<>();
+    for (String cell : cells) {
+      if (startsWithAny(cell, rowPrefixes)) {
+        kept.add(cell);
+      }
+    }
+    return kept;
+  }
+
+  private static boolean startsWithAny(String cell, String[] rowPrefixes) {
+    for (String rowPrefix : rowPrefixes) {
+      if (cell.startsWith(rowPrefix)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * The row key of the first row of an index table that holds {@code namePrefix} followed by the
+   * separator, so a tombstone can be planted on exactly that index row. The index rows of a local
+   * index are in the data table, after a region prefix and the index id.
+   */
+  private byte[] indexRowKeyOf(Connection phoenixConn, String indexName, String namePrefix)
+    throws Exception {
+    String prefix = namePrefix + "\\x00";
+    Scan scan = new Scan();
+    scan.setRaw(true);
+    try (Table hTable = getHBaseTable(phoenixConn, indexName);
+      ResultScanner scanner = hTable.getScanner(scan)) {
+      for (Result result = scanner.next(); result != null; result = scanner.next()) {
+        if (Bytes.toStringBinary(result.getRow()).contains(prefix)) {
+          return result.getRow();
+        }
+      }
+    }
+    throw new AssertionError("No row starting with " + namePrefix + " in index " + indexName);
   }
 
   /**
