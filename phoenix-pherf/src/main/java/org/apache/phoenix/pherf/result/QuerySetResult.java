@@ -30,6 +30,11 @@ public class QuerySetResult extends QuerySet {
     this.setNumberOfExecutions(querySet.getNumberOfExecutions());
     this.setExecutionDurationInMs(querySet.getExecutionDurationInMs());
     this.setExecutionType(querySet.getExecutionType());
+    this.setPhoenixProperties(querySet.getPhoenixProperties());
+    this.setWarmupExecutions(querySet.getWarmupExecutions());
+    this.setOpenLoop(querySet.getOpenLoop());
+    this.setProfile(querySet.getProfile());
+    this.setMix(querySet.getMix());
   }
 
   public QuerySetResult() {

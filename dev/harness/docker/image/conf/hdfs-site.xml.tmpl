@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Licensed to the Apache Software Foundation (ASF) under one or more
+contributor license agreements.  See the NOTICE file distributed with
+this work for additional information regarding copyright ownership.
+The ASF licenses this file to You under the Apache License, Version 2.0
+(the "License"); you may not use this file except in compliance with
+the License.  You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<!--
+  HDFS configuration for HDFS daemons and HDFS clients (including HBase).
+  Because replication is a client-side property, every role renders the same
+  clamped factor.
+
+  Each container joins the harness network with hostname <role>-<index>, and
+  daemons bind all interfaces in their container. Each DataNode binds its
+  instance-specific ports so host port mappings match container ports; other
+  roles render DataNode 0's ports as unused placeholders.
+-->
+<configuration>
+  <property>
+    <!-- Configured replication factor clamped to the DataNode count by
+         img_derive_for. -->
+    <name>dfs.replication</name>
+    <value>${PX_RENDER_HDFS_REPLICATION}</value>
+  </property>
+  <property>
+    <name>dfs.namenode.rpc-address</name>
+    <value>namenode-0:${PX_PORT_NAMENODE_RPC}</value>
+  </property>
+  <property>
+    <name>dfs.namenode.http-address</name>
+    <value>namenode-0:${PX_PORT_NAMENODE_HTTP}</value>
+  </property>
+  <property>
+    <name>dfs.namenode.rpc-bind-host</name>
+    <value>${PX_BIND_HOST}</value>
+  </property>
+  <property>
+    <name>dfs.namenode.http-bind-host</name>
+    <value>${PX_BIND_HOST}</value>
+  </property>
+  <property>
+    <!-- Hadoop has no separate bind-host property for the Secondary NameNode,
+         and no peer connects to it. Renders port 0 when SNN is disabled. -->
+    <name>dfs.namenode.secondary.http-address</name>
+    <value>${PX_BIND_HOST}:${PX_RENDER_SECONDARYNAMENODE_HTTP_PORT}</value>
+  </property>
+  <property>
+    <name>dfs.namenode.name.dir</name>
+    <value>file://${PX_DATA_DIR}/namenode</value>
+  </property>
+  <property>
+    <name>dfs.namenode.checkpoint.dir</name>
+    <value>file://${PX_DATA_DIR}/namesecondary</value>
+  </property>
+  <property>
+    <name>dfs.datanode.data.dir</name>
+    <value>file://${PX_DATA_DIR}/datanode</value>
+  </property>
+  <property>
+    <name>dfs.datanode.address</name>
+    <value>${PX_BIND_HOST}:${PX_RENDER_DATANODE_DATA_PORT}</value>
+  </property>
+  <property>
+    <name>dfs.datanode.ipc.address</name>
+    <value>${PX_BIND_HOST}:${PX_RENDER_DATANODE_IPC_PORT}</value>
+  </property>
+  <property>
+    <name>dfs.datanode.http.address</name>
+    <value>${PX_BIND_HOST}:${PX_RENDER_DATANODE_HTTP_PORT}</value>
+  </property>
+  <property>
+    <!-- Bind all interfaces while advertising the container hostname. -->
+    <name>dfs.datanode.hostname</name>
+    <value>${PX_HOSTNAME}</value>
+  </property>
+  <property>
+    <!-- Disable reverse DNS hostname verification because container bridge
+         addresses may resolve to a different name than the hostname. -->
+    <name>dfs.namenode.datanode.registration.ip-hostname-check</name>
+    <value>false</value>
+  </property>
+  <property>
+    <!-- All roles run under the same non-root OS user, so HDFS permission
+         enforcement is unnecessary in the harness. -->
+    <name>dfs.permissions.enabled</name>
+    <value>false</value>
+  </property>
+  <property>
+    <!-- Shorten the safe mode extension from the 30-second default so fresh
+         clusters become ready faster during bootstrap. -->
+    <name>dfs.namenode.safemode.extension</name>
+    <value>5000</value>
+  </property>
+</configuration>

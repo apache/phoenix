@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Licensed to the Apache Software Foundation (ASF) under one or more
+contributor license agreements.  See the NOTICE file distributed with
+this work for additional information regarding copyright ownership.
+The ASF licenses this file to You under the Apache License, Version 2.0
+(the "License"); you may not use this file except in compliance with
+the License.  You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<!--
+  HBase and Phoenix configuration for the Master, RegionServers, and client
+  roles. Phoenix clients load this file from the classpath.
+
+  Each container joins the harness network with hostname <role>-<index>, and
+  daemons bind all interfaces in their container. RegionServers advertise
+  PX_HOSTNAME and bind their instance-specific ports so host port mappings match
+  container ports. Non-RegionServer roles render RegionServer 0's ports as
+  unused placeholders.
+-->
+<configuration>
+  <property>
+    <name>hbase.cluster.distributed</name>
+    <value>true</value>
+  </property>
+  <property>
+    <name>hbase.rootdir</name>
+    <value>hdfs://namenode-0:${PX_PORT_NAMENODE_RPC}/hbase</value>
+  </property>
+  <property>
+    <name>hbase.tmp.dir</name>
+    <value>${PX_DATA_DIR}/hbase-tmp</value>
+  </property>
+  <property>
+    <name>hbase.zookeeper.quorum</name>
+    <value>zookeeper-0</value>
+  </property>
+  <property>
+    <name>hbase.zookeeper.property.clientPort</name>
+    <value>${PX_PORT_ZOOKEEPER_CLIENT}</value>
+  </property>
+  <property>
+    <name>zookeeper.znode.parent</name>
+    <value>/hbase</value>
+  </property>
+  <property>
+    <name>hbase.master.hostname</name>
+    <value>hbase-master-0</value>
+  </property>
+  <property>
+    <name>hbase.master.ipc.address</name>
+    <value>${PX_BIND_HOST}</value>
+  </property>
+  <property>
+    <name>hbase.master.port</name>
+    <value>${PX_PORT_HBASE_MASTER_RPC}</value>
+  </property>
+  <property>
+    <name>hbase.master.info.bindAddress</name>
+    <value>${PX_BIND_HOST}</value>
+  </property>
+  <property>
+    <name>hbase.master.info.port</name>
+    <value>${PX_PORT_HBASE_MASTER_HTTP}</value>
+  </property>
+  <property>
+    <!-- Wait until all configured RegionServers check in before assigning
+         regions. The Master healthcheck verifies the same count. -->
+    <name>hbase.master.wait.on.regionservers.mintostart</name>
+    <value>${PX_RS_COUNT}</value>
+  </property>
+  <property>
+    <name>hbase.unsafe.regionserver.hostname</name>
+    <value>${PX_HOSTNAME}</value>
+  </property>
+  <property>
+    <name>hbase.regionserver.ipc.address</name>
+    <value>${PX_BIND_HOST}</value>
+  </property>
+  <property>
+    <name>hbase.regionserver.port</name>
+    <value>${PX_RENDER_REGIONSERVER_RPC_PORT}</value>
+  </property>
+  <property>
+    <name>hbase.regionserver.info.bindAddress</name>
+    <value>${PX_BIND_HOST}</value>
+  </property>
+  <property>
+    <!-- Shift the info port family away from 16030, which collides with
+         RegionServer 1's RPC port when ports step by 10. -->
+    <name>hbase.regionserver.info.port</name>
+    <value>${PX_RENDER_REGIONSERVER_HTTP_PORT}</value>
+  </property>
+  <property>
+    <name>hbase.regionserver.handler.count</name>
+    <value>30</value>
+  </property>
+  <property>
+    <!-- Run classes reduce block cache and global memstore below the 0.4
+         defaults so they leave heap headroom alongside the 15% Phoenix global
+         memory pool. -->
+    <name>hfile.block.cache.size</name>
+    <value>${PX_HBASE_BLOCKCACHE_SIZE}</value>
+  </property>
+  <property>
+    <name>hbase.regionserver.global.memstore.size</name>
+    <value>${PX_HBASE_MEMSTORE_SIZE}</value>
+  </property>
+  <property>
+    <!-- Match WAL replication to the clamped HDFS replication factor so
+         single-DataNode deployments write a 1-node pipeline without rolling
+         on low replication. -->
+    <name>hbase.regionserver.hlog.replication</name>
+    <value>${PX_RENDER_HDFS_REPLICATION}</value>
+  </property>
+  <property>
+    <!-- Keep the FSHLog low-replication roll threshold aligned with the same
+         replication factor. -->
+    <name>hbase.regionserver.hlog.tolerable.lowreplication</name>
+    <value>${PX_RENDER_HDFS_REPLICATION}</value>
+  </property>
+  <property>
+    <!-- Required by Phoenix secondary indexes. -->
+    <name>hbase.regionserver.wal.codec</name>
+    <value>org.apache.hadoop.hbase.regionserver.wal.IndexedWALEditCodec</value>
+  </property>
+</configuration>

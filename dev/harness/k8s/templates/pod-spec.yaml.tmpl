@@ -1,0 +1,71 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Common pod spec shared across workloads: unprivileged container px with all capabilities dropped,
+# one DNS search domain per headless Service to resolve bare peer hostnames, and target placement
+# rules and pull secrets. Local images are never pulled; remote images are pulled by digest. The
+# probe slot holds either harness container probes or Distributed Pherf tier arguments and probe.
+
+restartPolicy: ${PX_M_RESTART}
+automountServiceAccountToken: false
+enableServiceLinks: false
+terminationGracePeriodSeconds: ${PX_M_GRACE}
+${PX_M_AFFINITY}
+nodeSelector:
+${PX_M_NODE_SELECTOR}
+tolerations:
+${PX_M_TOLERATIONS}
+imagePullSecrets:
+${PX_M_PULL_SECRETS}
+securityContext:
+  runAsNonRoot: true
+  runAsUser: ${PX_M_UID}
+  runAsGroup: ${PX_M_GID}
+  fsGroup: ${PX_M_GID}
+  seccompProfile:
+    type: RuntimeDefault
+dnsConfig:
+  searches:
+${PX_M_SEARCHES}
+containers:
+  - name: px
+    image: "${PX_M_IMAGE}"
+    imagePullPolicy: ${PX_M_PULL_POLICY}
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: ${PX_M_UID}
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+          - ALL
+    envFrom:
+      - configMapRef:
+          name: px-env
+    env:
+${PX_M_ENV}
+    ports:
+${PX_M_PORTS}
+    resources:
+      requests:
+        cpu: ${PX_M_CPU}m
+        memory: ${PX_M_MEM}Mi
+      limits:
+        cpu: ${PX_M_CPU}m
+        memory: ${PX_M_MEM}Mi
+${PX_M_PROBES}
+    volumeMounts:
+${PX_M_MOUNTS}
+volumes:
+${PX_M_VOLUMES}

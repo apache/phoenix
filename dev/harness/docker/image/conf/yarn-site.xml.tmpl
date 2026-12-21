@@ -1,0 +1,150 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Licensed to the Apache Software Foundation (ASF) under one or more
+contributor license agreements.  See the NOTICE file distributed with
+this work for additional information regarding copyright ownership.
+The ASF licenses this file to You under the Apache License, Version 2.0
+(the "License"); you may not use this file except in compliance with
+the License.  You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<!--
+  YARN configuration for YARN daemons and client roles when YARN is enabled.
+
+  NodeManager resources are pinned explicitly because the upstream -1 default
+  resolves to 8 GiB and 8 vcores, which would overcommit a small NodeManager
+  container and trigger OOM kills when task JVMs run inside it. Each
+  NodeManager binds the ports for its own index, including an explicit
+  container manager port in place of the upstream ephemeral default.
+-->
+<configuration>
+  <property>
+    <name>yarn.resourcemanager.hostname</name>
+    <value>resourcemanager-0</value>
+  </property>
+  <property>
+    <name>yarn.resourcemanager.address</name>
+    <value>resourcemanager-0:${PX_PORT_RESOURCEMANAGER_RPC}</value>
+  </property>
+  <property>
+    <name>yarn.resourcemanager.scheduler.address</name>
+    <value>resourcemanager-0:${PX_PORT_RESOURCEMANAGER_SCHEDULER}</value>
+  </property>
+  <property>
+    <name>yarn.resourcemanager.resource-tracker.address</name>
+    <value>resourcemanager-0:${PX_PORT_RESOURCEMANAGER_TRACKER}</value>
+  </property>
+  <property>
+    <name>yarn.resourcemanager.admin.address</name>
+    <value>resourcemanager-0:${PX_PORT_RESOURCEMANAGER_ADMIN}</value>
+  </property>
+  <property>
+    <name>yarn.resourcemanager.webapp.address</name>
+    <value>resourcemanager-0:${PX_PORT_RESOURCEMANAGER_HTTP}</value>
+  </property>
+  <property>
+    <name>yarn.resourcemanager.bind-host</name>
+    <value>${PX_BIND_HOST}</value>
+  </property>
+  <property>
+    <!-- Use the FIFO scheduler for this single-queue deployment so ResourceManager
+         does not require a separate capacity-scheduler.xml configuration file. -->
+    <name>yarn.resourcemanager.scheduler.class</name>
+    <value>org.apache.hadoop.yarn.server.resourcemanager.scheduler.fifo.FifoScheduler</value>
+  </property>
+  <property>
+    <!-- Advertise the container hostname while binding all interfaces. -->
+    <name>yarn.nodemanager.hostname</name>
+    <value>${PX_HOSTNAME}</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.bind-host</name>
+    <value>${PX_BIND_HOST}</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.address</name>
+    <value>${PX_HOSTNAME}:${PX_RENDER_NODEMANAGER_RPC_PORT}</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.localizer.address</name>
+    <value>${PX_HOSTNAME}:${PX_RENDER_NODEMANAGER_LOCALIZER_PORT}</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.webapp.address</name>
+    <value>${PX_HOSTNAME}:${PX_RENDER_NODEMANAGER_HTTP_PORT}</value>
+  </property>
+  <property>
+    <!-- The shuffle handler runs inside the NodeManager and binds this port on
+         all interfaces. MapReduce ApplicationMasters run inside NodeManager
+         containers and bind ephemeral sockets (MRClientService,
+         TaskAttemptListenerImpl, and the AM webapp) on the harness network
+         only; they are not published on the host (see "The port map" in
+         docs/backends.md). -->
+    <name>mapreduce.shuffle.port</name>
+    <value>${PX_RENDER_NODEMANAGER_SHUFFLE_PORT}</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.aux-services</name>
+    <value>mapreduce_shuffle</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.aux-services.mapreduce_shuffle.class</name>
+    <value>org.apache.hadoop.mapred.ShuffleHandler</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.resource.memory-mb</name>
+    <value>${PX_NM_RESOURCE_MIB}</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.resource.cpu-vcores</name>
+    <value>${PX_NM_VCORES}</value>
+  </property>
+  <property>
+    <name>yarn.scheduler.minimum-allocation-mb</name>
+    <value>${PX_YARN_MIN_ALLOC_MIB}</value>
+  </property>
+  <property>
+    <name>yarn.scheduler.maximum-allocation-mb</name>
+    <value>${PX_YARN_MAX_ALLOC_MIB}</value>
+  </property>
+  <property>
+    <name>yarn.scheduler.maximum-allocation-vcores</name>
+    <value>${PX_NM_VCORES}</value>
+  </property>
+  <property>
+    <!-- Disable virtual memory checks because JVMs reserve large address
+         spaces without committing physical RAM; keep physical memory checks
+         enabled alongside container memory limits. -->
+    <name>yarn.nodemanager.vmem-check-enabled</name>
+    <value>false</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.pmem-check-enabled</name>
+    <value>true</value>
+  </property>
+  <property>
+    <!-- Desktop container VM disk images often run above 90 percent full;
+         raise the threshold so NodeManagers are not marked unhealthy. -->
+    <name>yarn.nodemanager.disk-health-checker.max-disk-utilization-per-disk-percentage</name>
+    <value>99</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.local-dirs</name>
+    <value>${PX_DATA_DIR}/nm-local</value>
+  </property>
+  <property>
+    <name>yarn.nodemanager.log-dirs</name>
+    <value>${PX_LOG_DIR}/nm-containers</value>
+  </property>
+  <property>
+    <name>yarn.log-aggregation-enable</name>
+    <value>false</value>
+  </property>
+</configuration>

@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Arms the client JVMs of one run for tracing. The trace collector runs this tool inside a client
+# instance through the substrate contract. Arming writes the file trace.opts in the run directory.
+# The driver script of the run adds its lines to the options of each JVM that it starts. So the
+# JVMs of the run trace only inside the window of the collector. Disarming removes the file.
+#
+# The file holds the agent, the phoenix sampler with its baseline ratio, and the export settings of
+# the HBase servers. It holds no secret. A new file replaces an old one in one rename. Thus a JVM
+# that starts during an arm reads the full old file or the full new file.
+
+TR_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=SCRIPTDIR/../lib/image.sh
+. "$TR_HOME/lib/image.sh"
+
+set -euo pipefail
+
+# The run directories of the drivers. IMG_RUN_ROOT names another directory for the self test.
+TR_ROOT=${IMG_RUN_ROOT:-/tmp/px}
+
+# The grammars of the run id, the baseline ratio and the service name.
+TR_RUN_RE='^[0-9]{8}T[0-9]{6}Z-[0-9a-z]{4}$'
+TR_RATIO_RE='^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$'
+TR_SERVICE_RE='^[a-z][a-z0-9-]{0,62}$'
+
+## @description  Prints the command-line usage summary for the client trace arming tool.
+## @return       Writes the usage text to stdout and exits 0.
+usage() {
+  cat <<'EOF'
+Usage: px-trace-arm RUN_ID RATIO SERVICE
+       px-trace-arm --disarm RUN_ID
+
+Writes the trace options of the client JVMs of the run RUN_ID to
+/tmp/px/RUN_ID/trace.opts. RATIO is the baseline ratio of the phoenix
+sampler, from 0 to 1 with at most six decimal places. SERVICE is the
+service name of the spans of the JVMs. --disarm removes the file.
+
+Exit codes: 0 armed or disarmed, 1 the file could not be written or
+removed, 2 usage or an incomplete environment.
+EOF
+}
+
+## @description  Refuses a usage error with a message (text).
+## @return       Writes the message and the usage text to stderr and exits 2.
+tr_usage_error() {
+  img_error "$1"
+  usage >&2
+  exit "$IMG_EXIT_USAGE"
+}
+
+## @description  Checks that a value is a run id of the harness.
+## @return       Returns 0, or exits 2 when the value is not a run id.
+tr_run_id() {
+  [[ $1 =~ $TR_RUN_RE ]] || tr_usage_error "RUN_ID '$1' is not a run id"
+}
+
+# The agent and the sampler have fixed names in the trace layer of the image. The export settings
+# match the settings of the HBase server agents. Thus client and server spans go to the same ingest
+# endpoint with the same batch sizes.
+## @description  Writes the trace options (run id, ratio, service, ingest port) to stdout.
+## @return       Returns exit code 0.
+tr_options() {
+  local trace="$PX_TOOLS_DIR/trace"
+  printf '%s\n' "-javaagent:$trace/opentelemetry-javaagent.jar" \
+    "-Dotel.javaagent.extensions=$trace/phoenix-tracing-sampler.jar" \
+    -Dotel.traces.sampler=phoenix "-Dotel.traces.sampler.arg=$2" "-Dotel.service.name=$3" \
+    "-Dotel.resource.attributes=px.run.id=$1,service.instance.id=$PX_ROLE-$PX_INSTANCE_INDEX" \
+    -Dotel.traces.exporter=otlp -Dotel.metrics.exporter=none -Dotel.logs.exporter=none \
+    -Dotel.exporter.otlp.protocol=http/protobuf \
+    "-Dotel.exporter.otlp.traces.endpoint=http://traceserver-0:$4/v1/traces" \
+    -Dotel.instrumentation.common.default-enabled=false \
+    -Dotel.instrumentation.opentelemetry-api.enabled=true \
+    -Dotel.instrumentation.executors.enabled=true -Dotel.bsp.max.queue.size=65536 \
+    -Dotel.bsp.schedule.delay=1000 -Djava.net.preferIPv4Stack=true
+}
+
+case "${1:-}" in
+-h | --help)
+  usage
+  exit 0
+  ;;
+--disarm)
+  [ "$#" -eq 2 ] || tr_usage_error "--disarm takes one RUN_ID"
+  tr_run_id "$2"
+  rm -f "$TR_ROOT/$2/trace.opts" ||
+    img_die "$IMG_EXIT_FAIL" "cannot remove $TR_ROOT/$2/trace.opts"
+  img_info "disarmed the client JVMs of run $2"
+  exit 0
+  ;;
+esac
+[ "$#" -eq 3 ] || tr_usage_error "name RUN_ID, RATIO and SERVICE"
+tr_run_id "$1"
+[[ $2 =~ $TR_RATIO_RE ]] || tr_usage_error "RATIO '$2' is not a ratio from 0 to 1"
+[[ $3 =~ $TR_SERVICE_RE ]] || tr_usage_error "SERVICE '$3' is not a service name"
+img_identity || exit "$IMG_EXIT_USAGE"
+[ -n "${PX_TOOLS_DIR:-}" ] ||
+  img_die "$IMG_EXIT_USAGE" "PX_TOOLS_DIR is unset: the image defines it"
+TR_PORT="$(img_port traceserver ingest)" || exit "$IMG_EXIT_USAGE"
+TR_DIR="$TR_ROOT/$1"
+mkdir -p "$TR_DIR" || img_die "$IMG_EXIT_FAIL" "cannot make $TR_DIR"
+if ! { tr_options "$1" "$2" "$3" "$TR_PORT" >"$TR_DIR/.trace.opts.$$" &&
+  mv -f "$TR_DIR/.trace.opts.$$" "$TR_DIR/trace.opts"; }; then
+  rm -f "$TR_DIR/.trace.opts.$$"
+  img_die "$IMG_EXIT_FAIL" "cannot write $TR_DIR/trace.opts"
+fi
+img_info "armed the client JVMs of run $1 at ratio $2 as $3"

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Executes Pherf within the current container instance using the standard harness driver class path
+# defined by DV_JAVA_SCRIPT in drivers/lib/driver.sh. When set, PHERF_CONF prepends a configuration
+# directory to the class path and PHERF_EXT appends supplemental JARs. The script exits with Pherf's
+# own status codes (0, 1, 65, 66, or 67), or with 126 or 127 if the target JDK binary is missing.
+
+set -euo pipefail
+codec=("$PX_HBASE_HOME"/lib/commons-codec-*.jar)
+cp="$PX_CONF_DIR:$PX_PHOENIX_HOME/client/*:$PX_HBASE_HOME/lib/client-facing-thirdparty/*"
+cp="$cp:$PX_HBASE_HOME/lib/jdk11/*:${codec[0]}"
+# Because the JVM options file stores one whitespace-delimited option per word, unquoted word
+# splitting is intentional here.
+# shellcheck disable=SC2046
+exec "$PX_JDK_ROOT/$PX_JDK/bin/java" $(cat "$PX_CONF_DIR/jvm.opts") \
+  -cp "${PHERF_CONF:+$PHERF_CONF:}$cp${PHERF_EXT:+:$PHERF_EXT}" \
+  org.apache.phoenix.pherf.Pherf "$@"
