@@ -78,6 +78,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
   private static final List<String> TABLE_NAMES = Collections.synchronizedList(new ArrayList<>());
   // Moves to make on the next dummies, for tests that need restarts at exact points
   private static final AtomicInteger DUMMY_MOVES_LEFT = new AtomicInteger();
+  private static final String SINGLE_KEY_COLUMNS =
+    "t_id VARCHAR NOT NULL, k1 INTEGER CONSTRAINT pk PRIMARY KEY (t_id)";
 
   private static class TestScanningResultPostValidResultCaller
     extends ScanningResultPostValidResultCaller {
@@ -709,18 +711,27 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
   @Test
   public void testLimitOffsetWithMovesWhileSkipping() throws Exception {
     // Region [e, i) restarts twice while it still skips offset rows
-    assertEquals("mnopqrstuv", offsetRowsWithMoves(
-      "t_id VARCHAR NOT NULL, k1 INTEGER NOT NULL CONSTRAINT pk PRIMARY KEY (t_id, k1)", 2));
+    assertEquals("mnopqrstuv",
+      offsetRowsWithMoves(
+        "t_id VARCHAR NOT NULL, k1 INTEGER NOT NULL CONSTRAINT pk PRIMARY KEY (t_id, k1)",
+        "WHERE t_id >= 'e' ORDER BY t_id LIMIT 10 OFFSET 8", 2));
   }
 
   @Test
   public void testLimitOffsetWithMoveAtStartRow() throws Exception {
     // Region [e, i) starts at the real row e, which the restarted scan must still count
-    assertEquals("mnopqrstuv",
-      offsetRowsWithMoves("t_id VARCHAR NOT NULL, k1 INTEGER CONSTRAINT pk PRIMARY KEY (t_id)", 1));
+    assertEquals("mnopqrstuv", offsetRowsWithMoves(SINGLE_KEY_COLUMNS,
+      "WHERE t_id >= 'e' ORDER BY t_id LIMIT 10 OFFSET 8", 1));
   }
 
-  private String offsetRowsWithMoves(String columns, int moves) throws Exception {
+  @Test
+  public void testZeroOffsetWithMoveAfterStartRow() throws Exception {
+    // Row e is already sent when region [e, i) restarts, so it must not come back
+    assertEquals("eghijklmno", offsetRowsWithMoves(SINGLE_KEY_COLUMNS,
+      "WHERE t_id >= 'e' AND k1 <> 5 ORDER BY t_id LIMIT 10 OFFSET 0", 1));
+  }
+
+  private String offsetRowsWithMoves(String columns, String clauses, int moves) throws Exception {
     final String tablename = generateUniqueName();
     TABLE_NAMES.add(tablename);
     Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
@@ -734,8 +745,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
       conn.commit();
       DUMMY_MOVES_LEFT.set(moves);
       // t_id >= 'e' prunes region 1, so the first dummies come from region [e, i)
-      ResultSet rs = conn.createStatement().executeQuery(
-        "SELECT t_id FROM " + tablename + " WHERE t_id >= 'e' ORDER BY t_id LIMIT 10 OFFSET 8");
+      ResultSet rs =
+        conn.createStatement().executeQuery("SELECT t_id FROM " + tablename + " " + clauses);
       StringBuilder rows = new StringBuilder();
       while (rs.next()) {
         rows.append(rs.getString(1));
