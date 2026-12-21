@@ -36,6 +36,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.ServerName;
 import org.apache.hadoop.hbase.TableName;
@@ -75,6 +76,12 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
   private static int countOfDummyResults = 0;
   private static int countOfValidResults = 0;
   private static final List<String> TABLE_NAMES = Collections.synchronizedList(new ArrayList<>());
+  // Moves to make on the next dummies, for tests that need restarts at exact points
+  private static final AtomicInteger DUMMY_MOVES_LEFT = new AtomicInteger();
+  // System-table scans in this JVM report dummies too, so only the arming thread spends moves
+  private static volatile Thread movesThread;
+  private static final String SINGLE_KEY_COLUMNS =
+    "t_id VARCHAR NOT NULL, k1 INTEGER CONSTRAINT pk PRIMARY KEY (t_id)";
 
   private static class TestScanningResultPostValidResultCaller
     extends ScanningResultPostValidResultCaller {
@@ -104,8 +111,10 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
     @Override
     public void postDummyProcess() {
       if (
-        hasTestStarted && (countOfDummyResults++ % 3) == 0
-          && (countOfDummyResults < 17 || countOfDummyResults > 28 && countOfDummyResults < 40)
+        Thread.currentThread() == movesThread
+          && DUMMY_MOVES_LEFT.getAndUpdate(n -> Math.max(n - 1, 0)) > 0
+          || hasTestStarted && (countOfDummyResults++ % 3) == 0
+            && (countOfDummyResults < 17 || countOfDummyResults > 28 && countOfDummyResults < 40)
       ) {
         LOGGER.info("Moving regions of tables {}. current count of dummy results: {}", TABLE_NAMES,
           countOfDummyResults);
@@ -140,23 +149,37 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
     hasTestStarted = false;
     countOfDummyResults = 0;
     countOfValidResults = 0;
+    DUMMY_MOVES_LEFT.set(0);
+    movesThread = null;
   }
 
   private void assertServerPagingMetric(String tableName, ResultSet rs, boolean isDummyRowReturned)
     throws SQLException {
-    Map<String, Map<MetricType, Long>> metrics = PhoenixRuntime.getRequestReadMetricInfo(rs);
-    for (Map.Entry<String, Map<MetricType, Long>> entry : metrics.entrySet()) {
-      assertEquals(String.format("Got %s", entry.getKey()), tableName, entry.getKey());
-      Map<MetricType, Long> metricValues = entry.getValue();
-      Long pagedRowsCntr = metricValues.get(MetricType.PAGED_ROWS_COUNTER);
-      assertNotNull(pagedRowsCntr);
+    for (long pagedRowsCntr : getPagedRows(tableName, rs)) {
       if (isDummyRowReturned) {
         assertTrue(String.format("Got %d", pagedRowsCntr), pagedRowsCntr > 0);
       } else {
-        assertEquals(String.format("Got %d", pagedRowsCntr), 0, (long) pagedRowsCntr);
+        assertEquals(String.format("Got %d", pagedRowsCntr), 0, pagedRowsCntr);
       }
     }
     assertTrue(GLOBAL_PAGED_ROWS_COUNTER.getMetric().getValue() > 0);
+  }
+
+  private void assertServerPagingMetricReported(String tableName, ResultSet rs)
+    throws SQLException {
+    assertFalse("No paging metric for " + tableName, getPagedRows(tableName, rs).isEmpty());
+  }
+
+  private List<Long> getPagedRows(String tableName, ResultSet rs) throws SQLException {
+    List<Long> pagedRows = new ArrayList<>();
+    Map<String, Map<MetricType, Long>> metrics = PhoenixRuntime.getRequestReadMetricInfo(rs);
+    for (Map.Entry<String, Map<MetricType, Long>> entry : metrics.entrySet()) {
+      assertEquals(String.format("Got %s", entry.getKey()), tableName, entry.getKey());
+      Long pagedRowsCntr = entry.getValue().get(MetricType.PAGED_ROWS_COUNTER);
+      assertNotNull("No PAGED_ROWS_COUNTER for " + entry.getKey(), pagedRowsCntr);
+      pagedRows.add(pagedRowsCntr);
+    }
+    return pagedRows;
   }
 
   @Test
@@ -416,8 +439,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
         assertTrue(rs.next());
         assertEquals(STRINGS[i - 1], rs.getString(1));
       }
-      // no paging when serial offset
-      assertServerPagingMetric(tablename, rs, true);
+      // May be 0: HBASE-27691 (2.5.16, 2.6.7) hides the synthetic start cell that paged this scan
+      assertServerPagingMetricReported(tablename, rs);
       limit = 1;
       offset = 1;
       rs = conn.createStatement().executeQuery(
@@ -505,16 +528,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
       }
       // To ensure PAGED_ROWS_COUNTER is incremented correctly, we need to close the result set.
       rs.close();
-      // Dummy rows are returned as because regions are being moved so, cells have been flushed to
-      // HFile. When doing a full table scan and cells are flushed to HFile, we first read a row
-      // with rowkey as startkey of the scan and cell value as lastRowCol for that rowkey as
-      // startkey is not included. This row is filtered out by HBase store scanner but as paging
-      // filter has stopped so, RegionScanner ends up returning a empty row which leads to
-      // PagingRegionScanner returning a dummy row. When region moves, same logic is repeated as
-      // HBase client scanner tracks the last read rowkey and sets that as startkey of the scan when
-      // scan is reopened but startkey is not included. Thus, we will see dummy row is returned by
-      // PagingRegionScanner when first row of query is read or first row after region move is read.
-      assertServerPagingMetric(tablename, rs, true);
+      // May be 0: HBASE-27691 (2.5.16, 2.6.7) hides the synthetic start cell that paged this scan
+      assertServerPagingMetricReported(tablename, rs);
       limit = 1;
       offset = 1;
       rs = conn.createStatement().executeQuery(
@@ -601,8 +616,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
         assertTrue(rs.next());
         assertEquals(STRINGS[i - 1], rs.getString(1));
       }
-      // no paging when serial offset
-      assertServerPagingMetric(tablename, rs, true);
+      // May be 0: HBASE-27691 (2.5.16, 2.6.7) hides the synthetic start cell that paged this scan
+      assertServerPagingMetricReported(tablename, rs);
       limit = 1;
       offset = 1;
       rs = conn.createStatement().executeQuery(
@@ -691,16 +706,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
       }
       // To ensure PAGED_ROWS_COUNTER is incremented correctly, we need to close the result set.
       rs.close();
-      // Dummy rows are returned as because regions are being moved so, cells have been flushed to
-      // HFile. When doing a full table scan and cells are flushed to HFile, we first read a row
-      // with rowkey as startkey of the scan and cell value as lastRowCol for that rowkey as
-      // startkey is not included. This row is filtered out by HBase store scanner but as paging
-      // filter has stopped so, RegionScanner ends up returning a empty row which leads to
-      // PagingRegionScanner returning a dummy row. When region moves, same logic is repeated as
-      // HBase client scanner tracks the last read rowkey and sets that as startkey of the scan when
-      // scan is reopened but startkey is not included. Thus, we will see dummy row is returned by
-      // PagingRegionScanner when first row of query is read or first row after region move is read.
-      assertServerPagingMetric(tablename, rs, true);
+      // May be 0: HBASE-27691 (2.5.16, 2.6.7) hides the synthetic start cell that paged this scan
+      assertServerPagingMetricReported(tablename, rs);
       limit = 1;
       offset = 1;
       rs = conn.createStatement().executeQuery(
@@ -710,6 +717,56 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
       assertEquals(75, rs.getInt(1));
       assertFalse(rs.next());
       assertServerPagingMetric(tablename, rs, true);
+    }
+  }
+
+  @Test
+  public void testLimitOffsetWithMovesWhileSkipping() throws Exception {
+    // Region [e, i) restarts twice while it still skips offset rows
+    assertEquals("mnopqrstuv",
+      offsetRowsWithMoves(
+        "t_id VARCHAR NOT NULL, k1 INTEGER NOT NULL CONSTRAINT pk PRIMARY KEY (t_id, k1)",
+        "WHERE t_id >= 'e' ORDER BY t_id LIMIT 10 OFFSET 8", 2));
+  }
+
+  @Test
+  public void testLimitOffsetWithMoveAtStartRow() throws Exception {
+    // Region [e, i) starts at the real row e, which the restarted scan must still count
+    assertEquals("mnopqrstuv", offsetRowsWithMoves(SINGLE_KEY_COLUMNS,
+      "WHERE t_id >= 'e' ORDER BY t_id LIMIT 10 OFFSET 8", 1));
+  }
+
+  @Test
+  public void testZeroOffsetWithMoveAfterStartRow() throws Exception {
+    // Row e is already sent when region [e, i) restarts, so it must not come back
+    assertEquals("eghijklmno", offsetRowsWithMoves(SINGLE_KEY_COLUMNS,
+      "WHERE t_id >= 'e' AND k1 <> 5 ORDER BY t_id LIMIT 10 OFFSET 0", 1));
+  }
+
+  private String offsetRowsWithMoves(String columns, String clauses, int moves) throws Exception {
+    final String tablename = generateUniqueName();
+    TABLE_NAMES.add(tablename);
+    Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
+    try (Connection conn = DriverManager.getConnection(getUrl(), props)) {
+      createTestTable(getUrl(),
+        "CREATE TABLE " + tablename + " (" + columns + ") SPLIT ON ('e','i','o')");
+      for (char c = 'a'; c <= 'z'; c++) {
+        conn.createStatement()
+          .execute("UPSERT INTO " + tablename + " VALUES ('" + c + "', " + (c - 'a') + ")");
+      }
+      conn.commit();
+      movesThread = Thread.currentThread();
+      DUMMY_MOVES_LEFT.set(moves);
+      // The queries start at t_id 'e', which leaves region 1 with no rows in range, so the first
+      // dummies come from region [e, i)
+      ResultSet rs =
+        conn.createStatement().executeQuery("SELECT t_id FROM " + tablename + " " + clauses);
+      StringBuilder rows = new StringBuilder();
+      while (rs.next()) {
+        rows.append(rs.getString(1));
+      }
+      assertEquals(0, DUMMY_MOVES_LEFT.get());
+      return rows.toString();
     }
   }
 
