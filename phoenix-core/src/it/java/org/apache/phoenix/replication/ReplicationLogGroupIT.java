@@ -24,6 +24,7 @@ import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.SYSTEM_SEQUENCE_NA
 import static org.apache.phoenix.monitoring.GlobalClientMetrics.GLOBAL_HA_REPLICATION_FAILOVER_IN_PROGRESS_COUNT;
 import static org.apache.phoenix.query.BaseTest.generateUniqueName;
 import static org.apache.phoenix.replication.CrossClusterReplicationTestUtil.findLogFiles;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -39,6 +40,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -48,7 +50,9 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -67,8 +71,13 @@ import org.apache.hadoop.hbase.MiniHBaseCluster;
 import org.apache.hadoop.hbase.ServerName;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
+import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.client.Mutation;
+import org.apache.hadoop.hbase.client.Result;
+import org.apache.hadoop.hbase.client.ResultScanner;
 import org.apache.hadoop.hbase.client.RetriesExhaustedWithDetailsException;
+import org.apache.hadoop.hbase.client.Scan;
+import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 import org.apache.hadoop.hbase.coprocessor.ObserverContext;
 import org.apache.hadoop.hbase.coprocessor.RegionCoprocessor;
@@ -1256,6 +1265,234 @@ public class ReplicationLogGroupIT extends ReplicationLogGroupBaseIT {
     // ignoreSyncReplicationForTesting must leave intact (it suppresses only the synchronous ship).
     replayAndVerifyAcrossClusters(Arrays.asList(createTableDdl, createIndexDdl), tableName,
       indexName);
+  }
+
+  /**
+   * Like {@link #testWALRestore}, but the first mutation of each batch is one IndexRegionObserver
+   * completes itself, so HBase writes neither it nor the WAL edit set for it: a point DELETE of a
+   * missing row in one batch, an ON DUPLICATE KEY IGNORE of an existing row in the other. The
+   * upserts after it must reach the WAL with their pre-images, so the WAL-restore re-ship carries
+   * what the standby needs to regenerate the index. The index row of the row the ON DUPLICATE KEY
+   * IGNORE found is compared by value: see {@link #assertIndexEqualAcrossClustersExceptIgnoredRow}.
+   */
+  @Test
+  public void testWALRestoreWhenFirstMutationSkipped() throws Exception {
+    HBaseTestingUtility util = CLUSTERS.getHBaseCluster1();
+    MiniHBaseCluster cluster = util.getHBaseCluster();
+    final String tableName = "T_" + generateUniqueName();
+    final String indexName = "I_" + generateUniqueName();
+    TableName table = TableName.valueOf(tableName);
+    final String createTableDdl =
+      String.format("create table if not exists %s (id1 integer not null, "
+        + "id2 integer not null, val1 varchar, val2 varchar "
+        + "constraint pk primary key (id1, id2))", tableName);
+    final String createIndexDdl = String
+      .format("create index if not exists %s on %s (val1) include (val2)", indexName, tableName);
+    try (FailoverPhoenixConnection conn = (FailoverPhoenixConnection) DriverManager
+      .getConnection(CLUSTERS.getJdbcHAUrl(), clientProps)) {
+      conn.createStatement().execute(createTableDdl);
+      conn.createStatement().execute(createIndexDdl);
+      // The existing row the ON DUPLICATE KEY IGNORE finds
+      conn.createStatement().execute("upsert into " + tableName + " values (2, 0, 'e', 'e')");
+      conn.commit();
+    }
+    try (Admin admin = util.getConnection().getAdmin()) {
+      admin.modifyTable(TableDescriptorBuilder.newBuilder(admin.getDescriptor(table))
+        .setCoprocessor(RecordFirstMutationObserver.class.getName()).build());
+    }
+    JVMClusterUtil.RegionServerThread rs2 = cluster.startRegionServer();
+    ServerName sn2 = rs2.getRegionServer().getServerName();
+    moveRegionToServer(table, sn2);
+    try (FailoverPhoenixConnection conn = (FailoverPhoenixConnection) DriverManager
+      .getConnection(CLUSTERS.getJdbcHAUrl(), clientProps)) {
+      // we want to simulate RS crash after updating memstore and WAL
+      IndexRegionObserver.setIgnoreSyncReplicationForTesting(true);
+      // The region server sorts a batch by row, so the mutation on (id1, 0) comes first
+      conn.createStatement().execute("delete from " + tableName + " where id1 = 1 and id2 = 0");
+      upsertRowsAfterFirst(conn, tableName, 1);
+      commitAndAssertFirstMutationSkipped(conn, "Delete", 1, false);
+      conn.createStatement()
+        .execute("upsert into " + tableName + " values (2, 0, 'x', 'x') on duplicate key ignore");
+      upsertRowsAfterFirst(conn, tableName, 2);
+      commitAndAssertFirstMutationSkipped(conn, "Put", 2, true);
+    } finally {
+      IndexRegionObserver.setIgnoreSyncReplicationForTesting(false);
+    }
+    cluster.killRegionServer(sn2);
+    // As in testWALRestore: a kill skips the region close, so close the killed RS's groups here
+    ReplicationLogGroup.closeAll(sn2);
+    Threads.sleep(20000); // just to be sure that the kill has fully started.
+    // Regions will be re-opened and the WAL will be replayed
+    util.waitUntilAllRegionsAssigned(table);
+    replayAndVerifyAcrossClusters(Arrays.asList(createTableDdl, createIndexDdl), tableName);
+    assertIndexEqualAcrossClustersExceptIgnoredRow(indexName,
+      Bytes.add(Bytes.toBytes("e"), QueryConstants.SEPARATOR_BYTE_ARRAY,
+        Bytes.add(PInteger.INSTANCE.toBytes(2), PInteger.INSTANCE.toBytes(0))));
+  }
+
+  /**
+   * A point DELETE of a missing row committed with upserts: IndexRegionObserver completes the
+   * Delete itself, so HBase does not write it, and the synchronous ship carries only the upserts.
+   */
+  @Test
+  public void testSyncReplicationOfBatchWithDeleteOfMissingRow() throws Exception {
+    HBaseTestingUtility util = CLUSTERS.getHBaseCluster1();
+    final String tableName = "T_" + generateUniqueName();
+    final String indexName = "I_" + generateUniqueName();
+    TableName table = TableName.valueOf(tableName);
+    try (FailoverPhoenixConnection conn = (FailoverPhoenixConnection) DriverManager
+      .getConnection(CLUSTERS.getJdbcHAUrl(), clientProps)) {
+      conn.createStatement()
+        .execute(String.format("create table if not exists %s (id1 integer not null, "
+          + "id2 integer not null, val1 varchar, val2 varchar "
+          + "constraint pk primary key (id1, id2))", tableName));
+      conn.createStatement().execute(String
+        .format("create index if not exists %s on %s (val1) include (val2)", indexName, tableName));
+      conn.commit();
+    }
+    try (Admin admin = util.getConnection().getAdmin()) {
+      admin.modifyTable(TableDescriptorBuilder.newBuilder(admin.getDescriptor(table))
+        .setCoprocessor(RecordFirstMutationObserver.class.getName()).build());
+    }
+    try (FailoverPhoenixConnection conn = (FailoverPhoenixConnection) DriverManager
+      .getConnection(CLUSTERS.getJdbcHAUrl(), clientProps)) {
+      // The region server sorts a batch by row, so the Delete on (1, 0) comes first
+      conn.createStatement().execute("delete from " + tableName + " where id1 = 1 and id2 = 0");
+      upsertRowsAfterFirst(conn, tableName, 1);
+      commitAndAssertFirstMutationSkipped(conn, "Delete", 1, false);
+    }
+    Map<String, Integer> expected = Maps.newHashMap();
+    // One Put per upserted row; HBase did not write the Delete, so it is not shipped
+    expected.put(tableName, 3);
+    verifyReplication(expected);
+  }
+
+  /** Upserts rows (id1, 1), (id1, 2) and (id1, 3) of a table keyed (id1, id2), values set. */
+  private static void upsertRowsAfterFirst(Connection conn, String tableName, int id1)
+    throws SQLException {
+    try (PreparedStatement stmt =
+      conn.prepareStatement("upsert into " + tableName + " values (?, ?, ?, ?)")) {
+      for (int id2 = 1; id2 <= 3; id2++) {
+        stmt.setInt(1, id1);
+        stmt.setInt(2, id2);
+        stmt.setString(3, "a" + id2);
+        stmt.setString(4, "b" + id2);
+        stmt.executeUpdate();
+      }
+    }
+  }
+
+  /**
+   * Commits the four mutations of {@link #upsertRowsAfterFirst} plus one on row (id1, 0) and
+   * asserts they reached the region as one batch whose first mutation, the one on (id1, 0),
+   * IndexRegionObserver completed itself and whose other three HBase wrote.
+   */
+  private static void commitAndAssertFirstMutationSkipped(Connection conn, String type, int id1,
+    boolean ignoreReplication) throws SQLException {
+    RecordFirstMutationObserver.firstMutations.clear();
+    conn.commit();
+    byte[] row = Bytes.add(PInteger.INSTANCE.toBytes(id1), PInteger.INSTANCE.toBytes(0));
+    assertEquals(
+      Collections.singletonList(
+        RecordFirstMutationObserver.describe(type, row, "SUCCESS", ignoreReplication, 3, 4)),
+      new ArrayList<>(RecordFirstMutationObserver.firstMutations));
+  }
+
+  /**
+   * Asserts an index matches across clusters cell for cell, all versions, except the index row of
+   * the row an ON DUPLICATE KEY IGNORE found, which is compared by its latest values. This is a
+   * known divergence: the active builds an index row for every row of the batch, the ignored one
+   * included, so that index row gets a redundant version at the batch timestamp with the same
+   * values, while the ignored upsert is not replicated and the standby keeps only the earlier
+   * version. Once the active stops rewriting the index row of a row whose only mutation it ignored,
+   * this index can be compared cell for cell like the data table.
+   */
+  private static void assertIndexEqualAcrossClustersExceptIgnoredRow(String indexName,
+    byte[] ignoredIndexRow) throws Exception {
+    TableName tn = TableName.valueOf(indexName);
+    try (
+      org.apache.hadoop.hbase.client.Connection hconn1 = ConnectionFactory.createConnection(conf1);
+      org.apache.hadoop.hbase.client.Connection hconn2 = ConnectionFactory.createConnection(conf2);
+      Table table1 = hconn1.getTable(tn); Table table2 = hconn2.getTable(tn);
+      ResultScanner scanner1 = table1.getScanner(new Scan().readAllVersions());
+      ResultScanner scanner2 = table2.getScanner(new Scan().readAllVersions())) {
+      boolean sawIgnoredRow = false;
+      for (int row = 0;; row++) {
+        Result r1 = scanner1.next();
+        Result r2 = scanner2.next();
+        if (r1 == null && r2 == null) {
+          break;
+        }
+        String where = String.format("Index %s row %d", indexName, row);
+        assertNotNull(where + ": cluster 2 has fewer rows", r2);
+        assertNotNull(where + ": cluster 1 has fewer rows", r1);
+        if (Bytes.equals(r1.getRow(), ignoredIndexRow)) {
+          sawIgnoredRow = true;
+          assertArrayEquals(where + ": row key", r1.getRow(), r2.getRow());
+          assertEquals(where + ": latest values", latestValues(r1), latestValues(r2));
+        } else {
+          try {
+            Result.compareResults(r1, r2, true);
+          } catch (Exception e) {
+            fail(where + " mismatch: " + e.getMessage());
+          }
+        }
+      }
+      assertTrue("Index " + indexName + " has no row " + Bytes.toStringBinary(ignoredIndexRow),
+        sawIgnoredRow);
+    }
+  }
+
+  /** The latest value of each column of a row, keyed family:qualifier. */
+  private static Map<String, String> latestValues(Result result) {
+    Map<String, String> values = new TreeMap<>();
+    // A Result's cells are sorted by column, the newest version of each first
+    for (Cell cell : result.rawCells()) {
+      values.putIfAbsent(
+        Bytes.toStringBinary(CellUtil.cloneFamily(cell)) + ":"
+          + Bytes.toStringBinary(CellUtil.cloneQualifier(cell)),
+        Bytes.toStringBinary(CellUtil.cloneValue(cell)));
+    }
+    return values;
+  }
+
+  /**
+   * Records the first mutation of each batch on the table it is attached to. It runs after
+   * IndexRegionObserver's preBatchMutate and before HBase marks the mutations it wrote SUCCESS, so
+   * a mutation HBase wrote reads NOT_RUN here and one IndexRegionObserver completed reads SUCCESS.
+   */
+  public static class RecordFirstMutationObserver implements RegionCoprocessor, RegionObserver {
+    static final List<String> firstMutations = new CopyOnWriteArrayList<>();
+
+    static String describe(String type, byte[] row, String status, boolean ignoreReplication,
+      int written, int size) {
+      return String.format("%s %s %s ignoreReplication=%s, %d of %d mutations written", type,
+        Bytes.toStringBinary(row), status, ignoreReplication, written, size);
+    }
+
+    @Override
+    public Optional<RegionObserver> getRegionObserver() {
+      return Optional.of(this);
+    }
+
+    @Override
+    public void postBatchMutate(ObserverContext<RegionCoprocessorEnvironment> c,
+      MiniBatchOperationInProgress<Mutation> miniBatchOp) {
+      int written = 0;
+      for (int i = 0; i < miniBatchOp.size(); i++) {
+        if (
+          miniBatchOp.getOperationStatus(i).getOperationStatusCode()
+              == HConstants.OperationStatusCode.NOT_RUN
+        ) {
+          written++;
+        }
+      }
+      Mutation first = miniBatchOp.getOperation(0);
+      firstMutations.add(describe(first.getClass().getSimpleName(), first.getRow(),
+        miniBatchOp.getOperationStatus(0).getOperationStatusCode().name(),
+        first.getAttribute(IndexRegionObserver.IGNORE_REPLICATION_ATTRIB) != null, written,
+        miniBatchOp.size()));
+    }
   }
 
   /**
