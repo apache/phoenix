@@ -151,19 +151,31 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
 
   private void assertServerPagingMetric(String tableName, ResultSet rs, boolean isDummyRowReturned)
     throws SQLException {
-    Map<String, Map<MetricType, Long>> metrics = PhoenixRuntime.getRequestReadMetricInfo(rs);
-    for (Map.Entry<String, Map<MetricType, Long>> entry : metrics.entrySet()) {
-      assertEquals(String.format("Got %s", entry.getKey()), tableName, entry.getKey());
-      Map<MetricType, Long> metricValues = entry.getValue();
-      Long pagedRowsCntr = metricValues.get(MetricType.PAGED_ROWS_COUNTER);
-      assertNotNull(pagedRowsCntr);
+    for (long pagedRowsCntr : getPagedRows(tableName, rs)) {
       if (isDummyRowReturned) {
         assertTrue(String.format("Got %d", pagedRowsCntr), pagedRowsCntr > 0);
       } else {
-        assertEquals(String.format("Got %d", pagedRowsCntr), 0, (long) pagedRowsCntr);
+        assertEquals(String.format("Got %d", pagedRowsCntr), 0, pagedRowsCntr);
       }
     }
     assertTrue(GLOBAL_PAGED_ROWS_COUNTER.getMetric().getValue() > 0);
+  }
+
+  private void assertServerPagingMetricReported(String tableName, ResultSet rs)
+    throws SQLException {
+    assertFalse("No paging metric for " + tableName, getPagedRows(tableName, rs).isEmpty());
+  }
+
+  private List<Long> getPagedRows(String tableName, ResultSet rs) throws SQLException {
+    List<Long> pagedRows = new ArrayList<>();
+    Map<String, Map<MetricType, Long>> metrics = PhoenixRuntime.getRequestReadMetricInfo(rs);
+    for (Map.Entry<String, Map<MetricType, Long>> entry : metrics.entrySet()) {
+      assertEquals(String.format("Got %s", entry.getKey()), tableName, entry.getKey());
+      Long pagedRowsCntr = entry.getValue().get(MetricType.PAGED_ROWS_COUNTER);
+      assertNotNull(pagedRowsCntr);
+      pagedRows.add(pagedRowsCntr);
+    }
+    return pagedRows;
   }
 
   @Test
@@ -424,8 +436,7 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
         assertEquals(STRINGS[i - 1], rs.getString(1));
       }
       // May be 0: HBASE-27691 (2.5.16, 2.6.7) hides the synthetic start cell that paged this scan
-      assertNotNull(PhoenixRuntime.getRequestReadMetricInfo(rs).get(tablename)
-        .get(MetricType.PAGED_ROWS_COUNTER));
+      assertServerPagingMetricReported(tablename, rs);
       limit = 1;
       offset = 1;
       rs = conn.createStatement().executeQuery(
@@ -514,8 +525,7 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
       // To ensure PAGED_ROWS_COUNTER is incremented correctly, we need to close the result set.
       rs.close();
       // May be 0: HBASE-27691 (2.5.16, 2.6.7) hides the synthetic start cell that paged this scan
-      assertNotNull(PhoenixRuntime.getRequestReadMetricInfo(rs).get(tablename)
-        .get(MetricType.PAGED_ROWS_COUNTER));
+      assertServerPagingMetricReported(tablename, rs);
       limit = 1;
       offset = 1;
       rs = conn.createStatement().executeQuery(
@@ -603,8 +613,7 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
         assertEquals(STRINGS[i - 1], rs.getString(1));
       }
       // May be 0: HBASE-27691 (2.5.16, 2.6.7) hides the synthetic start cell that paged this scan
-      assertNotNull(PhoenixRuntime.getRequestReadMetricInfo(rs).get(tablename)
-        .get(MetricType.PAGED_ROWS_COUNTER));
+      assertServerPagingMetricReported(tablename, rs);
       limit = 1;
       offset = 1;
       rs = conn.createStatement().executeQuery(
@@ -694,8 +703,7 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
       // To ensure PAGED_ROWS_COUNTER is incremented correctly, we need to close the result set.
       rs.close();
       // May be 0: HBASE-27691 (2.5.16, 2.6.7) hides the synthetic start cell that paged this scan
-      assertNotNull(PhoenixRuntime.getRequestReadMetricInfo(rs).get(tablename)
-        .get(MetricType.PAGED_ROWS_COUNTER));
+      assertServerPagingMetricReported(tablename, rs);
       limit = 1;
       offset = 1;
       rs = conn.createStatement().executeQuery(
@@ -744,7 +752,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
       }
       conn.commit();
       DUMMY_MOVES_LEFT.set(moves);
-      // t_id >= 'e' prunes region 1, so the first dummies come from region [e, i)
+      // The queries start at t_id 'e', which leaves region 1 with no rows in range, so the first
+      // dummies come from region [e, i)
       ResultSet rs =
         conn.createStatement().executeQuery("SELECT t_id FROM " + tablename + " " + clauses);
       StringBuilder rows = new StringBuilder();

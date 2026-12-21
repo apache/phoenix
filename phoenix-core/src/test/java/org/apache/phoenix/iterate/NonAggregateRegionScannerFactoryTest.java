@@ -36,5 +36,8 @@ public class NonAggregateRegionScannerFactoryTest {
     assertArrayEquals(startPlusZero, dummyRowKey(startPlusZero, false));
     assertArrayEquals(Bytes.toBytesBinary("\\x00"),
       dummyRowKey(Bytes.toBytesBinary("\\x00"), true));
+    assertArrayEquals(new byte[0], dummyRowKey(new byte[0], true));
+    assertArrayEquals(Bytes.toBytesBinary("s\\x01"),
+      dummyRowKey(Bytes.toBytesBinary("s\\x01"), true));
   }
 }
