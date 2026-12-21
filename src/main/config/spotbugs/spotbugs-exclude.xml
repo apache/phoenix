@@ -100,4 +100,98 @@ limitations under the License.
     <Class name="org.apache.phoenix.schema.types.PProtobuf" />
     <BugPattern name="HE_INHERITS_EQUALS_USE_HASHCODE" />
   </Match>
+  <Match>
+    <!-- Vector data types are singletons that compare by class through PDataType -->
+    <Or>
+      <Class name="org.apache.phoenix.schema.types.PVectorFloat" />
+      <Class name="org.apache.phoenix.schema.types.PVectorDouble" />
+    </Or>
+    <BugPattern name="HE_INHERITS_EQUALS_USE_HASHCODE" />
+  </Match>
+  <Match>
+    <!-- ANTLR generates the lexer and the parser. These findings come from the grammar. -->
+    <Class name="~org\.apache\.phoenix\.parse\.PhoenixSQL(Lexer|Parser)(\$.*)?" />
+    <Or>
+      <BugPattern name="SF_SWITCH_NO_DEFAULT" />
+      <BugPattern name="EI_EXPOSE_REP" />
+      <BugPattern name="EI_EXPOSE_REP2" />
+      <BugPattern name="RCN_REDUNDANT_NULLCHECK_OF_NONNULL_VALUE" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- The vector centroid table name constants follow the PhoenixDatabaseMetaData pattern -->
+    <Class name="org.apache.phoenix.jdbc.PhoenixDatabaseMetaData" />
+    <Field name="~SYSTEM_VECTOR_CENTROID_.*_BYTES" />
+    <BugPattern name="MS_MUTABLE_ARRAY" />
+  </Match>
+  <Match>
+    <!-- The region server sets its configuration once. The cache only reads it. -->
+    <Class name="org.apache.phoenix.cache.VectorCentroidCache" />
+    <Method name="setServerConfiguration" />
+    <BugPattern name="EI_EXPOSE_STATIC_REP2" />
+  </Match>
+  <Match>
+    <!-- Vector plans and functions validate their arguments in the constructor -->
+    <Or>
+      <Class name="org.apache.phoenix.execute.VectorIndexScanPlan" />
+      <Class name="org.apache.phoenix.expression.function.BsonVectorValueFunction" />
+    </Or>
+    <BugPattern name="CT_CONSTRUCTOR_THROW" />
+  </Match>
+  <Match>
+    <!-- Centroid models and index metrics sources are shared on purpose. Callers only read them. -->
+    <Or>
+      <Class name="org.apache.phoenix.index.vector.CentroidManager$Model" />
+      <Class name="org.apache.phoenix.hbase.index.metrics.MetricsIndexerSourceFactory" />
+    </Or>
+    <BugPattern name="EI_EXPOSE_REP" />
+  </Match>
+  <Match>
+    <!-- The scorecard query uses the escaped name of the index table. No user text goes in. -->
+    <Class name="org.apache.phoenix.index.vector.VectorIndexScorecard" />
+    <Method name="countPostings" />
+    <BugPattern name="SQL_NONCONSTANT_STRING_PASSED_TO_EXECUTE" />
+  </Match>
+  <Match>
+    <!-- The index fsck tool shares connections, configuration, and reports with its providers
+         on purpose. The tool is a command line program, not a library API. -->
+    <Or>
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.IndexFsckContext" />
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.IndexFsckTool" />
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.Report" />
+      <Class name="org.apache.phoenix.mapreduce.index.fsck.ivf.IvfIndexContext" />
+      <Class name="~org\.apache\.phoenix\.mapreduce\.index\.fsck\.ivf\.IvfIndexReader(\$.*)?" />
+    </Or>
+    <Or>
+      <BugPattern name="EI_EXPOSE_REP" />
+      <BugPattern name="EI_EXPOSE_REP2" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- The context opens its connections and reads the index metric in the constructor -->
+    <Class name="org.apache.phoenix.mapreduce.index.fsck.ivf.IvfIndexContext" />
+    <BugPattern name="CT_CONSTRUCTOR_THROW" />
+  </Match>
+  <Match>
+    <!-- The tool reports every failure, including unchecked exceptions, as an exit code -->
+    <Class name="org.apache.phoenix.mapreduce.index.fsck.IndexFsckTool" />
+    <Method name="run" />
+    <BugPattern name="REC_CATCH_EXCEPTION" />
+  </Match>
+  <Match>
+    <!-- Index scan wrappers keep references to the scan objects that HBase hands to them -->
+    <Or>
+      <Class name="org.apache.phoenix.filter.DelegateFilter" />
+      <Class name="org.apache.phoenix.coprocessor.UncoveredIndexRegionScanner" />
+    </Or>
+    <Or>
+      <BugPattern name="EI_EXPOSE_REP" />
+      <BugPattern name="EI_EXPOSE_REP2" />
+    </Or>
+  </Match>
+  <Match>
+    <!-- The global index scanner opens its scanners in the constructor -->
+    <Class name="org.apache.phoenix.index.GlobalIndexChecker$GlobalIndexScanner" />
+    <BugPattern name="CT_CONSTRUCTOR_THROW" />
+  </Match>
 </FindBugsFilter>

@@ -34,6 +34,7 @@ import org.apache.phoenix.schema.types.PDataType;
 import org.apache.phoenix.schema.types.PDecimal;
 import org.apache.phoenix.schema.types.PProtobuf;
 import org.apache.phoenix.schema.types.PVarbinary;
+import org.apache.phoenix.schema.types.PVectorDataType;
 import org.apache.phoenix.util.ExpressionUtil;
 import org.apache.phoenix.util.SchemaUtil;
 
@@ -148,6 +149,23 @@ public class ColumnDef {
           // ignored. All decimal are stored with as much decimal points as possible.
           scale = scale == null ? PDataType.DEFAULT_SCALE : scale > maxLength ? maxLength : scale;
         }
+      } else if (baseType != null && baseType.isVectorType()) {
+        if (maxLength == null) {
+          throw new SQLExceptionInfo.Builder(SQLExceptionCode.MISSING_MAX_LENGTH)
+            .setColumnName(columnDefName.getColumnName()).build().buildException();
+        }
+        if (maxLength < 1) {
+          throw new SQLExceptionInfo.Builder(SQLExceptionCode.NONPOSITIVE_MAX_LENGTH)
+            .setColumnName(columnDefName.getColumnName()).build().buildException();
+        }
+        // Reject a dimension above the supported maximum.
+        if (maxLength > PVectorDataType.MAX_VECTOR_DIMENSION) {
+          throw new SQLExceptionInfo.Builder(SQLExceptionCode.VECTOR_DIMENSION_EXCEEDED)
+            .setColumnName(columnDefName.getColumnName()).setMessage("Vector dimension " + maxLength
+              + " exceeds maximum of " + PVectorDataType.MAX_VECTOR_DIMENSION)
+            .build().buildException();
+        }
+        scale = null;
       } else {
         if (maxLength != null && maxLength < 1) {
           throw new SQLExceptionInfo.Builder(SQLExceptionCode.NONPOSITIVE_MAX_LENGTH)
@@ -283,20 +301,26 @@ public class ColumnDef {
   public String toString() {
     StringBuilder buf = new StringBuilder(columnDefName.getColumnNode().toString());
     buf.append(' ');
-    buf.append(dataType.getSqlTypeName());
-    if (protoMessageName != null) {
-      buf.append('<');
-      buf.append(protoMessageName);
-      buf.append('>');
-    }
-    if (maxLength != null) {
-      buf.append('(');
-      buf.append(maxLength);
-      if (scale != null) {
-        buf.append(',');
-        buf.append(scale); // has both max length and scale. For ex- decimal(10,2)
+    if (dataType.isVectorType()) {
+      // Put the dimension into the type name VECTOR(<component type>) before the last parenthesis.
+      String typeName = dataType.getSqlTypeName();
+      buf.append(typeName, 0, typeName.length() - 1).append(", ").append(maxLength).append(')');
+    } else {
+      buf.append(dataType.getSqlTypeName());
+      if (protoMessageName != null) {
+        buf.append('<');
+        buf.append(protoMessageName);
+        buf.append('>');
       }
-      buf.append(')');
+      if (maxLength != null) {
+        buf.append('(');
+        buf.append(maxLength);
+        if (scale != null) {
+          buf.append(',');
+          buf.append(scale); // has both max length and scale. For ex- decimal(10,2)
+        }
+        buf.append(')');
+      }
     }
     if (isArray) {
       buf.append(' ');
