@@ -383,6 +383,11 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
         : region.getRegionInfo().getStartKey());
     byte[] prevScanStartRowKey =
       scan.getAttribute(BaseScannerRegionObserverConstants.SCAN_ACTUAL_START_ROW);
+    // A restart begins past our last dummy: at its key plus 0x00 on forward scans, or at its key,
+    // exclusive, on reverse scans
+    final boolean restarted =
+      prevScanStartRowKey != null && initStartRowKey.length > 0 && !ScanUtil.isLocalIndex(scan)
+        && (Bytes.compareTo(prevScanStartRowKey, initStartRowKey) != 0 || !scan.includeStartRow());
     // If the region has moved after server has returned dummy or valid row to client,
     // prevScanStartRowKey would be different from actual scan start rowkey.
     // If the region moves after dummy was returned, we do not need to set row count to
@@ -400,7 +405,13 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
           initStartRowKey) != 0
     ) {
       iterator.setRowCountToOffset();
+    } else if (restarted) {
+      // Skip offset rows again from the original start, inclusive, so a real row there still counts
+      scan.setAttribute(QueryServices.PHOENIX_PAGING_NEW_SCAN_START_ROWKEY, prevScanStartRowKey);
+      scan.setAttribute(QueryServices.PHOENIX_PAGING_NEW_SCAN_START_ROWKEY_INCLUDE,
+        Bytes.toBytes(true));
     }
+    final byte[] dummyKey = dummyRowKey(initStartRowKey, restarted && !scan.isReversed());
     try {
       Tuple tuple = iterator.next();
       if (tuple == null && !isLastScan) {
@@ -503,7 +514,7 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
               }
               results.add(kv);
             } else {
-              updateDummyWithPrevRowKey(results, initStartRowKey, previousResultRowKey);
+              updateDummyWithPrevRowKey(results, dummyKey, previousResultRowKey);
             }
           }
           tuple = nextTuple;
@@ -533,6 +544,19 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
         }
       }
     };
+  }
+
+  /**
+   * A restarted forward scan starts at our dummy key plus 0x00, so dropping that byte keeps every
+   * later restart on the same key, as in OrderedResultIterator.
+   */
+  @VisibleForTesting
+  static byte[] dummyRowKey(byte[] startRowKey, boolean restarted) {
+    int last = startRowKey.length - 1;
+    if (restarted && last > 0 && startRowKey[last] == 0) {
+      return Bytes.copy(startRowKey, 0, last);
+    }
+    return startRowKey;
   }
 
   /**
