@@ -78,6 +78,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
   private static final List<String> TABLE_NAMES = Collections.synchronizedList(new ArrayList<>());
   // Moves to make on the next dummies, for tests that need restarts at exact points
   private static final AtomicInteger DUMMY_MOVES_LEFT = new AtomicInteger();
+  // System-table scans in this JVM report dummies too, so only the arming thread spends moves
+  private static volatile Thread movesThread;
   private static final String SINGLE_KEY_COLUMNS =
     "t_id VARCHAR NOT NULL, k1 INTEGER CONSTRAINT pk PRIMARY KEY (t_id)";
 
@@ -109,7 +111,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
     @Override
     public void postDummyProcess() {
       if (
-        DUMMY_MOVES_LEFT.getAndUpdate(n -> Math.max(n - 1, 0)) > 0
+        Thread.currentThread() == movesThread
+          && DUMMY_MOVES_LEFT.getAndUpdate(n -> Math.max(n - 1, 0)) > 0
           || hasTestStarted && (countOfDummyResults++ % 3) == 0
             && (countOfDummyResults < 17 || countOfDummyResults > 28 && countOfDummyResults < 40)
       ) {
@@ -147,6 +150,7 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
     countOfDummyResults = 0;
     countOfValidResults = 0;
     DUMMY_MOVES_LEFT.set(0);
+    movesThread = null;
   }
 
   private void assertServerPagingMetric(String tableName, ResultSet rs, boolean isDummyRowReturned)
@@ -172,7 +176,7 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
     for (Map.Entry<String, Map<MetricType, Long>> entry : metrics.entrySet()) {
       assertEquals(String.format("Got %s", entry.getKey()), tableName, entry.getKey());
       Long pagedRowsCntr = entry.getValue().get(MetricType.PAGED_ROWS_COUNTER);
-      assertNotNull(pagedRowsCntr);
+      assertNotNull("No PAGED_ROWS_COUNTER for " + entry.getKey(), pagedRowsCntr);
       pagedRows.add(pagedRowsCntr);
     }
     return pagedRows;
@@ -751,6 +755,7 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
           .execute("UPSERT INTO " + tablename + " VALUES ('" + c + "', " + (c - 'a') + ")");
       }
       conn.commit();
+      movesThread = Thread.currentThread();
       DUMMY_MOVES_LEFT.set(moves);
       // The queries start at t_id 'e', which leaves region 1 with no rows in range, so the first
       // dummies come from region [e, i)
