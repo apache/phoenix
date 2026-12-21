@@ -91,8 +91,6 @@ public class IndexRegionObserverSkippedMutationTest {
   private final RegionCoprocessorEnvironment env = mock(RegionCoprocessorEnvironment.class);
   private final HashMap<ImmutableBytesPtr, Pair<Put, Put>> dataRowStates = new HashMap<>();
 
-  // ---- batch construction ----
-
   /** An upsert of the row. */
   private static Put upsert(byte[] row) {
     return new Put(row).addColumn(CF, Q, TS, Bytes.toBytes("new"));
@@ -163,8 +161,6 @@ public class IndexRegionObserverSkippedMutationTest {
       }
     }
   }
-
-  // ---- inspection ----
 
   private static boolean isPending(MiniBatchOperationInProgress<Mutation> batch, int i) {
     return batch.getOperationStatus(i).getOperationStatusCode() == OperationStatusCode.NOT_RUN;
@@ -249,9 +245,9 @@ public class IndexRegionObserverSkippedMutationTest {
     return new Pair<>(cells.getValue(), commitId.getValue());
   }
 
-  // ---- a, b: the first mutation of the batch is skipped ----
+  // ---- capturePreImageCells ----
 
-  /** a. The first mutation is a Delete of a missing row: the Put's pre-image must be written. */
+  /** The first mutation is a Delete of a missing row: the Put's pre-image must be written. */
   @Test
   public void testPreImageWrittenWhenFirstMutationIsSkippedDelete() throws Exception {
     MiniBatchOperationInProgress<Mutation> batch =
@@ -268,7 +264,7 @@ public class IndexRegionObserverSkippedMutationTest {
       preImagesOf(walEditCellsAll(batch), R1).size());
   }
 
-  /** b. The first mutation is an ON DUPLICATE KEY no-op: the Put's pre-image must be written. */
+  /** The first mutation is an ON DUPLICATE KEY no-op: the Put's pre-image must be written. */
   @Test
   public void testPreImageWrittenWhenFirstMutationIsOnDupNoOp() throws Exception {
     MiniBatchOperationInProgress<Mutation> batch =
@@ -285,9 +281,7 @@ public class IndexRegionObserverSkippedMutationTest {
       preImagesOf(walEditCellsAll(batch), R1).size());
   }
 
-  // ---- c: a skipped mutation later in the batch ----
-
-  /** c. A Delete of a missing row after the first mutation: its row must get no pre-image. */
+  /** A Delete of a missing row after the first mutation: its row must get no pre-image. */
   @Test
   public void testNoPreImageForSkippedDeleteLaterInBatch() throws Exception {
     MiniBatchOperationInProgress<Mutation> batch =
@@ -304,10 +298,24 @@ public class IndexRegionObserverSkippedMutationTest {
       existingRow(R0));
   }
 
-  // ---- d: what the synchronous ship carries ----
+  /** Every mutation skipped: no pre-image is written. */
+  @Test
+  public void testNoPreImageWhenAllMutationsSkipped() throws Exception {
+    MiniBatchOperationInProgress<Mutation> batch =
+      batchOf(new Mutation[] { delete(R0), onDupNoOp(R1) },
+        new OperationStatus[] { missingRowDeleteStatus(), onDupNoOpStatus(R1) });
+    rowState(R0, null, null);
+    rowState(R1, existingRow(R1), existingRow(R1));
+
+    iro.capturePreImageCells(batch, contextFor(batch));
+
+    assertEquals("WAL edit cells", Collections.emptyList(), describe(walEditCellsAll(batch)));
+  }
+
+  // ---- replicateMutations ----
 
   /**
-   * d. Skipped mutations at the start and in the middle of the batch: the ship carries no cell of
+   * Skipped mutations at the start and in the middle of the batch: the ship carries no cell of
    * theirs, carries one pre-image per written row, and takes its commit id from a written cell.
    */
   @Test
@@ -342,11 +350,9 @@ public class IndexRegionObserverSkippedMutationTest {
     assertEquals("commit id", SEQ_ID, (long) shipped.getSecond());
   }
 
-  // ---- e: no mutation skipped, every mutation skipped ----
-
   /**
-   * e. Control: with no skipped mutation the pre-images are in the first mutation's WAL edit and
-   * the ship carries the data cells in batch order followed by the pre-images.
+   * No skipped mutation: the pre-images are in the first mutation's WAL edit and the ship carries
+   * the data cells in batch order followed by the pre-images.
    */
   @Test
   public void testNoSkippedMutation() throws Exception {
@@ -383,21 +389,7 @@ public class IndexRegionObserverSkippedMutationTest {
     assertEquals("commit id", SEQ_ID, (long) shipped.getSecond());
   }
 
-  /** e. Every mutation skipped: no pre-image is written. */
-  @Test
-  public void testNoPreImageWhenAllMutationsSkipped() throws Exception {
-    MiniBatchOperationInProgress<Mutation> batch =
-      batchOf(new Mutation[] { delete(R0), onDupNoOp(R1) },
-        new OperationStatus[] { missingRowDeleteStatus(), onDupNoOpStatus(R1) });
-    rowState(R0, null, null);
-    rowState(R1, existingRow(R1), existingRow(R1));
-
-    iro.capturePreImageCells(batch, contextFor(batch));
-
-    assertEquals("WAL edit cells", Collections.emptyList(), describe(walEditCellsAll(batch)));
-  }
-
-  /** e. Every mutation skipped: nothing is shipped. */
+  /** Every mutation skipped: nothing is shipped. */
   @Test
   public void testNothingShippedWhenAllMutationsSkipped() throws Exception {
     MiniBatchOperationInProgress<Mutation> batch =
