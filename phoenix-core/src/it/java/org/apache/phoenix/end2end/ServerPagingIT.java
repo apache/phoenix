@@ -274,7 +274,8 @@ public class ServerPagingIT extends ParallelStatsDisabledIT {
         assertEquals(6, numRows);
         long numRpcs = getMetricValue(metrics, MetricType.COUNT_RPC_CALLS);
         // 3 regions * (2 rows per region + 1 scanner open with page timeout set to 0 ms)
-        assertEquals(9, numRpcs);
+        // With row hints, key-rejected rows make PagingFilter send one extra empty page
+        assertEquals(HintTestUtil.hooksSupported() ? 10 : 9, numRpcs);
       }
     }
   }
