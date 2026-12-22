@@ -184,9 +184,9 @@ public class FilterHintsIT extends ParallelStatsDisabledIT {
    */
   @Test
   public void testHiddenRowsDoNotThrow() throws Exception {
-    String deleted = generateUniqueName();
-    long scn = createWithDeletedZero(deleted);
-    String sql = "SELECT K FROM " + deleted + " WHERE 100 / K > 3";
+    String table = generateUniqueName();
+    long scn = createWithDeletedZero(table);
+    String sql = "SELECT K FROM " + table + " WHERE 100 / K > 3";
     for (Long at : new Long[] { null, scn }) {
       try (Connection conn = connectAt(at)) {
         assertEquals("SCN " + at, Arrays.asList("5"), query(conn, sql));

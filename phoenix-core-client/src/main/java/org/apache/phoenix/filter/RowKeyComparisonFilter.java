@@ -73,9 +73,8 @@ public class RowKeyComparisonFilter extends BooleanExpressionFilter {
   }
 
   /**
-   * Evaluates the row key once per row: in {@code filterRowKey} when row hints are on, else here
-   * (HBASE-6562). {@code filterRowKey} also sees rows HBase later hides (deletes, SCN, skip-scan
-   * gaps), so an evaluation error there is left to this method.
+   * Evaluates the row key in {@code filterRowKey} when row hints are on, else here (HBASE-6562). An
+   * error thrown there is deferred here, since HBase may still hide that row.
    */
   @Override
   public ReturnCode filterCell(Cell v) {
