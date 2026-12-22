@@ -1726,7 +1726,7 @@ public class GlobalIndexCheckerIT extends BaseTest {
 
   @Test
   public void testIndexToolWithDeletedRowOnImmutableTable() throws Exception {
-    if (async || encoded || isEventualConsistency()) {
+    if (async || encoded || indexDDLOptions.contains("CONSISTENCY=EVENTUAL")) {
       return;
     }
     try (Connection conn = DriverManager.getConnection(getUrl())) {
@@ -1776,7 +1776,7 @@ public class GlobalIndexCheckerIT extends BaseTest {
    */
   private void verifyNullIncludedColumnOnImmutableTable(boolean compactIndex,
     boolean staleIncludedColumn) throws Exception {
-    if (async || encoded || isEventualConsistency()) {
+    if (async || encoded || indexDDLOptions.contains("CONSISTENCY=EVENTUAL")) {
       // Run once; the raw-cell helpers assume unencoded qualifiers.
       return;
     }
