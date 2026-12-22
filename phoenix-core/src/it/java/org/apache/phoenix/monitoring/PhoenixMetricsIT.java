@@ -97,6 +97,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.metrics2.AbstractMetric;
+import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.phoenix.compile.StatementContext;
 import org.apache.phoenix.end2end.NeedsOwnMiniClusterTest;
 import org.apache.phoenix.exception.SQLExceptionCode;
@@ -108,6 +109,7 @@ import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.util.EnvironmentEdge;
 import org.apache.phoenix.util.EnvironmentEdgeManager;
 import org.apache.phoenix.util.PhoenixRuntime;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.slf4j.Logger;
@@ -168,6 +170,25 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
       long currentTime = this.time;
       this.time += this.delay;
       return currentTime;
+    }
+  }
+
+  // HBASE-30119 (HBase 2.5.15, 2.6.6) stopped the metrics restart that loaded the test sink
+  @BeforeClass
+  public static void restartMetricsSystem() throws Exception {
+    // Loading the class registers the PHOENIX source
+    GlobalClientMetrics.isMetricsEnabled();
+    DefaultMetricsSystem.instance().stop();
+    DefaultMetricsSystem.instance().start();
+    for (int i = 0; i < 100 && !sinkHasRecord(); i++) {
+      Thread.sleep(100);
+    }
+    assertTrue("No PHOENIX record reached the test sink", sinkHasRecord());
+  }
+
+  private static boolean sinkHasRecord() {
+    synchronized (GlobalPhoenixMetricsTestSink.lock) {
+      return GlobalPhoenixMetricsTestSink.metrics != null;
     }
   }
 
