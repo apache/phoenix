@@ -75,7 +75,9 @@ import org.apache.phoenix.exception.PhoenixIOException;
 import org.apache.phoenix.exception.SQLExceptionInfo;
 import org.apache.phoenix.execute.MutationState;
 import org.apache.phoenix.execute.ScanPlan;
+import org.apache.phoenix.expression.Expression;
 import org.apache.phoenix.expression.OrderByExpression;
+import org.apache.phoenix.expression.RowKeyColumnExpression;
 import org.apache.phoenix.filter.BooleanExpressionFilter;
 import org.apache.phoenix.filter.ColumnProjectionFilter;
 import org.apache.phoenix.filter.DistinctPrefixFilter;
@@ -330,22 +332,31 @@ public abstract class BaseResultIterators extends ExplainTable implements Result
       }
       GroupBy groupBy = plan.getGroupBy();
       int cols = groupBy.getOrderPreservingColumnCount();
+      Integer looseDistinctPrefixLength = getLooseDistinctPrefixLength(plan, keyOnlyFilter);
+      boolean looseDistinctPrefix = looseDistinctPrefixLength != null;
       if (
-        cols > 0 && keyOnlyFilter
+        looseDistinctPrefix || (cols > 0 && keyOnlyFilter
           && !plan.getStatement().getHint().hasHint(HintNode.Hint.RANGE_SCAN)
           && cols < plan.getTableRef().getTable().getRowKeySchema().getFieldCount()
           && groupBy.isOrderPreserving()
-          && (context.getAggregationManager().isEmpty() || groupBy.isUngroupedAggregate())
+          && (context.getAggregationManager().isEmpty() || groupBy.isUngroupedAggregate()))
       ) {
+        if (looseDistinctPrefix) {
+          cols = looseDistinctPrefixLength;
+          scan.setAttribute(BaseScannerRegionObserverConstants.LOOSE_DISTINCT_PREFIX,
+            Bytes.toBytes(true));
+        }
         byte[] ecf = SchemaUtil.getEmptyColumnFamily(table);
         byte[] ecq = table.getEncodingScheme() == NON_ENCODED_QUALIFIERS
           ? QueryConstants.EMPTY_COLUMN_BYTES
           : table.getEncodingScheme().encode(QueryConstants.ENCODED_EMPTY_COLUMN_NAME);
         ScanUtil.andFilterAtEnd(scan, new DistinctPrefixFilter(
           plan.getTableRef().getTable().getRowKeySchema(), cols, ecf, ecq));
-        if (!groupBy.isUngroupedAggregate() && plan.getLimit() != null) {
-          // We can push the limit to the server,but for UngroupedAggregate
-          // we can not push the limit.
+        if (!looseDistinctPrefix && !groupBy.isUngroupedAggregate() && plan.getLimit() != null) {
+          // The ordered prefix path emits one row per logical group, so its limit can be pushed
+          // to the server. A loose prefix may emit the same logical group for multiple physical
+          // prefixes, making a limit before final aggregation unsafe. Ungrouped aggregates also
+          // require all input rows.
           ScanUtil.andFilterAtEnd(scan, new PageFilter(plan.getLimit()));
         }
       }
@@ -373,6 +384,43 @@ public abstract class BaseResultIterators extends ExplainTable implements Result
         }
       }
     }
+  }
+
+  /**
+   * Returns the physical prefix length when a hinted {@code SELECT DISTINCT} can safely use a
+   * row-key prefix wider than its logical grouping key, or {@code null} otherwise. Eligible
+   * queries are unrestricted, key-only base-table scans whose selected expressions are direct
+   * row-key columns. The prefix extends through the selected column with the greatest physical
+   * position and must leave at least one trailing row-key field to skip. The logical group remains
+   * unordered, and final aggregation removes values repeated across physical prefixes. Negative
+   * hints, salt, predicates, limits, ordering, expressions, and other aggregate shapes retain the
+   * existing plan.
+   */
+  private static Integer getLooseDistinctPrefixLength(QueryPlan plan, boolean keyOnlyFilter) {
+    FilterableStatement statement = plan.getStatement();
+    HintNode hint = statement.getHint();
+    GroupBy groupBy = plan.getGroupBy();
+    PTable table = plan.getTableRef().getTable();
+    if (
+      !hint.hasHint(Hint.LOOSE_DISTINCT_PREFIX)
+        || hint.hasHint(Hint.NO_LOOSE_DISTINCT_PREFIX) || hint.hasHint(Hint.RANGE_SCAN)
+        || !statement.isDistinct() || statement.getWhere() != null || statement.getLimit() != null
+        || statement.getOffset() != null || !statement.getOrderBy().isEmpty() || !keyOnlyFilter
+        || table.getType() != PTableType.TABLE || table.getBucketNum() != null
+        || groupBy.isOrderPreserving() || groupBy.getExpressions().isEmpty()
+        || !plan.getContext().getAggregationManager().isEmpty()
+    ) {
+      return null;
+    }
+    int maxPosition = -1;
+    for (Expression expression : groupBy.getExpressions()) {
+      if (!(expression instanceof RowKeyColumnExpression)) {
+        return null;
+      }
+      maxPosition = Math.max(maxPosition, ((RowKeyColumnExpression) expression).getPosition());
+    }
+    int prefixLength = maxPosition + 1;
+    return prefixLength < table.getRowKeySchema().getFieldCount() ? prefixLength : null;
   }
 
   private static void setQualifierRanges(boolean keyOnlyFilter, PTable table, Scan scan,

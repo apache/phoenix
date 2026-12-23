@@ -64,6 +64,7 @@ public class BaseScannerRegionObserverConstants {
   public static final String UNORDERED_GROUP_BY_EXPRESSIONS = "_UnorderedGroupByExpressions";
   public static final String KEY_ORDERED_GROUP_BY_EXPRESSIONS = "_OrderedGroupByExpressions";
   public static final String ESTIMATED_DISTINCT_VALUES = "_EstDistinctValues";
+  public static final String LOOSE_DISTINCT_PREFIX = "_LooseDistinctPrefix";
   public static final String NON_AGGREGATE_QUERY = "_NonAggregateQuery";
   public static final String TOPN = "_TopN";
   public static final String UNGROUPED_AGG = "_UngroupedAgg";

@@ -31,7 +31,10 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Properties;
+import java.util.Set;
 import org.apache.phoenix.compile.ExplainPlanAttributes;
 import org.apache.phoenix.util.PropertiesUtil;
 import org.junit.Before;
@@ -241,6 +244,98 @@ public class DistinctPrefixFilterIT extends ParallelStatsDisabledIT {
     } else {
       assertNull(attributes.getServerDistinctFilter());
     }
+  }
+
+  @Test
+  public void testLooseDistinctPrefixForNonLeadingPkColumn() throws Exception {
+    String tableName = createLooseDistinctPrefixTable();
+    String query = "SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM " + tableName;
+
+    ExplainPlanAttributes attributes = getExplainAttributes(conn, query);
+    assertEquals("SERVER LOOSE DISTINCT PREFIX FILTER THROUGH [P3]",
+      attributes.getServerDistinctFilter());
+    assertEquals("SERVER AGGREGATE INTO DISTINCT ROWS BY [P3]", attributes.getServerAggregate());
+
+    ResultSet rs = conn.createStatement().executeQuery(query);
+    Set<Integer> actual = new HashSet<>();
+    while (rs.next()) {
+      actual.add(rs.getInt(1));
+    }
+    assertEquals(new HashSet<>(Arrays.asList(10, 20, 30)), actual);
+  }
+
+  @Test
+  public void testLooseDistinctPrefixForMultiplePkColumns() throws Exception {
+    String tableName = createLooseDistinctPrefixTable();
+
+    assertLooseDistinctPairs(tableName, "p2, p3",
+      new HashSet<>(Arrays.asList("1:10", "1:20", "2:10", "1:30")));
+    assertLooseDistinctPairs(tableName, "p3, p2",
+      new HashSet<>(Arrays.asList("10:1", "20:1", "10:2", "30:1")));
+    assertLooseDistinctPairs(tableName, "p1, p3",
+      new HashSet<>(Arrays.asList("1:10", "1:20", "2:10", "2:30")));
+  }
+
+  @Test
+  public void testLooseDistinctPrefixRequiresHintAndEligibleQuery() throws Exception {
+    String tableName = createLooseDistinctPrefixTable();
+    String hinted = "SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT ";
+
+    assertNoLooseDistinctPrefix("SELECT DISTINCT p3 FROM " + tableName);
+    assertNoLooseDistinctPrefix(
+      "SELECT /*+ LOOSE_DISTINCT_PREFIX NO_LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM "
+        + tableName);
+    assertNoLooseDistinctPrefix(
+      "SELECT /*+ LOOSE_DISTINCT_PREFIX RANGE_SCAN */ DISTINCT p3 FROM " + tableName);
+    assertNoLooseDistinctPrefix(hinted + "p4 FROM " + tableName);
+    assertNoLooseDistinctPrefix(hinted + "p3 + 1 FROM " + tableName);
+    assertNoLooseDistinctPrefix(hinted + "p2, p4 FROM " + tableName);
+    assertNoLooseDistinctPrefix(hinted + "v FROM " + tableName);
+    assertNoLooseDistinctPrefix(hinted + "p3 FROM " + tableName + " WHERE v = 1");
+    assertNoLooseDistinctPrefix(hinted + "p3 FROM " + tableName + " WHERE p4 = 100");
+    assertNoLooseDistinctPrefix(hinted + "p3 FROM " + tableName + " LIMIT 1");
+    assertNoLooseDistinctPrefix(hinted + "p3 FROM " + tableName + " ORDER BY p3");
+  }
+
+  private String createLooseDistinctPrefixTable() throws SQLException {
+    String tableName = generateUniqueName();
+    conn.createStatement().execute("CREATE TABLE " + tableName
+      + " (p1 INTEGER NOT NULL, p2 INTEGER NOT NULL, p3 INTEGER NOT NULL,"
+      + " p4 INTEGER NOT NULL, v INTEGER, CONSTRAINT pk PRIMARY KEY (p1, p2, p3, p4))");
+    PreparedStatement upsert =
+      conn.prepareStatement("UPSERT INTO " + tableName + " VALUES (?, ?, ?, ?, ?)");
+    int[][] rows = { { 1, 1, 10, 100, 1 }, { 1, 1, 10, 101, 2 },
+      { 1, 1, 20, 100, 3 }, { 1, 2, 10, 100, 4 }, { 2, 1, 10, 100, 5 },
+      { 2, 1, 30, 100, 6 }, { 2, 1, 30, 101, 7 } };
+    for (int[] row : rows) {
+      for (int i = 0; i < row.length; i++) {
+        upsert.setInt(i + 1, row[i]);
+      }
+      upsert.executeUpdate();
+    }
+    conn.commit();
+    return tableName;
+  }
+
+  private void assertLooseDistinctPairs(String tableName, String columns, Set<String> expected)
+    throws SQLException {
+    String query = "SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT " + columns + " FROM "
+      + tableName;
+    String filter = getExplainAttributes(conn, query).getServerDistinctFilter();
+    assertTrue(filter != null && filter.contains("LOOSE DISTINCT"));
+
+    ResultSet rs = conn.createStatement().executeQuery(query);
+    Set<String> actual = new HashSet<>();
+    while (rs.next()) {
+      actual.add(rs.getInt(1) + ":" + rs.getInt(2));
+    }
+    assertEquals(expected, actual);
+  }
+
+  private void assertNoLooseDistinctPrefix(String query) throws SQLException {
+    ExplainPlanAttributes attributes = getExplainAttributes(conn, query);
+    String filter = attributes.getServerDistinctFilter();
+    assertTrue(filter == null || !filter.contains("LOOSE DISTINCT"));
   }
 
   @Test

@@ -499,8 +499,11 @@ public abstract class ExplainTable {
       }
     }
     if (distinctFilter != null) {
-      String serverDistinctFilter =
-        "SERVER DISTINCT PREFIX FILTER OVER " + groupBy.getExpressions().toString();
+      boolean looseDistinctPrefix = scan.getAttribute(
+        BaseScannerRegionObserverConstants.LOOSE_DISTINCT_PREFIX) != null;
+      String serverDistinctFilter = (looseDistinctPrefix
+        ? "SERVER LOOSE DISTINCT PREFIX FILTER THROUGH "
+        : "SERVER DISTINCT PREFIX FILTER OVER ") + groupBy.getExpressions().toString();
       planSteps.add("    " + serverDistinctFilter);
       if (explainPlanAttributesBuilder != null) {
         explainPlanAttributesBuilder.setServerDistinctFilter(serverDistinctFilter);
