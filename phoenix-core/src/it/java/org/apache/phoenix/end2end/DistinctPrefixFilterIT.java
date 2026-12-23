@@ -265,6 +265,24 @@ public class DistinctPrefixFilterIT extends ParallelStatsDisabledIT {
   }
 
   @Test
+  public void testLooseDistinctPrefixForSaltedTable() throws Exception {
+    String tableName = createLooseDistinctPrefixTable(" SALT_BUCKETS=4");
+    String query = "SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM " + tableName;
+
+    ExplainPlanAttributes attributes = getExplainAttributes(conn, query);
+    assertEquals("SERVER LOOSE DISTINCT PREFIX FILTER THROUGH [P3]",
+      attributes.getServerDistinctFilter());
+    assertEquals("SERVER AGGREGATE INTO DISTINCT ROWS BY [P3]", attributes.getServerAggregate());
+
+    ResultSet rs = conn.createStatement().executeQuery(query);
+    Set<Integer> actual = new HashSet<>();
+    while (rs.next()) {
+      actual.add(rs.getInt(1));
+    }
+    assertEquals(new HashSet<>(Arrays.asList(10, 20, 30)), actual);
+  }
+
+  @Test
   public void testLooseDistinctPrefixForMultiplePkColumns() throws Exception {
     String tableName = createLooseDistinctPrefixTable();
 
@@ -298,10 +316,15 @@ public class DistinctPrefixFilterIT extends ParallelStatsDisabledIT {
   }
 
   private String createLooseDistinctPrefixTable() throws SQLException {
+    return createLooseDistinctPrefixTable("");
+  }
+
+  private String createLooseDistinctPrefixTable(String tableOptions) throws SQLException {
     String tableName = generateUniqueName();
     conn.createStatement().execute("CREATE TABLE " + tableName
       + " (p1 INTEGER NOT NULL, p2 INTEGER NOT NULL, p3 INTEGER NOT NULL,"
-      + " p4 INTEGER NOT NULL, v INTEGER, CONSTRAINT pk PRIMARY KEY (p1, p2, p3, p4))");
+      + " p4 INTEGER NOT NULL, v INTEGER, CONSTRAINT pk PRIMARY KEY (p1, p2, p3, p4))"
+      + tableOptions);
     PreparedStatement upsert =
       conn.prepareStatement("UPSERT INTO " + tableName + " VALUES (?, ?, ?, ?, ?)");
     int[][] rows = { { 1, 1, 10, 100, 1 }, { 1, 1, 10, 101, 2 },
