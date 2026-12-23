@@ -53,6 +53,14 @@ public class HintNode {
      */
     SKIP_SCAN,
     /**
+     * Requests a loose distinct-prefix scan for an eligible DISTINCT query.
+     */
+    LOOSE_DISTINCT_PREFIX,
+    /**
+     * Prevents a loose distinct-prefix scan from being used.
+     */
+    NO_LOOSE_DISTINCT_PREFIX,
+    /**
      * Prevents the usage of child-parent-join optimization.
      */
     NO_CHILD_PARENT_JOIN_OPTIMIZATION,
