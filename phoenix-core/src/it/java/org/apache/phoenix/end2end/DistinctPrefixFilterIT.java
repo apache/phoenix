@@ -36,7 +36,10 @@ import java.util.HashSet;
 import java.util.Properties;
 import java.util.Set;
 import org.apache.phoenix.compile.ExplainPlanAttributes;
+import org.apache.phoenix.filter.DistinctPrefixFilter;
+import org.apache.phoenix.jdbc.PhoenixResultSet;
 import org.apache.phoenix.util.PropertiesUtil;
+import org.apache.phoenix.util.ScanUtil;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -257,6 +260,10 @@ public class DistinctPrefixFilterIT extends ParallelStatsDisabledIT {
     assertEquals("SERVER AGGREGATE INTO DISTINCT ROWS BY [P3]", attributes.getServerAggregate());
 
     ResultSet rs = conn.createStatement().executeQuery(query);
+    DistinctPrefixFilter filter =
+      ScanUtil.findDistinctPrefixFilter(((PhoenixResultSet) rs).getContext().getScan());
+    assertNotNull(filter);
+    assertEquals(3, filter.getPrefixLength());
     Set<Integer> actual = new HashSet<>();
     while (rs.next()) {
       actual.add(rs.getInt(1));
@@ -275,11 +282,89 @@ public class DistinctPrefixFilterIT extends ParallelStatsDisabledIT {
     assertEquals("SERVER AGGREGATE INTO DISTINCT ROWS BY [P3]", attributes.getServerAggregate());
 
     ResultSet rs = conn.createStatement().executeQuery(query);
+    DistinctPrefixFilter filter =
+      ScanUtil.findDistinctPrefixFilter(((PhoenixResultSet) rs).getContext().getScan());
+    assertNotNull(filter);
+    assertEquals(4, filter.getPrefixLength());
     Set<Integer> actual = new HashSet<>();
     while (rs.next()) {
       actual.add(rs.getInt(1));
     }
     assertEquals(new HashSet<>(Arrays.asList(10, 20, 30)), actual);
+  }
+
+  @Test
+  public void testLooseDistinctPrefixWithMixedKeyEncodings() throws Exception {
+    String tableName = generateUniqueName();
+    conn.createStatement().execute("CREATE TABLE " + tableName
+      + " (p1 CHAR(2) NOT NULL, p2 VARCHAR, p3 VARCHAR NOT NULL,"
+      + " p4 VARCHAR NOT NULL, CONSTRAINT pk PRIMARY KEY (p1, p2 DESC, p3 DESC, p4))");
+    PreparedStatement upsert =
+      conn.prepareStatement("UPSERT INTO " + tableName + " VALUES (?, ?, ?, ?)");
+    Object[][] rows = { { "aa", "1", "alpha", "one" }, { "aa", "1", "alpha", "two" },
+      { "aa", "2", "alpha", "three" }, { "aa", null, "alpha", "four" },
+      { "bb", "1", "beta", "one" }, { "bb", "1", "beta", "two" } };
+    for (Object[] row : rows) {
+      upsert.setString(1, (String) row[0]);
+      upsert.setObject(2, row[1]);
+      upsert.setString(3, (String) row[2]);
+      upsert.setString(4, (String) row[3]);
+      upsert.executeUpdate();
+    }
+    conn.commit();
+
+    assertLooseDistinctStrings(tableName, new HashSet<>(Arrays.asList("alpha", "beta")));
+  }
+
+  @Test
+  public void testLooseDistinctPrefixAcrossRegionBoundary() throws Exception {
+    String tableName = generateUniqueName();
+    conn.createStatement().execute("CREATE TABLE " + tableName
+      + " (p1 VARCHAR NOT NULL, p2 VARCHAR NOT NULL, p3 VARCHAR NOT NULL,"
+      + " p4 VARCHAR NOT NULL, CONSTRAINT pk PRIMARY KEY (p1, p2, p3, p4))"
+      + " SPLIT ON (('a', 'x', 'same', 'm'), ('b'))");
+    PreparedStatement upsert =
+      conn.prepareStatement("UPSERT INTO " + tableName + " VALUES (?, ?, ?, ?)");
+    String[][] rows = { { "a", "x", "same", "a" }, { "a", "x", "same", "z" },
+      { "a", "y", "same", "a" }, { "b", "x", "same", "a" },
+      { "c", "x", "other", "a" }, { "c", "x", "other", "z" } };
+    for (String[] row : rows) {
+      for (int i = 0; i < row.length; i++) {
+        upsert.setString(i + 1, row[i]);
+      }
+      upsert.executeUpdate();
+    }
+    conn.commit();
+
+    assertLooseDistinctStrings(tableName, new HashSet<>(Arrays.asList("same", "other")));
+  }
+
+  @Test
+  public void testLooseDistinctPrefixInSubquery() throws Exception {
+    String tableName = createLooseDistinctPrefixTable();
+    String query = "SELECT COUNT(*) FROM (SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM "
+      + tableName + ")";
+    String filter = getExplainAttributes(conn, query).getServerDistinctFilter();
+    assertTrue(filter != null && filter.contains("LOOSE DISTINCT"));
+    ResultSet rs = conn.createStatement().executeQuery(query);
+    assertTrue(rs.next());
+    assertEquals(3, rs.getInt(1));
+    assertFalse(rs.next());
+  }
+
+  @Test
+  public void testLooseDistinctPrefixFallsBackForOrderedLimitAndOffset() throws Exception {
+    String tableName = createLooseDistinctPrefixTable();
+    String query = "SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM " + tableName
+      + " ORDER BY p3 LIMIT 2 OFFSET 1";
+    assertNoLooseDistinctPrefix(query);
+
+    ResultSet rs = conn.createStatement().executeQuery(query);
+    assertTrue(rs.next());
+    assertEquals(20, rs.getInt(1));
+    assertTrue(rs.next());
+    assertEquals(30, rs.getInt(1));
+    assertFalse(rs.next());
   }
 
   @Test
@@ -292,6 +377,28 @@ public class DistinctPrefixFilterIT extends ParallelStatsDisabledIT {
       new HashSet<>(Arrays.asList("10:1", "20:1", "10:2", "30:1")));
     assertLooseDistinctPairs(tableName, "p1, p3",
       new HashSet<>(Arrays.asList("1:10", "1:20", "2:10", "2:30")));
+  }
+
+  @Test
+  public void testLooseDistinctPrefixWithPrefixPredicates() throws Exception {
+    String tableName = createLooseDistinctPrefixTable();
+
+    assertLooseDistinctIntegers(
+      "SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM " + tableName + " WHERE p1 = 1",
+      new HashSet<>(Arrays.asList(10, 20)));
+    assertLooseDistinctIntegers(
+      "SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM " + tableName + " WHERE p2 = 1",
+      new HashSet<>(Arrays.asList(10, 20, 30)));
+    assertLooseDistinctIntegers(
+      "SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM " + tableName + " WHERE p3 >= 20",
+      new HashSet<>(Arrays.asList(20, 30)));
+    assertLooseDistinctIntegers("SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM "
+      + tableName + " WHERE p3 IN (10, 30, 40)", new HashSet<>(Arrays.asList(10, 30)));
+    // p4 is after the loose physical prefix (p1, p2, p3). For p3=10 and p3=30,
+    // the first physical row fails, but a later row in the same prefix qualifies.
+    assertLooseDistinctIntegers(
+      "SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM " + tableName + " WHERE p4 = 101",
+      new HashSet<>(Arrays.asList(10, 30)));
   }
 
   @Test
@@ -310,8 +417,8 @@ public class DistinctPrefixFilterIT extends ParallelStatsDisabledIT {
     assertNoLooseDistinctPrefix(hinted + "p2, p4 FROM " + tableName);
     assertNoLooseDistinctPrefix(hinted + "v FROM " + tableName);
     assertNoLooseDistinctPrefix(hinted + "p3 FROM " + tableName + " WHERE v = 1");
-    assertNoLooseDistinctPrefix(hinted + "p3 FROM " + tableName + " WHERE p4 = 100");
     assertNoLooseDistinctPrefix(hinted + "p3 FROM " + tableName + " LIMIT 1");
+    assertNoLooseDistinctPrefix(hinted + "p3 FROM " + tableName + " LIMIT 2 OFFSET 1");
     assertNoLooseDistinctPrefix(hinted + "p3 FROM " + tableName + " ORDER BY p3");
   }
 
@@ -338,6 +445,31 @@ public class DistinctPrefixFilterIT extends ParallelStatsDisabledIT {
     }
     conn.commit();
     return tableName;
+  }
+
+  private void assertLooseDistinctIntegers(String query, Set<Integer> expected)
+    throws SQLException {
+    String filter = getExplainAttributes(conn, query).getServerDistinctFilter();
+    assertTrue(filter != null && filter.contains("LOOSE DISTINCT"));
+    ResultSet rs = conn.createStatement().executeQuery(query);
+    Set<Integer> actual = new HashSet<>();
+    while (rs.next()) {
+      actual.add(rs.getInt(1));
+    }
+    assertEquals(expected, actual);
+  }
+
+  private void assertLooseDistinctStrings(String tableName, Set<String> expected)
+    throws SQLException {
+    String query = "SELECT /*+ LOOSE_DISTINCT_PREFIX */ DISTINCT p3 FROM " + tableName;
+    String filter = getExplainAttributes(conn, query).getServerDistinctFilter();
+    assertTrue(filter != null && filter.contains("LOOSE DISTINCT"));
+    ResultSet rs = conn.createStatement().executeQuery(query);
+    Set<String> actual = new HashSet<>();
+    while (rs.next()) {
+      actual.add(rs.getString(1));
+    }
+    assertEquals(expected, actual);
   }
 
   private void assertLooseDistinctPairs(String tableName, String columns, Set<String> expected)
