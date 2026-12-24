@@ -393,8 +393,9 @@ public abstract class BaseResultIterators extends ExplainTable implements Result
    * row-key columns. The prefix extends through the selected column with the greatest physical
    * position and must leave at least one trailing row-key field to skip. The logical group remains
    * unordered, and final aggregation removes values repeated across physical prefixes and salt
-   * buckets. Negative hints, predicates, limits, ordering, expressions, and other aggregate shapes
-   * retain the existing plan.
+   * buckets. Row-key predicates are evaluated before the distinct-prefix filter, so it retains the
+   * first qualifying row for each physical prefix. Negative hints, value predicates, limits,
+   * ordering, expressions, and other aggregate shapes retain the existing plan.
    */
   private static Integer getLooseDistinctPrefixLength(QueryPlan plan, boolean keyOnlyFilter) {
     FilterableStatement statement = plan.getStatement();
@@ -404,8 +405,8 @@ public abstract class BaseResultIterators extends ExplainTable implements Result
     if (
       !hint.hasHint(Hint.LOOSE_DISTINCT_PREFIX)
         || hint.hasHint(Hint.NO_LOOSE_DISTINCT_PREFIX) || hint.hasHint(Hint.RANGE_SCAN)
-        || !statement.isDistinct() || statement.getWhere() != null || statement.getLimit() != null
-        || statement.getOffset() != null || !statement.getOrderBy().isEmpty() || !keyOnlyFilter
+        || !statement.isDistinct() || statement.getLimit() != null || statement.getOffset() != null
+        || !statement.getOrderBy().isEmpty() || !keyOnlyFilter
         || table.getType() != PTableType.TABLE || groupBy.isOrderPreserving()
         || groupBy.getExpressions().isEmpty()
         || !plan.getContext().getAggregationManager().isEmpty()
