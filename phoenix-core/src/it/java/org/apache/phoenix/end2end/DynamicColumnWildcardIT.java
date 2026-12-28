@@ -39,6 +39,7 @@ import org.apache.phoenix.schema.PTable.ImmutableStorageScheme;
 import org.apache.phoenix.util.ReadOnlyProps;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
@@ -49,7 +50,7 @@ import org.apache.phoenix.thirdparty.com.google.common.collect.Maps;
  * {@link org.apache.phoenix.query.QueryServices#WILDCARD_QUERY_DYNAMIC_COLS_ATTRIB} config is
  * turned on
  */
-// FIXME this class has no @Category and is never run by maven
+@Category(NeedsOwnMiniClusterTest.class)
 @RunWith(Parameterized.class)
 public class DynamicColumnWildcardIT extends BaseTest {
   private final boolean mutableTable;

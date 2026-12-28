@@ -34,10 +34,12 @@ import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Properties;
+import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.phoenix.schema.PTableImpl;
 import org.apache.phoenix.schema.types.PVarbinary;
 import org.apache.phoenix.util.PropertiesUtil;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -80,6 +82,15 @@ public class VarBinaryEncoded1IT extends ParallelStatsDisabledIT {
     }
     this.tableDDLOptions = optionBuilder.toString();
     this.isBindStatement = isBindStatement;
+  }
+
+  // Each test case creates new tables. Drop them after each case, because hundreds of open
+  // regions in one class exhaust the heap of the test JVM. The test driver keeps the HBase
+  // table when Phoenix drops a table, so drop the HBase tables also.
+  @After
+  public void dropTables() throws Exception {
+    deletePriorMetaData(HConstants.LATEST_TIMESTAMP, getUrl());
+    disableAndDropNonSystemTables();
   }
 
   @Parameterized.Parameters(

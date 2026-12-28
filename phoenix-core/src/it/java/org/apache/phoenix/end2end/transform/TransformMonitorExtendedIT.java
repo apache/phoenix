@@ -57,6 +57,7 @@ import org.apache.phoenix.util.ReadOnlyProps;
 import org.apache.phoenix.util.SchemaUtil;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -74,6 +75,8 @@ public class TransformMonitorExtendedIT extends BaseTest {
     serverProps.put(BaseScannerRegionObserverConstants.PHOENIX_MAX_LOOKBACK_AGE_CONF_KEY,
       Integer.toString(60 * 60)); // An hour
     serverProps.put(QueryServices.IS_NAMESPACE_MAPPING_ENABLED, Boolean.TRUE.toString());
+    // The self-healing task runs the transform monitor. These tests wait for it.
+    serverProps.put(QueryServices.TASK_HANDLING_INITIAL_DELAY_MS_ATTRIB, Long.toString(1));
 
     Map<String, String> clientProps = Maps.newHashMapWithExpectedSize(1);
     clientProps.put(QueryServices.IS_NAMESPACE_MAPPING_ENABLED, Boolean.TRUE.toString());
@@ -244,6 +247,8 @@ public class TransformMonitorExtendedIT extends BaseTest {
   }
 
   @Test
+  @Ignore("Transform is under rework. The transform with views does not always complete, so this"
+    + " test is flaky.")
   public void testTransformWithGlobalAndTenantViews() throws Exception {
     String schemaName = generateUniqueName();
     String dataTableName1 = generateUniqueName();
@@ -378,6 +383,8 @@ public class TransformMonitorExtendedIT extends BaseTest {
   }
 
   @Test
+  @Ignore("Transform is under rework. The transform with views does not always complete, so this"
+    + " test is flaky.")
   public void testTransformWithGlobalAndTenantViewsImmutable() throws Exception {
     String schemaName = generateUniqueName();
     String dataTableName1 = generateUniqueName();

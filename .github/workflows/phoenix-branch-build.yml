@@ -96,6 +96,18 @@ jobs:
       # Jenkins rebuilt HBase with JDK 8 and ran the build with JDK 11. Both JDKs are installed;
       # the last one is the default.
       - name: Set up JDK 8 and 11
+        id: setup-jdk
+        continue-on-error: true
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            8
+            11
+
+      # The JDK download sometimes gets a short response. This step tries the setup again once.
+      - name: Set up JDK 8 and 11 (retry)
+        if: steps.setup-jdk.outcome == 'failure'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with:
           distribution: temurin

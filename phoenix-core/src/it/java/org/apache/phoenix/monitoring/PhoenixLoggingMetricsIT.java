@@ -111,10 +111,12 @@ public class PhoenixLoggingMetricsIT extends BasePhoenixMetricsIT {
 
     // run UPSERT SELECT to verify mutation metrics are logged
     String upsertSelect = "UPSERT INTO " + tableName2 + " SELECT * FROM " + tableName1;
-    loggedConn.createStatement().executeUpdate(upsertSelect);
+    try (TickWaitClock clock = TickWaitClock.inject()) {
+      loggedConn.createStatement().executeUpdate(upsertSelect);
 
-    // Assert that metrics are logged upon commit
-    loggedConn.commit();
+      // Assert that metrics are logged upon commit
+      loggedConn.commit();
+    }
     assertTrue("Mutation write metrics for not found for " + tableName2,
       mutationWriteMetricsMap.get(tableName2).size() > 0);
     assertMutationMetrics(tableName2, NUM_ROWS, true, mutationWriteMetricsMap);

@@ -208,12 +208,19 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
     assertEquals(0, GLOBAL_MUTATION_INDEX_COMMIT_FAILURE_COUNT.getMetric().getValue());
 
     assertTrue(GLOBAL_SCAN_BYTES.getMetric().getValue() > 0);
-    assertTrue(GLOBAL_QUERY_TIME.getMetric().getValue() > 0);
-    assertTrue(GLOBAL_TASK_END_TO_END_TIME.getMetric().getValue() > 0);
-    assertTrue(GLOBAL_TASK_EXECUTION_TIME.getMetric().getValue() > 0);
+    // The query time and the task times have whole-millisecond resolution. A short query can
+    // take less than one millisecond, so the values can be zero. Check only that they are recorded.
+    assertTrue(GLOBAL_QUERY_TIME.getMetric().getNumberOfSamples() > 0);
+    // The pool thread records the task times after it gives the scan result to the client.
+    // Wait until it records them.
+    getUtility().waitFor(10000, 10,
+      () -> GLOBAL_TASK_END_TO_END_TIME.getMetric().getNumberOfSamples() > 0
+        && GLOBAL_TASK_EXECUTION_TIME.getMetric().getNumberOfSamples() > 0);
 
     assertTrue(GLOBAL_HBASE_COUNT_RPC_CALLS.getMetric().getValue() > 0);
-    assertTrue(GLOBAL_HBASE_COUNT_MILLS_BETWEEN_NEXTS.getMetric().getValue() > 0);
+    // HBase adds whole milliseconds between scan calls. A short scan can finish in less
+    // than one millisecond, so the value can be zero. Check only that the scan records it.
+    assertTrue(GLOBAL_HBASE_COUNT_MILLS_BETWEEN_NEXTS.getMetric().getNumberOfSamples() > 0);
     assertTrue(GLOBAL_HBASE_COUNT_BYTES_REGION_SERVER_RESULTS.getMetric().getValue() > 0);
     assertTrue(GLOBAL_HBASE_COUNT_SCANNED_REGIONS.getMetric().getValue() > 0);
 
@@ -229,7 +236,9 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
     assertEquals(10, GLOBAL_MUTATION_BATCH_SIZE.getMetric().getValue());
     assertEquals(10, GLOBAL_MUTATION_SQL_COUNTER.getMetric().getValue());
     assertTrue(GLOBAL_MUTATION_BYTES.getMetric().getValue() > 0);
-    assertTrue(GLOBAL_MUTATION_COMMIT_TIME.getMetric().getValue() > 0);
+    // The commit time has whole-millisecond resolution. A small commit can finish in less
+    // than one millisecond, so the value can be zero. Check only that the commit records it.
+    assertTrue(GLOBAL_MUTATION_COMMIT_TIME.getMetric().getNumberOfSamples() > 0);
     assertEquals(0, GLOBAL_NUM_PARALLEL_SCANS.getMetric().getValue());
     assertEquals(0, GLOBAL_SELECT_SQL_COUNTER.getMetric().getValue());
     assertEquals(0, GLOBAL_REJECTED_TASK_COUNTER.getMetric().getValue());
@@ -264,7 +273,9 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
     assertEquals(0, GLOBAL_QUERY_TIME.getMetric().getValue());
     assertTrue(GLOBAL_SCAN_BYTES.getMetric().getValue() > 0);
     assertTrue(GLOBAL_MUTATION_BYTES.getMetric().getValue() > 0);
-    assertTrue(GLOBAL_MUTATION_COMMIT_TIME.getMetric().getValue() > 0);
+    // The commit time has whole-millisecond resolution. A small commit can finish in less
+    // than one millisecond, so the value can be zero. Check only that the commit records it.
+    assertTrue(GLOBAL_MUTATION_COMMIT_TIME.getMetric().getNumberOfSamples() > 0);
     assertEquals(0, GLOBAL_SELECT_SQL_COUNTER.getMetric().getValue());
     assertEquals(0, GLOBAL_REJECTED_TASK_COUNTER.getMetric().getValue());
     assertEquals(0, GLOBAL_QUERY_TIMEOUT_COUNTER.getMetric().getValue());
@@ -274,7 +285,9 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
     assertEquals(0, GLOBAL_MUTATION_INDEX_COMMIT_FAILURE_COUNT.getMetric().getValue());
 
     assertTrue(GLOBAL_HBASE_COUNT_RPC_CALLS.getMetric().getValue() > 0);
-    assertTrue(GLOBAL_HBASE_COUNT_MILLS_BETWEEN_NEXTS.getMetric().getValue() > 0);
+    // HBase adds whole milliseconds between scan calls. A short scan can finish in less
+    // than one millisecond, so the value can be zero. Check only that the scan records it.
+    assertTrue(GLOBAL_HBASE_COUNT_MILLS_BETWEEN_NEXTS.getMetric().getNumberOfSamples() > 0);
     assertTrue(GLOBAL_HBASE_COUNT_BYTES_REGION_SERVER_RESULTS.getMetric().getValue() > 0);
     assertTrue(GLOBAL_HBASE_COUNT_SCANNED_REGIONS.getMetric().getValue() > 0);
 
@@ -292,12 +305,13 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
   // Configuration for Hadoop-metrics2 comes from hadoop-metrics2.properties file located in
   // test/resources
   private boolean verifyMetricsFromSink() {
-    Map<String, Long> expectedMetrics = new HashMap<>();
-    for (GlobalMetric m : PhoenixRuntime.getGlobalPhoenixClientMetrics()) {
-      expectedMetrics.put(m.getMetricType().name(), m.getValue());
-    }
-
     for (int i = 0; i < MAX_RETRIES; i++) {
+      // A client pool thread can update a global metric after the query returns. Take a new
+      // snapshot on each try so that the check compares the sink with the current values.
+      Map<String, Long> expectedMetrics = new HashMap<>();
+      for (GlobalMetric m : PhoenixRuntime.getGlobalPhoenixClientMetrics()) {
+        expectedMetrics.put(m.getMetricType().name(), m.getValue());
+      }
       LOGGER.info("Verifying Global Metrics from Hadoop Sink, Retry: " + (i + 1));
       if (verifyMetricsFromSinkOnce(expectedMetrics)) {
         LOGGER.info("Values from Hadoop Metrics Sink match actual values");
@@ -554,7 +568,10 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
       queryStmt.setString(4, "D");
       queryStmt.setString(5, "E");
 
-      ResultSet rs = queryStmt.executeQuery();
+      ResultSet rs;
+      try (TickWaitClock clock = TickWaitClock.inject()) {
+        rs = queryStmt.executeQuery();
+      }
       PhoenixResultSet phoenixResultSet = rs.unwrap(PhoenixResultSet.class);
       Map<MetricType, Long> overallReadMetrics = PhoenixRuntime.getOverAllReadRequestMetricInfo(rs);
 
@@ -577,10 +594,15 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
     ddlConn.close();
 
     int numRows = 10;
-    Connection conn = insertRowsInTable(tableName, numRows);
+    Connection conn;
+    try (TickWaitClock clock = TickWaitClock.inject()) {
+      conn = insertRowsInTable(tableName, numRows);
+    }
     PhoenixConnection pConn = conn.unwrap(PhoenixConnection.class);
     Map<String, Map<MetricType, Long>> mutationMetrics =
       PhoenixRuntime.getWriteMetricInfoForMutationsSinceLastReset(pConn);
+    assertEquals("There should have been write metrics only for one table: " + tableName, 1,
+      mutationMetrics.size());
     for (Entry<String, Map<MetricType, Long>> entry : mutationMetrics.entrySet()) {
       String t = entry.getKey();
       assertEquals("Table names didn't match!", tableName, t);
@@ -643,8 +665,10 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
 
     Connection conn = DriverManager.getConnection(getUrl());
     String upsertSelect = "UPSERT INTO " + tableName2 + " SELECT * FROM " + tableName1;
-    conn.createStatement().executeUpdate(upsertSelect);
-    conn.commit();
+    try (TickWaitClock clock = TickWaitClock.inject()) {
+      conn.createStatement().executeUpdate(upsertSelect);
+      conn.commit();
+    }
     PhoenixConnection pConn = conn.unwrap(PhoenixConnection.class);
 
     Map<String, Map<MetricType, Long>> mutationMetrics =
@@ -668,8 +692,10 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
     insertRowsInTable(tableName, numRows);
     try (Connection conn = DriverManager.getConnection(getUrl())) {
       String delete = "DELETE FROM " + tableName;
-      conn.createStatement().execute(delete);
-      conn.commit();
+      try (TickWaitClock clock = TickWaitClock.inject()) {
+        conn.createStatement().execute(delete);
+        conn.commit();
+      }
       Map<String, Map<MetricType, Long>> mutationMetrics =
         PhoenixRuntime.getWriteMetricInfoForMutationsSinceLastReset(conn);
       assertMutationMetrics(tableName, numRows, false, mutationMetrics);
@@ -1079,6 +1105,21 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
   private void assertReadMetricValuesForSelectSql(ArrayList<Long> numRows,
     ArrayList<Long> numExpectedTasks, PhoenixResultSet resultSetBeingTested,
     Set<String> expectedTableNames) throws SQLException {
+    // The pool threads record the task times after they give the scan results to the client.
+    // Wait until each task records its time. The checks below then find any wrong value.
+    getUtility().waitFor(10000, 10, () -> {
+      for (Map<MetricType, Long> m : PhoenixRuntime.getRequestReadMetricInfo(resultSetBeingTested)
+        .values()) {
+        Long numTasks = m.get(TASK_EXECUTED_COUNTER);
+        Long taskTime = m.get(TASK_EXECUTION_TIME);
+        if (
+          numTasks == null || taskTime == null || taskTime < numTasks * TASK_EXECUTION_TIME_DELTA
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
     Map<String, Map<MetricType, Long>> metrics =
       PhoenixRuntime.getRequestReadMetricInfo(resultSetBeingTested);
     int counter = 0;
@@ -1444,15 +1485,20 @@ public class PhoenixMetricsIT extends BasePhoenixMetricsIT {
     PhoenixRuntime.resetMetrics(conn);
     String upsertSelectQuery = "UPSERT INTO " + tableName2 + " " + queryStr;
     conn = DriverManager.getConnection(getUrl());
-    PreparedStatement Sstmt = conn.prepareStatement(upsertSelectQuery);
-    Sstmt.executeUpdate();
-    conn.commit();
+    ResultSet rs;
+    // The prepared statement parses its SQL text when it is created. The plain statement parses
+    // its SQL text when it runs. The clock covers both.
+    try (TickWaitClock clock = TickWaitClock.inject()) {
+      PreparedStatement Sstmt = conn.prepareStatement(upsertSelectQuery);
+      Sstmt.executeUpdate();
+      conn.commit();
+      rs = conn.createStatement().executeQuery(queryStr);
+    }
 
     Map<String, Map<MetricType, Long>> mutationMetrics =
       PhoenixRuntime.getWriteMetricInfoForMutationsSinceLastReset(conn);
     long parsingTime = mutationMetrics.get(tableName2).get(SQL_QUERY_PARSING_TIME_MS);
     assertTrue("parsing time should be greater than zero", parsingTime > 0);
-    ResultSet rs = conn.createStatement().executeQuery(queryStr);
     Map<MetricType, Long> overallReadMetrics = PhoenixRuntime.getOverAllReadRequestMetricInfo(rs);
     assertTrue("Query parsing time should be greater than zero",
       overallReadMetrics.get(SQL_QUERY_PARSING_TIME_MS) > 0);

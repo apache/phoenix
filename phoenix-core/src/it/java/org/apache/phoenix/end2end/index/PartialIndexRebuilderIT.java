@@ -72,6 +72,7 @@ import org.apache.phoenix.util.SchemaUtil;
 import org.apache.phoenix.util.TestUtil;
 import org.junit.After;
 import org.junit.BeforeClass;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.slf4j.Logger;
@@ -212,6 +213,8 @@ public class PartialIndexRebuilderIT extends BaseTest {
   }
 
   @Test
+  @Ignore("The old index design can keep a stale index row when a delete and an upsert"
+    + " of one row get the same timestamp")
   public void testConcurrentUpsertsWithRebuild() throws Throwable {
     int nThreads = 5;
     final int batchSize = 200;

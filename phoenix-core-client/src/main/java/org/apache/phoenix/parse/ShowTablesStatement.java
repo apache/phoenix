@@ -20,6 +20,7 @@ package org.apache.phoenix.parse;
 import java.util.Objects;
 import javax.annotation.Nullable;
 import org.apache.phoenix.compile.ColumnResolver;
+import org.apache.phoenix.util.StringUtil;
 
 import org.apache.phoenix.thirdparty.com.google.common.base.Preconditions;
 
@@ -65,7 +66,7 @@ public class ShowTablesStatement extends ShowStatement {
     }
     if (dbPattern != null) {
       buf.append(" LIKE ");
-      buf.append("'").append(dbPattern).append("'");
+      buf.append("'").append(StringUtil.escapeStringConstant(dbPattern)).append("'");
     }
   }
 

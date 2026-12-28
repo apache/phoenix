@@ -19,10 +19,13 @@ package org.apache.phoenix.end2end;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
@@ -30,11 +33,13 @@ import java.util.Map;
 import java.util.Properties;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.phoenix.coprocessor.MetaDataEndpointImpl;
 import org.apache.phoenix.exception.SQLExceptionCode;
 import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.jdbc.PhoenixDatabaseMetaData;
 import org.apache.phoenix.schema.PColumn;
 import org.apache.phoenix.schema.PTable;
+import org.apache.phoenix.schema.PTableKey;
 import org.apache.phoenix.schema.TableNotFoundException;
 import org.apache.phoenix.util.PhoenixRuntime;
 import org.apache.phoenix.util.PropertiesUtil;
@@ -379,6 +384,55 @@ public class MetaDataEndpointImplIT extends ParallelStatsDisabledIT {
     assertNotNull(childViewTable.getColumnForColumnName("A1").getViewConstant());
     assertNotNull(grandChildViewTable.getColumnForColumnName("A1").getViewConstant());
     assertNotNull(grandChildViewTable.getColumnForColumnName("A2").getViewConstant());
+  }
+
+  @Test
+  public void testCreateTableAfterFailedReadReturnsTableFromMutations() throws Exception {
+    assertCreateTableAfterFailedRead(false);
+  }
+
+  @Test
+  public void testCreateTableAfterFailedReadAndBuildReturnsSuccess() throws Exception {
+    assertCreateTableAfterFailedRead(true);
+  }
+
+  /**
+   * Makes the server read after a create fail, and optionally the build from mutations too. The
+   * create must succeed in both cases. The client keeps the server DDL timestamp only when the
+   * response carries the table.
+   */
+  private void assertCreateTableAfterFailedRead(boolean failBuild) throws Exception {
+    String tableName = generateUniqueName();
+    try (PhoenixConnection conn =
+      DriverManager.getConnection(getUrl()).unwrap(PhoenixConnection.class)) {
+      MetaDataEndpointImpl.setFailReadAfterCreateTableForTesting(tableName, failBuild);
+      try {
+        conn.createStatement()
+          .execute("CREATE TABLE " + tableName + " (K VARCHAR PRIMARY KEY, V VARCHAR)");
+      } finally {
+        MetaDataEndpointImpl.setFailReadAfterCreateTableForTesting(null, false);
+      }
+      PTable cached = conn.getTableRef(new PTableKey(null, tableName)).getTable();
+      // Read the stored value from the catalog. A metadata refresh keeps the cached table
+      // because the table did not change on the server.
+      ResultSet catalog = conn.createStatement()
+        .executeQuery("SELECT LAST_DDL_TIMESTAMP FROM SYSTEM.CATALOG WHERE TENANT_ID IS NULL"
+          + " AND TABLE_SCHEM IS NULL AND TABLE_NAME = '" + tableName + "'"
+          + " AND COLUMN_NAME IS NULL AND COLUMN_FAMILY IS NULL");
+      assertTrue(catalog.next());
+      long stored = catalog.getLong(1);
+      assertTrue(stored > 0);
+      if (failBuild) {
+        assertNull(cached.getLastDDLTimestamp());
+      } else {
+        assertEquals(Long.valueOf(stored), cached.getLastDDLTimestamp());
+      }
+      conn.createStatement().execute("UPSERT INTO " + tableName + " VALUES ('a', 'b')");
+      conn.commit();
+      ResultSet rs = conn.createStatement().executeQuery("SELECT V FROM " + tableName);
+      assertTrue(rs.next());
+      assertEquals("b", rs.getString(1));
+    }
   }
 
   private void assertColumnNamesEqual(PTable table, String... cols) {
