@@ -506,8 +506,8 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     // The current and next states of the data rows corresponding to the pending mutations
     private HashMap<ImmutableBytesPtr, Pair<Put, Put>> dataRowStates;
     // On a replicated batch: the mutations HBase writes, i.e. those still pending (NOT_RUN) once
-    // this observer is done with the batch; the first of them carries the pre-image cells in its
-    // WAL edit. Set by recordWrittenMutations at the end of preBatchMutate.
+    // this observer is done with the batch; the one preImageSlot picks carries the pre-image cells
+    // in its WAL edit. Set by recordWrittenMutations at the end of preBatchMutate.
     private BitSet writtenMutations;
     // For each row, the pending batch this batch was chained behind. Rows read from disk have no
     // entry
@@ -731,6 +731,9 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   // Sync replication is enabled AND this table is replication-eligible: i.e. this table's writes
   // should ride the replication log on this cluster. Set once per coproc load.
   private boolean replicateTable;
+  // The table descriptor's durability, which a mutation of the default durability takes; tells
+  // replication which mutations HBase writes to the WAL. Set once per coproc load.
+  private Durability tableDurability = Durability.USE_DEFAULT;
   private Abortable abortable;
 
   // Don't replicate the mutation for syscat/child link if the tenantid is not
@@ -846,6 +849,7 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       BloomType bloomFilterType = tableDescriptor.getColumnFamilies()[0].getBloomFilterType();
       // when the table descriptor changes, the coproc is reloaded
       this.useBloomFilter = bloomFilterType == BloomType.ROW;
+      this.tableDurability = tableDescriptor.getDurability();
       byte[] tableName = env.getRegionInfo().getTable().getName();
       this.syncReplicationEnabled = env.getConfiguration()
         .getBoolean(SYNCHRONOUS_REPLICATION_ENABLED, DEFAULT_SYNCHRONOUS_REPLICATION_ENABLED);
@@ -1956,15 +1960,40 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   }
 
   /**
-   * Emit one pre-image cell per replicated row into the WAL edit of the first pending mutation, on
-   * top of anything that WAL edit already holds. This is the sole producer of pre-image cells for
-   * both replication paths: the synchronous {@link #replicateMutations} reads them back from that
-   * WAL edit in POST, and the WAL-restore {@link #replicateEditOnWALRestore} reads them from the
-   * persisted WAL edit HBase builds from it — so both ship the same pre-image cells with no
-   * re-derivation. HBase drops the WAL edit of a mutation that is no longer pending, such as one
-   * this observer completed itself, so pre-images never go there; with no pending mutation none are
-   * written. This runs after this observer's last status change, so the pending mutations here are
-   * the ones {@link #recordWrittenMutations} records.
+   * The written mutation whose WAL edit carries the pre-image cells: the first that HBase writes to
+   * the WAL or, if it writes none of them there, the first written one; -1 if none is written.
+   * HBase keeps a mutation whose effective durability is {@code SKIP_WAL} (its own, or the table's
+   * {@code tableDurability} if it has the default) out of the WAL, with the WAL edit set for it
+   * ({@code HRegion#buildWALEdits}), but leaves that WAL edit in the batch, where the synchronous
+   * {@link #replicateMutations} still reads it.
+   */
+  @VisibleForTesting
+  static int preImageSlot(MiniBatchOperationInProgress<Mutation> miniBatchOp, BitSet written,
+    Durability tableDurability) {
+    for (int i = written.nextSetBit(0); i >= 0; i = written.nextSetBit(i + 1)) {
+      Durability durability = miniBatchOp.getOperation(i).getDurability();
+      if (durability == Durability.USE_DEFAULT) {
+        durability = tableDurability;
+      }
+      if (durability != Durability.SKIP_WAL) {
+        return i;
+      }
+    }
+    return written.nextSetBit(0);
+  }
+
+  /**
+   * Emit one pre-image cell per replicated row into the WAL edit of the pending mutation
+   * {@link #preImageSlot} picks, on top of anything that WAL edit already holds. This is the sole
+   * producer of pre-image cells for both replication paths: the synchronous
+   * {@link #replicateMutations} reads them back from that WAL edit in POST, and the WAL-restore
+   * {@link #replicateEditOnWALRestore} reads them from the persisted WAL edit HBase builds from it
+   * — so both ship the same pre-image cells with no re-derivation. HBase drops the WAL edit of a
+   * mutation that is no longer pending, such as one this observer completed itself, so pre-images
+   * never go there; with no pending mutation none are written. Nor does it put the WAL edit of a
+   * {@code SKIP_WAL} mutation in the WAL, so the pre-images go to a pending mutation HBase writes
+   * to the WAL when there is one. This runs after this observer's last status change, so the
+   * pending mutations here are the ones {@link #recordWrittenMutations} records.
    * <p>
    * We walk the pending mutations (not {@code dataRowStates} directly) and skip
    * {@code ignoreReplicationFilter} mutations, so a row filtered out of replication (e.g. syscat
@@ -1989,7 +2018,8 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     if (first < 0 || context.dataRowStates == null || context.dataRowStates.isEmpty()) {
       return;
     }
-    WALEdit walEdit = miniBatchOp.getWalEdit(first);
+    int slot = preImageSlot(miniBatchOp, pending, tableDurability);
+    WALEdit walEdit = miniBatchOp.getWalEdit(slot);
     if (walEdit == null) {
       walEdit = new WALEdit();
     }
@@ -2010,7 +2040,7 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       walEdit.add(buildPreImageCell(rowKeyPtr.copyBytes(), rowState.getFirst()));
     }
     if (!walEdit.isEmpty()) {
-      miniBatchOp.setWalEdit(first, walEdit);
+      miniBatchOp.setWalEdit(slot, walEdit);
     }
   }
 
@@ -3957,17 +3987,16 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     // finalized timestamps and merged every coprocessor-added cell (local index, on-dup, TTL) into
     // the data mutation's family map (checkAndMergeCPMutations). Local-index (L#) cells are merged
     // under their own L# family, so a single family-key check drops the whole list without touching
-    // each cell. The pre-image cells live in the WAL edit of the first written mutation, written by
-    // capturePreImageCells; they are filtered through isReplicableCell so a foreign coprocessor's
-    // contribution to that WAL edit cannot leak onto the wire.
+    // each cell. The pre-image cells live in the WAL edit of the written mutation preImageSlot
+    // picks, written by capturePreImageCells; they are filtered through isReplicableCell so a
+    // foreign coprocessor's contribution to that WAL edit cannot leak onto the wire.
     // Only the mutations recordWrittenMutations recorded are shipped: HBase wrote no other, e.g.
     // none it rejected or this observer completed itself (an ON DUPLICATE KEY no-op, a Delete of a
     // missing row), and their statuses no longer tell, as HBase has since marked the written ones
     // SUCCESS.
     BitSet written = context.writtenMutations;
-    int preImageSlot = written.nextSetBit(0);
     List<Cell> flattened = new ArrayList<>();
-    for (int i = preImageSlot; i >= 0; i = written.nextSetBit(i + 1)) {
+    for (int i = written.nextSetBit(0); i >= 0; i = written.nextSetBit(i + 1)) {
       Mutation m = miniBatchOp.getOperation(i);
       if (ignoreReplicationFilter.test(m)) {
         continue;
@@ -3981,7 +4010,8 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
         }
       }
     }
-    WALEdit preImageEdit = preImageSlot < 0 ? null : miniBatchOp.getWalEdit(preImageSlot);
+    int slot = preImageSlot(miniBatchOp, written, tableDurability);
+    WALEdit preImageEdit = slot < 0 ? null : miniBatchOp.getWalEdit(slot);
     if (preImageEdit != null) {
       preImageEdit.getCells().stream().filter(IndexRegionObserver::isReplicableCell)
         .forEach(flattened::add);

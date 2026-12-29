@@ -33,6 +33,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -43,6 +44,7 @@ import org.apache.hadoop.hbase.HConstants.OperationStatusCode;
 import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.PrivateCellUtil;
 import org.apache.hadoop.hbase.client.Delete;
+import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Result;
@@ -67,7 +69,12 @@ import org.mockito.ArgumentCaptor;
  * applyPendingDeleteMutations), and ones HBase rejected. HBase writes a mutation's cells, and the
  * WAL edit a coprocessor set for it, only while the mutation is still pending (NOT_RUN). So the
  * pre-images must be in the WAL edit of a pending mutation and only for rows a pending mutation
- * writes, and the synchronous ship must carry what the WAL holds.
+ * writes, and the synchronous ship must carry what HBase writes.
+ * <p>
+ * HBase writes a pending SKIP_WAL mutation but leaves it and its WAL edit out of the WAL, keeping
+ * that WAL edit in the batch. So the pre-images must be in the WAL edit of a pending mutation HBase
+ * writes to the WAL or, when there is none, of the first pending mutation, for the synchronous ship
+ * ({@link IndexRegionObserver#preImageSlot}).
  * <p>
  * Statuses are set as HBase sets them: NOT_RUN for pending mutations and SUCCESS for skipped ones
  * during preBatchMutate, which ends by recording the pending ones
@@ -95,6 +102,11 @@ public class IndexRegionObserverSkippedMutationTest {
   /** An upsert of the row. */
   private static Put upsert(byte[] row) {
     return new Put(row).addColumn(CF, Q, TS, Bytes.toBytes("new"));
+  }
+
+  /** An upsert of the row that HBase writes but not to the WAL. */
+  private static Put upsertSkippingWal(byte[] row) {
+    return upsert(row).setDurability(Durability.SKIP_WAL);
   }
 
   /** The row as the data table holds it before the batch. */
@@ -173,11 +185,17 @@ public class IndexRegionObserverSkippedMutationTest {
     return batch.getOperationStatus(i).getOperationStatusCode() == OperationStatusCode.NOT_RUN;
   }
 
-  /** The coprocessor WAL edit cells HBase writes: those of pending mutations only. */
+  /**
+   * The coprocessor WAL edit cells HBase writes to the WAL: those of pending mutations that are not
+   * SKIP_WAL (the table has the default durability).
+   */
   private static List<Cell> walEditCellsWritten(MiniBatchOperationInProgress<Mutation> batch) {
     List<Cell> cells = new ArrayList<>();
     for (int i = 0; i < batch.size(); i++) {
-      if (isPending(batch, i) && batch.getWalEdit(i) != null) {
+      if (
+        isPending(batch, i) && batch.getOperation(i).getDurability() != Durability.SKIP_WAL
+          && batch.getWalEdit(i) != null
+      ) {
         cells.addAll(batch.getWalEdit(i).getCells());
       }
     }
@@ -319,6 +337,46 @@ public class IndexRegionObserverSkippedMutationTest {
     assertEquals("WAL edit cells", Collections.emptyList(), describe(walEditCellsAll(batch)));
   }
 
+  /** The first mutation is SKIP_WAL: the pre-images must be written to the WAL. */
+  @Test
+  public void testPreImageWrittenWhenFirstMutationSkipsWal() throws Exception {
+    MiniBatchOperationInProgress<Mutation> batch =
+      batchOf(new Mutation[] { upsertSkippingWal(R0), upsert(R1) },
+        new OperationStatus[] { OperationStatus.NOT_RUN, OperationStatus.NOT_RUN });
+    rowState(R0, existingRow(R0), upsert(R0));
+    rowState(R1, existingRow(R1), upsert(R1));
+
+    iro.capturePreImageCells(batch, contextFor(batch));
+
+    assertOnePreImage("in the WAL edits HBase writes", walEditCellsWritten(batch), R1,
+      existingRow(R1));
+    assertOnePreImage("in all WAL edits", walEditCellsAll(batch), R0, existingRow(R0));
+    assertOnePreImage("in all WAL edits", walEditCellsAll(batch), R1, existingRow(R1));
+  }
+
+  /**
+   * Every pending mutation is SKIP_WAL: the pre-images must be in the WAL edit of the first pending
+   * one, which HBase keeps in the batch for the synchronous ship.
+   */
+  @Test
+  public void testPreImagesOnFirstPendingMutationWhenAllSkipWal() throws Exception {
+    MiniBatchOperationInProgress<Mutation> batch =
+      batchOf(new Mutation[] { delete(R0), upsertSkippingWal(R1), upsertSkippingWal(R2) },
+        new OperationStatus[] { missingRowDeleteStatus(), OperationStatus.NOT_RUN,
+          OperationStatus.NOT_RUN });
+    rowState(R0, null, null);
+    rowState(R1, existingRow(R1), upsert(R1));
+    rowState(R2, null, upsert(R2));
+
+    iro.capturePreImageCells(batch, contextFor(batch));
+
+    List<Cell> preImages = Arrays.asList(IndexRegionObserver.buildPreImageCell(R1, existingRow(R1)),
+      IndexRegionObserver.buildPreImageCell(R2, null));
+    assertEquals(describe(preImages), describe(walEditCellsAll(batch)));
+    assertNull(batch.getWalEdit(0));
+    assertNull(batch.getWalEdit(2));
+  }
+
   // ---- replicateMutations ----
 
   /**
@@ -436,5 +494,54 @@ public class IndexRegionObserverSkippedMutationTest {
     iro.replicateMutations(env, logGroup, batch, context);
 
     verifyNoInteractions(logGroup);
+  }
+
+  /**
+   * The first mutation is SKIP_WAL: the ship carries the data cells of both mutations in batch
+   * order followed by one pre-image per row, and takes its commit id from a written cell.
+   */
+  @Test
+  public void testShipCarriesPreImagesWhenFirstMutationSkipsWal() throws Exception {
+    Put upsert0 = upsertSkippingWal(R0);
+    Put upsert1 = upsert(R1);
+    MiniBatchOperationInProgress<Mutation> batch = batchOf(new Mutation[] { upsert0, upsert1 },
+      new OperationStatus[] { OperationStatus.NOT_RUN, OperationStatus.NOT_RUN });
+    rowState(R0, existingRow(R0), upsert(R0));
+    rowState(R1, null, upsert(R1));
+    BatchMutateContext context = contextFor(batch);
+
+    iro.capturePreImageCells(batch, context);
+    IndexRegionObserver.recordWrittenMutations(batch, context);
+    writeBatch(batch);
+    iro.replicateMutations(env, logGroup, batch, context);
+
+    List<Cell> expected = new ArrayList<>();
+    expected.addAll(dataCells(upsert0));
+    expected.addAll(dataCells(upsert1));
+    expected.add(IndexRegionObserver.buildPreImageCell(R0, existingRow(R0)));
+    expected.add(IndexRegionObserver.buildPreImageCell(R1, null));
+    Pair<List<Cell>, Long> shipped = shipped();
+    assertEquals(describe(expected), describe(shipped.getFirst()));
+    assertEquals("commit id", SEQ_ID, (long) shipped.getSecond());
+  }
+
+  // ---- preImageSlot ----
+
+  /**
+   * On a SKIP_WAL table a mutation of the default durability skips the WAL too: the slot is the
+   * first written mutation whose own durability writes the WAL.
+   */
+  @Test
+  public void testPreImageSlotOnSkipWalTable() {
+    MiniBatchOperationInProgress<Mutation> batch =
+      batchOf(new Mutation[] { upsert(R0), upsert(R1).setDurability(Durability.SYNC_WAL) },
+        new OperationStatus[] { OperationStatus.NOT_RUN, OperationStatus.NOT_RUN });
+    BitSet written = new BitSet();
+    written.set(0, 2);
+
+    assertEquals("on a SKIP_WAL table", 1,
+      IndexRegionObserver.preImageSlot(batch, written, Durability.SKIP_WAL));
+    assertEquals("on a table of the default durability", 0,
+      IndexRegionObserver.preImageSlot(batch, written, Durability.USE_DEFAULT));
   }
 }
