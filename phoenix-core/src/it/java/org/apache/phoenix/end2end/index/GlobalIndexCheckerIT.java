@@ -1907,12 +1907,14 @@ public class GlobalIndexCheckerIT extends BaseTest {
   }
 
   /**
-   * Index rows of immutable tables are built on the client by default, which writes no DeleteColumn
-   * markers for null included columns. Verifies, with and without -fi, one row written once with
-   * val2 and val3 never set and one rewritten several times with val3 never set. With compactIndex,
-   * only the index is major compacted so it keeps fewer versions than the data table. With
-   * staleIncludedColumn, the latest index versions also get a val3 cell, which must be reported
-   * invalid.
+   * Index rows of immutable tables built on the client have no DeleteColumn markers for null
+   * included columns; rows built on the server have one per null included column. Verifies, with
+   * and without -fi, one row written once with val2 and val3 never set and one rewritten several
+   * times with val3 never set. With compactIndex, only the index is major compacted so it keeps
+   * fewer versions than the data table. With staleIncludedColumn, the latest index versions also
+   * get a val3 cell, which must be reported invalid for client-built rows. On server-built rows the
+   * DeleteColumn marker at the same timestamp masks that cell, so the rows stay valid. Runs with
+   * client-built and with server-built index rows.
    */
   private void verifyNullIncludedColumnOnImmutableTable(boolean compactIndex,
     boolean staleIncludedColumn) throws Exception {
@@ -1920,7 +1922,21 @@ public class GlobalIndexCheckerIT extends BaseTest {
       // Run once; the raw-cell helpers assume unencoded qualifiers.
       return;
     }
-    try (Connection conn = DriverManager.getConnection(getUrl())) {
+    for (boolean serverSideImmutableIndexes : new boolean[] { false, true }) {
+      verifyNullIncludedColumnOnImmutableTable(compactIndex, staleIncludedColumn,
+        serverSideImmutableIndexes);
+    }
+  }
+
+  private void verifyNullIncludedColumnOnImmutableTable(boolean compactIndex,
+    boolean staleIncludedColumn, boolean serverSideImmutableIndexes) throws Exception {
+    // The flag is read on the client, so a separate principal gets query services with this value
+    Properties props = PropertiesUtil.deepCopy(TEST_PROPERTIES);
+    props.setProperty(QueryServices.SERVER_SIDE_IMMUTABLE_INDEXES_ENABLED_ATTRIB,
+      Boolean.toString(serverSideImmutableIndexes));
+    String url =
+      getLocalClusterUrl(getUtility(), "serverSideImmutableIndexes" + serverSideImmutableIndexes);
+    try (Connection conn = DriverManager.getConnection(url, props)) {
       String dataTableName = generateUniqueName();
       String indexName = generateUniqueName();
       createImmutableTableWithIndex(conn, dataTableName, indexName);
@@ -1938,13 +1954,16 @@ public class GlobalIndexCheckerIT extends BaseTest {
         conn.commit();
       }
       TableName indexTable = TableName.valueOf(indexName);
-      assertEquals(0, countDeleteMarkers(indexTable));
+      // Server-built: row a has 2 null included columns, each of the 4 versions of row b has 1
+      assertEquals(serverSideImmutableIndexes ? 6 : 0, countDeleteMarkers(indexTable));
       if (compactIndex) {
         getUtility().getAdmin().flush(indexTable);
         TestUtil.majorCompact(getUtility(), indexTable);
+        assertEquals(0, countDeleteMarkers(indexTable));
         assertEquals(2, countEmptyColumnVersions(indexTable));
         assertEquals(5, countEmptyColumnVersions(TableName.valueOf(dataTableName)));
       }
+      boolean expectInvalid = staleIncludedColumn && !serverSideImmutableIndexes;
       if (staleIncludedColumn) {
         addCellToLatestVersions(indexTable, Bytes.toBytes("0:VAL3"));
       }
@@ -1956,9 +1975,9 @@ public class GlobalIndexCheckerIT extends BaseTest {
             IndexTool.IndexVerifyType.ONLY);
         CounterGroup mrJobCounters = IndexToolIT.getMRJobCounters(it);
         IndexToolIT.dumpMRJobCounters(mrJobCounters);
-        assertEquals(staleIncludedColumn ? 0 : 2,
+        assertEquals(expectInvalid ? 0 : 2,
           mrJobCounters.findCounter(BEFORE_REBUILD_VALID_INDEX_ROW_COUNT.name()).getValue());
-        assertEquals(staleIncludedColumn ? 2 : 0, getInvalidIndexRowCount(mrJobCounters));
+        assertEquals(expectInvalid ? 2 : 0, getInvalidIndexRowCount(mrJobCounters));
         assertEquals(0,
           mrJobCounters.findCounter(BEFORE_REBUILD_MISSING_INDEX_ROW_COUNT.name()).getValue());
       }
