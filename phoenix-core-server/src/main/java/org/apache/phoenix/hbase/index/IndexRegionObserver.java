@@ -215,9 +215,6 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   private static final OperationStatus NOWRITE = new OperationStatus(SUCCESS);
   public static final String PHOENIX_APPEND_METADATA_TO_WAL = "phoenix.append.metadata.to.wal";
   public static final boolean DEFAULT_PHOENIX_APPEND_METADATA_TO_WAL = false;
-  // Mutation attribute to ignore the mutation for replication
-  public static final String IGNORE_REPLICATION_ATTRIB = "_IGNORE_REPLICATION";
-  private static final byte[] IGNORE_REPLICATION_ATTRIB_VAL = new byte[] { 0 };
   public static final String PHOENIX_INDEX_CDC_CONSUMER_ENABLED =
     "phoenix.index.cdc.consumer.enabled";
   public static final boolean DEFAULT_PHOENIX_INDEX_CDC_CONSUMER_ENABLED = true;
@@ -508,12 +505,10 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     private Set<ImmutableBytesPtr> rowsToLock = new TreeSet<>();
     // The current and next states of the data rows corresponding to the pending mutations
     private HashMap<ImmutableBytesPtr, Pair<Put, Put>> dataRowStates;
-    // On a replicated batch that captures pre-images: the mutations still pending (NOT_RUN) after
-    // this observer's last status change, i.e. the ones HBase writes, and the first of them (-1 if
-    // none), whose WAL edit carries the pre-image cells. Set by recordPendingMutations; null when
-    // not recorded.
-    private BitSet pendingMutations;
-    private int firstPendingMutation = -1;
+    // On a replicated batch: the mutations HBase writes, i.e. those still pending (NOT_RUN) once
+    // this observer is done with the batch; the first of them carries the pre-image cells in its
+    // WAL edit. Set by recordWrittenMutations at the end of preBatchMutate.
+    private BitSet writtenMutations;
     // For each row, the pending batch this batch was chained behind. Rows read from disk have no
     // entry
     private HashMap<ImmutableBytesPtr, BatchMutateContext> lastConcurrentBatchContext = null;
@@ -738,10 +733,6 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   private boolean replicateTable;
   private Abortable abortable;
 
-  // Don't replicate the mutation if this attribute is set
-  private static final Predicate<Mutation> IGNORE_REPLICATION =
-    mutation -> mutation.getAttribute(IGNORE_REPLICATION_ATTRIB) != null;
-
   // Don't replicate the mutation for syscat/child link if the tenantid is not
   // leading in the row key
   private static final Predicate<Mutation> NOT_TENANT_ID_ROW_KEY_PREFIX =
@@ -765,11 +756,11 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
    * If the replication filter evaluates to true, the mutation is ignored from replication
    */
   private static Predicate<Mutation> getSynchronousReplicationFilter(byte[] tableName) {
-    Predicate<Mutation> filter = IGNORE_REPLICATION;
+    Predicate<Mutation> filter = mutation -> false;
     if (SchemaUtil.isMetaTable(tableName)) {
-      filter = IGNORE_REPLICATION.or(NOT_TENANT_ID_ROW_KEY_PREFIX);
+      filter = NOT_TENANT_ID_ROW_KEY_PREFIX;
     } else if (SchemaUtil.isChildLinkTable(tableName)) {
-      filter = IGNORE_REPLICATION.or(NOT_TENANT_ID_ROW_KEY_PREFIX.and(NOT_CHILD_LINK_TENANT_VIEW));
+      filter = NOT_TENANT_ID_ROW_KEY_PREFIX.and(NOT_CHILD_LINK_TENANT_VIEW);
     }
     return filter;
   }
@@ -1075,6 +1066,10 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       ReplicationLogGroup logGroup =
         getReplicationLogGroup(c.getEnvironment(), haGroupStoreManager, origin, haGroupName);
       preBatchMutateWithExceptions(c, miniBatchOp, logGroup, origin);
+      BatchMutateContext context = getBatchMutateContext(c);
+      if (isReplicatedBatch(context)) {
+        recordWrittenMutations(miniBatchOp, context);
+      }
       return;
     } catch (Throwable t) {
       rethrowIndexingException(t);
@@ -1337,11 +1332,6 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
           // upserts, where 0 represents the row is not updated
           Result result = Result.create(cells);
           miniBatchOp.setOperationStatus(i, new OperationStatus(SUCCESS, result));
-          // since this mutation is ignored by setting it's status to success in the coproc
-          // it shouldn't be synchronously replicated
-          if (this.replicateTable) {
-            m.setAttribute(IGNORE_REPLICATION_ATTRIB, IGNORE_REPLICATION_ATTRIB_VAL);
-          }
         }
       } else if (context.returnResult) {
         Map<ColumnReference, Pair<Cell, Boolean>> currColumnCellExprMap = new HashMap<>();
@@ -1938,37 +1928,43 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     return context.logGroup.isReplicated();
   }
 
-  /**
-   * Record which mutations of the mini-batch are still pending ({@code NOT_RUN}), and the first of
-   * them. HBase writes only the pending mutations, each with the WAL edit set for it, so these are
-   * the mutations a replication path can ship. Called from {@link #capturePreImageCells}, after
-   * this observer's last status change ({@link #addOnDupMutationsToBatch} and
-   * {@link #applyPendingDeleteMutations} complete an ON DUPLICATE KEY no-op or a Delete of a
-   * missing row by marking it SUCCESS) and before any pre-image is written. Recorded rather than
-   * read later, because by the time {@link #replicateMutations} runs HBase has marked the mutations
-   * it wrote SUCCESS too.
-   */
-  private static void recordPendingMutations(MiniBatchOperationInProgress<Mutation> miniBatchOp,
-    BatchMutateContext context) {
-    BitSet pending = new BitSet(miniBatchOp.size());
+  /** The mutations of the mini-batch still pending ({@code NOT_RUN}). */
+  private static BitSet notRunMutations(MiniBatchOperationInProgress<Mutation> miniBatchOp) {
+    BitSet notRun = new BitSet(miniBatchOp.size());
     for (int i = 0; i < miniBatchOp.size(); i++) {
       if (miniBatchOp.getOperationStatus(i).getOperationStatusCode() == NOT_RUN) {
-        pending.set(i);
+        notRun.set(i);
       }
     }
-    context.pendingMutations = pending;
-    context.firstPendingMutation = pending.nextSetBit(0);
+    return notRun;
   }
 
   /**
-   * Emit one pre-image cell per replicated row into the WAL edit of the first pending mutation (see
-   * {@link #recordPendingMutations}), on top of anything that WAL edit already holds. This is the
-   * sole producer of pre-image cells for both replication paths: the synchronous
-   * {@link #replicateMutations} reads them back from that WAL edit in POST, and the WAL-restore
-   * {@link #replicateEditOnWALRestore} reads them from the persisted WAL edit HBase builds from it
-   * — so both ship the same pre-image cells with no re-derivation. HBase drops the WAL edit of a
-   * mutation that is no longer pending, such as one this observer completed itself, so pre-images
-   * never go there; with no pending mutation none are written.
+   * Record the mutations of the mini-batch HBase writes, for {@link #replicateMutations}. Called
+   * when {@link #preBatchMutate} is done with a replicated batch: HBase writes exactly the
+   * mutations still pending ({@code NOT_RUN}) then, each with the WAL edit set for it. That leaves
+   * out the mutations HBase rejected before preBatchMutate and those this observer completed itself
+   * by marking them SUCCESS: an ON DUPLICATE KEY no-op ({@link #addOnDupMutationsToBatch}) and a
+   * Delete of a missing row ({@link #applyPendingDeleteMutations}). Recorded rather than read in
+   * {@link #replicateMutations}, because by then HBase has marked the mutations it wrote SUCCESS
+   * too.
+   */
+  @VisibleForTesting
+  static void recordWrittenMutations(MiniBatchOperationInProgress<Mutation> miniBatchOp,
+    BatchMutateContext context) {
+    context.writtenMutations = notRunMutations(miniBatchOp);
+  }
+
+  /**
+   * Emit one pre-image cell per replicated row into the WAL edit of the first pending mutation, on
+   * top of anything that WAL edit already holds. This is the sole producer of pre-image cells for
+   * both replication paths: the synchronous {@link #replicateMutations} reads them back from that
+   * WAL edit in POST, and the WAL-restore {@link #replicateEditOnWALRestore} reads them from the
+   * persisted WAL edit HBase builds from it — so both ship the same pre-image cells with no
+   * re-derivation. HBase drops the WAL edit of a mutation that is no longer pending, such as one
+   * this observer completed itself, so pre-images never go there; with no pending mutation none are
+   * written. This runs after this observer's last status change, so the pending mutations here are
+   * the ones {@link #recordWrittenMutations} records.
    * <p>
    * We walk the pending mutations (not {@code dataRowStates} directly) and skip
    * {@code ignoreReplicationFilter} mutations, so a row filtered out of replication (e.g. syscat
@@ -1988,8 +1984,8 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   @VisibleForTesting
   void capturePreImageCells(MiniBatchOperationInProgress<Mutation> miniBatchOp,
     BatchMutateContext context) throws IOException {
-    recordPendingMutations(miniBatchOp, context);
-    int first = context.firstPendingMutation;
+    BitSet pending = notRunMutations(miniBatchOp);
+    int first = pending.nextSetBit(0);
     if (first < 0 || context.dataRowStates == null || context.dataRowStates.isEmpty()) {
       return;
     }
@@ -1998,7 +1994,7 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       walEdit = new WALEdit();
     }
     Set<ImmutableBytesPtr> emitted = new HashSet<>();
-    for (int i = first; i >= 0; i = context.pendingMutations.nextSetBit(i + 1)) {
+    for (int i = first; i >= 0; i = pending.nextSetBit(i + 1)) {
       Mutation m = miniBatchOp.getOperation(i);
       if (ignoreReplicationFilter.test(m)) {
         continue;
@@ -3961,22 +3957,17 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
     // finalized timestamps and merged every coprocessor-added cell (local index, on-dup, TTL) into
     // the data mutation's family map (checkAndMergeCPMutations). Local-index (L#) cells are merged
     // under their own L# family, so a single family-key check drops the whole list without touching
-    // each cell. The pre-image cells live in the WAL edit of the first pending mutation, written by
+    // each cell. The pre-image cells live in the WAL edit of the first written mutation, written by
     // capturePreImageCells; they are filtered through isReplicableCell so a foreign coprocessor's
     // contribution to that WAL edit cannot leak onto the wire.
-    // Only the mutations capturePreImageCells recorded as pending are shipped: HBase wrote no
-    // other, e.g. none this observer completed itself (an ON DUPLICATE KEY no-op, a Delete of a
+    // Only the mutations recordWrittenMutations recorded are shipped: HBase wrote no other, e.g.
+    // none it rejected or this observer completed itself (an ON DUPLICATE KEY no-op, a Delete of a
     // missing row), and their statuses no longer tell, as HBase has since marked the written ones
-    // SUCCESS. A batch that recorded nothing captured no pre-images; there every mutation is a
-    // candidate, as the only one this observer completes on such a batch, an ON DUPLICATE KEY
-    // no-op, is dropped by ignoreReplicationFilter.
-    BitSet pending = context.pendingMutations;
-    int preImageSlot = pending == null ? 0 : context.firstPendingMutation;
+    // SUCCESS.
+    BitSet written = context.writtenMutations;
+    int preImageSlot = written.nextSetBit(0);
     List<Cell> flattened = new ArrayList<>();
-    for (int i = 0; i < miniBatchOp.size(); i++) {
-      if (pending != null && !pending.get(i)) {
-        continue;
-      }
+    for (int i = preImageSlot; i >= 0; i = written.nextSetBit(i + 1)) {
       Mutation m = miniBatchOp.getOperation(i);
       if (ignoreReplicationFilter.test(m)) {
         continue;
@@ -3999,8 +3990,8 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
       return;
     }
     // All cells in a miniBatch share one WAL sequence id; capture it from the first contributing
-    // data cell (data cells precede any appended pre-image cell and, when the pending mutations
-    // were recorded, come only from mutations HBase wrote) as the per-record commit id.
+    // data cell (data cells come only from mutations HBase wrote and precede any appended pre-image
+    // cell) as the per-record commit id.
     long commitId = flattened.get(0).getSequenceId();
     Map<String, byte[]> replicationAttributes = buildReplicationAttributes(context);
     try {

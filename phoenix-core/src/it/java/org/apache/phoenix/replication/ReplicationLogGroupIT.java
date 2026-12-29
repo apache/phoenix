@@ -1310,11 +1310,11 @@ public class ReplicationLogGroupIT extends ReplicationLogGroupBaseIT {
       // The region server sorts a batch by row, so the mutation on (id1, 0) comes first
       conn.createStatement().execute("delete from " + tableName + " where id1 = 1 and id2 = 0");
       upsertRowsAfterFirst(conn, tableName, 1);
-      commitAndAssertFirstMutationSkipped(conn, "Delete", 1, false);
+      commitAndAssertFirstMutationSkipped(conn, "Delete", 1);
       conn.createStatement()
         .execute("upsert into " + tableName + " values (2, 0, 'x', 'x') on duplicate key ignore");
       upsertRowsAfterFirst(conn, tableName, 2);
-      commitAndAssertFirstMutationSkipped(conn, "Put", 2, true);
+      commitAndAssertFirstMutationSkipped(conn, "Put", 2);
     } finally {
       IndexRegionObserver.setIgnoreSyncReplicationForTesting(false);
     }
@@ -1359,7 +1359,7 @@ public class ReplicationLogGroupIT extends ReplicationLogGroupBaseIT {
       // The region server sorts a batch by row, so the Delete on (1, 0) comes first
       conn.createStatement().execute("delete from " + tableName + " where id1 = 1 and id2 = 0");
       upsertRowsAfterFirst(conn, tableName, 1);
-      commitAndAssertFirstMutationSkipped(conn, "Delete", 1, false);
+      commitAndAssertFirstMutationSkipped(conn, "Delete", 1);
     }
     Map<String, Integer> expected = Maps.newHashMap();
     // One Put per upserted row; HBase did not write the Delete, so it is not shipped
@@ -1387,14 +1387,13 @@ public class ReplicationLogGroupIT extends ReplicationLogGroupBaseIT {
    * asserts they reached the region as one batch whose first mutation, the one on (id1, 0),
    * IndexRegionObserver completed itself and whose other three HBase wrote.
    */
-  private static void commitAndAssertFirstMutationSkipped(Connection conn, String type, int id1,
-    boolean ignoreReplication) throws SQLException {
+  private static void commitAndAssertFirstMutationSkipped(Connection conn, String type, int id1)
+    throws SQLException {
     RecordFirstMutationObserver.firstMutations.clear();
     conn.commit();
     byte[] row = Bytes.add(PInteger.INSTANCE.toBytes(id1), PInteger.INSTANCE.toBytes(0));
     assertEquals(
-      Collections.singletonList(
-        RecordFirstMutationObserver.describe(type, row, "SUCCESS", ignoreReplication, 3, 4)),
+      Collections.singletonList(RecordFirstMutationObserver.describe(type, row, "SUCCESS", 3, 4)),
       new ArrayList<>(RecordFirstMutationObserver.firstMutations));
   }
 
@@ -1464,10 +1463,9 @@ public class ReplicationLogGroupIT extends ReplicationLogGroupBaseIT {
   public static class RecordFirstMutationObserver implements RegionCoprocessor, RegionObserver {
     static final List<String> firstMutations = new CopyOnWriteArrayList<>();
 
-    static String describe(String type, byte[] row, String status, boolean ignoreReplication,
-      int written, int size) {
-      return String.format("%s %s %s ignoreReplication=%s, %d of %d mutations written", type,
-        Bytes.toStringBinary(row), status, ignoreReplication, written, size);
+    static String describe(String type, byte[] row, String status, int written, int size) {
+      return String.format("%s %s %s, %d of %d mutations written", type, Bytes.toStringBinary(row),
+        status, written, size);
     }
 
     @Override
@@ -1489,8 +1487,7 @@ public class ReplicationLogGroupIT extends ReplicationLogGroupBaseIT {
       }
       Mutation first = miniBatchOp.getOperation(0);
       firstMutations.add(describe(first.getClass().getSimpleName(), first.getRow(),
-        miniBatchOp.getOperationStatus(0).getOperationStatusCode().name(),
-        first.getAttribute(IndexRegionObserver.IGNORE_REPLICATION_ATTRIB) != null, written,
+        miniBatchOp.getOperationStatus(0).getOperationStatusCode().name(), written,
         miniBatchOp.size()));
     }
   }

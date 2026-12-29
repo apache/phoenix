@@ -61,17 +61,18 @@ import org.mockito.ArgumentCaptor;
 /**
  * Unit tests for the active-side pre-image capture
  * ({@link IndexRegionObserver#capturePreImageCells}) and the synchronous ship
- * ({@link IndexRegionObserver#replicateMutations}) of a replicated batch in which
- * IndexRegionObserver has already completed some mutations itself: an ON DUPLICATE KEY no-op
- * (status SUCCESS with a result, plus the IGNORE_REPLICATION attribute) or a Delete of a missing
- * row (status SUCCESS, set by applyPendingDeleteMutations). HBase writes a mutation's cells, and
- * the WAL edit a coprocessor set for it, only while the mutation is still pending (NOT_RUN). So the
+ * ({@link IndexRegionObserver#replicateMutations}) of a replicated batch in which some mutations
+ * are not written: ones IndexRegionObserver has already completed itself, an ON DUPLICATE KEY no-op
+ * (status SUCCESS with a result) or a Delete of a missing row (status SUCCESS, set by
+ * applyPendingDeleteMutations), and ones HBase rejected. HBase writes a mutation's cells, and the
+ * WAL edit a coprocessor set for it, only while the mutation is still pending (NOT_RUN). So the
  * pre-images must be in the WAL edit of a pending mutation and only for rows a pending mutation
  * writes, and the synchronous ship must carry what the WAL holds.
  * <p>
  * Statuses are set as HBase sets them: NOT_RUN for pending mutations and SUCCESS for skipped ones
- * during preBatchMutate; once the batch is written every status reads SUCCESS, as it does in
- * postBatchMutateIndispensably where the ship runs.
+ * during preBatchMutate, which ends by recording the pending ones
+ * ({@link IndexRegionObserver#recordWrittenMutations}); once the batch is written those read
+ * SUCCESS too, as they do in postBatchMutateIndispensably where the ship runs.
  */
 public class IndexRegionObserverSkippedMutationTest {
 
@@ -106,11 +107,12 @@ public class IndexRegionObserverSkippedMutationTest {
     return new Delete(row).addFamily(CF, TS);
   }
 
-  /** An ON DUPLICATE KEY upsert that IndexRegionObserver turned into a no-op. */
+  /**
+   * An ON DUPLICATE KEY upsert that IndexRegionObserver turned into a no-op; only its status, see
+   * {@link #onDupNoOpStatus}, tells it from an upsert.
+   */
   private static Put onDupNoOp(byte[] row) {
-    Put put = upsert(row);
-    put.setAttribute(IndexRegionObserver.IGNORE_REPLICATION_ATTRIB, new byte[] { 0 });
-    return put;
+    return upsert(row);
   }
 
   /** The status addOnDupMutationsToBatch sets on an ON DUPLICATE KEY no-op. */
@@ -124,6 +126,11 @@ public class IndexRegionObserverSkippedMutationTest {
   /** The status applyPendingDeleteMutations sets on a Delete of a missing row. */
   private static OperationStatus missingRowDeleteStatus() {
     return new OperationStatus(OperationStatusCode.SUCCESS);
+  }
+
+  /** The status HBase sets, before preBatchMutate, on a mutation of a family the table lacks. */
+  private static OperationStatus rejectedStatus() {
+    return new OperationStatus(OperationStatusCode.BAD_FAMILY, "column family does not exist");
   }
 
   /** A batch with the given mutations and statuses and no WAL edits yet. */
@@ -333,6 +340,7 @@ public class IndexRegionObserverSkippedMutationTest {
     BatchMutateContext context = contextFor(batch);
 
     iro.capturePreImageCells(batch, context);
+    IndexRegionObserver.recordWrittenMutations(batch, context);
     writeBatch(batch);
     iro.replicateMutations(env, logGroup, batch, context);
 
@@ -347,6 +355,28 @@ public class IndexRegionObserverSkippedMutationTest {
     assertOnePreImage("shipped", cells, R1, existingRow(R1));
     assertOnePreImage("shipped", cells, R3, null);
     assertFalse("first shipped cell is a data cell: " + describe(cells), isPreImage(cells.get(0)));
+    assertEquals("commit id", SEQ_ID, (long) shipped.getSecond());
+  }
+
+  /**
+   * A batch that captures no pre-images, as on a table without an index, with a mutation HBase
+   * rejected and an ON DUPLICATE KEY no-op: the ship carries only the written mutation and takes
+   * its commit id from it.
+   */
+  @Test
+  public void testShipCarriesOnlyWrittenMutationsWithoutPreImages() throws Exception {
+    Put upsert2 = upsert(R2);
+    MiniBatchOperationInProgress<Mutation> batch =
+      batchOf(new Mutation[] { upsert(R0), onDupNoOp(R1), upsert2 },
+        new OperationStatus[] { rejectedStatus(), onDupNoOpStatus(R1), OperationStatus.NOT_RUN });
+    BatchMutateContext context = contextFor(batch);
+
+    IndexRegionObserver.recordWrittenMutations(batch, context);
+    writeBatch(batch);
+    iro.replicateMutations(env, logGroup, batch, context);
+
+    Pair<List<Cell>, Long> shipped = shipped();
+    assertEquals(describe(dataCells(upsert2)), describe(shipped.getFirst()));
     assertEquals("commit id", SEQ_ID, (long) shipped.getSecond());
   }
 
@@ -368,6 +398,7 @@ public class IndexRegionObserverSkippedMutationTest {
     BatchMutateContext context = contextFor(batch);
 
     iro.capturePreImageCells(batch, context);
+    IndexRegionObserver.recordWrittenMutations(batch, context);
 
     List<Cell> preImages = Arrays.asList(IndexRegionObserver.buildPreImageCell(R0, existingRow(R0)),
       IndexRegionObserver.buildPreImageCell(R1, null),
@@ -400,6 +431,7 @@ public class IndexRegionObserverSkippedMutationTest {
     BatchMutateContext context = contextFor(batch);
 
     iro.capturePreImageCells(batch, context);
+    IndexRegionObserver.recordWrittenMutations(batch, context);
     writeBatch(batch);
     iro.replicateMutations(env, logGroup, batch, context);
 
