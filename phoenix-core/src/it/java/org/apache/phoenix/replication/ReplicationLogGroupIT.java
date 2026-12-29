@@ -72,7 +72,9 @@ import org.apache.hadoop.hbase.ServerName;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.Mutation;
+import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.ResultScanner;
 import org.apache.hadoop.hbase.client.RetriesExhaustedWithDetailsException;
@@ -89,6 +91,7 @@ import org.apache.hadoop.hbase.regionserver.MiniBatchOperationInProgress;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.hbase.util.JVMClusterUtil;
 import org.apache.hadoop.hbase.util.Threads;
+import org.apache.hadoop.hbase.wal.WALEdit;
 import org.apache.hadoop.hdfs.DistributedFileSystem;
 import org.apache.hadoop.test.GenericTestUtils;
 import org.apache.phoenix.end2end.NeedsOwnMiniClusterTest;
@@ -1331,6 +1334,76 @@ public class ReplicationLogGroupIT extends ReplicationLogGroupBaseIT {
   }
 
   /**
+   * Like {@link #testWALRestore}, but the first mutation of the batch skips the WAL, so HBase
+   * writes neither it nor the WAL edit set for it to the WAL. The upserts after it must reach the
+   * WAL with their pre-images, so the WAL-restore re-ship carries what the standby needs to update
+   * the index. The killed region server takes the first mutation with it, and the active keeps only
+   * its index row: see {@link #assertIndexEqualAcrossClustersExceptLostRow}.
+   */
+  @Test
+  public void testWALRestoreWhenFirstMutationSkipsWal() throws Exception {
+    HBaseTestingUtility util = CLUSTERS.getHBaseCluster1();
+    MiniHBaseCluster cluster = util.getHBaseCluster();
+    final String tableName = "T_" + generateUniqueName();
+    final String indexName = "I_" + generateUniqueName();
+    TableName table = TableName.valueOf(tableName);
+    final String createTableDdl =
+      String.format("create table if not exists %s (id1 integer not null, "
+        + "id2 integer not null, val1 varchar, val2 varchar "
+        + "constraint pk primary key (id1, id2))", tableName);
+    final String createIndexDdl = String
+      .format("create index if not exists %s on %s (val1) include (val2)", indexName, tableName);
+    try (FailoverPhoenixConnection conn = (FailoverPhoenixConnection) DriverManager
+      .getConnection(CLUSTERS.getJdbcHAUrl(), clientProps)) {
+      conn.createStatement().execute(createTableDdl);
+      conn.createStatement().execute(createIndexDdl);
+      // Existing rows, so the upserts after the first mutation ship non-empty pre-images
+      for (int id2 = 1; id2 <= 3; id2++) {
+        conn.createStatement()
+          .execute("upsert into " + tableName + " values (1, " + id2 + ", 'e', 'e')");
+      }
+      conn.commit();
+    }
+    try (Admin admin = util.getConnection().getAdmin()) {
+      admin.modifyTable(TableDescriptorBuilder.newBuilder(admin.getDescriptor(table))
+        .setCoprocessor(RecordFirstMutationObserver.class.getName())
+        .setCoprocessor(SkipWalObserver.class.getName()).build());
+    }
+    JVMClusterUtil.RegionServerThread rs2 = cluster.startRegionServer();
+    ServerName sn2 = rs2.getRegionServer().getServerName();
+    moveRegionToServer(table, sn2);
+    byte[] skipWalRow = Bytes.add(PInteger.INSTANCE.toBytes(1), PInteger.INSTANCE.toBytes(0));
+    try (FailoverPhoenixConnection conn = (FailoverPhoenixConnection) DriverManager
+      .getConnection(CLUSTERS.getJdbcHAUrl(), clientProps)) {
+      // we want to simulate RS crash after updating memstore and WAL
+      IndexRegionObserver.setIgnoreSyncReplicationForTesting(true);
+      SkipWalObserver.skipWalRow = skipWalRow;
+      // The region server sorts a batch by row, so the upsert of (1, 0) comes first
+      conn.createStatement().execute("upsert into " + tableName + " values (1, 0, 'z', 'z')");
+      upsertRowsAfterFirst(conn, tableName, 1);
+      RecordFirstMutationObserver.firstMutations.clear();
+      conn.commit();
+      // One batch of four, all written by HBase, the first to the memstore only
+      assertEquals(
+        Collections
+          .singletonList(RecordFirstMutationObserver.describe("Put", skipWalRow, "NOT_RUN", 4, 4)),
+        new ArrayList<>(RecordFirstMutationObserver.firstMutations));
+    } finally {
+      IndexRegionObserver.setIgnoreSyncReplicationForTesting(false);
+      SkipWalObserver.skipWalRow = null;
+    }
+    cluster.killRegionServer(sn2);
+    // As in testWALRestore: a kill skips the region close, so close the killed RS's groups here
+    ReplicationLogGroup.closeAll(sn2);
+    Threads.sleep(20000); // just to be sure that the kill has fully started.
+    // Regions will be re-opened and the WAL will be replayed
+    util.waitUntilAllRegionsAssigned(table);
+    replayAndVerifyAcrossClusters(Arrays.asList(createTableDdl, createIndexDdl), tableName);
+    assertIndexEqualAcrossClustersExceptLostRow(indexName,
+      Bytes.add(Bytes.toBytes("z"), QueryConstants.SEPARATOR_BYTE_ARRAY, skipWalRow));
+  }
+
+  /**
    * A point DELETE of a missing row committed with upserts: IndexRegionObserver completes the
    * Delete itself, so HBase does not write it, and the synchronous ship carries only the upserts.
    */
@@ -1442,6 +1515,38 @@ public class ReplicationLogGroupIT extends ReplicationLogGroupBaseIT {
     }
   }
 
+  /**
+   * Asserts an index matches across clusters cell for cell, all versions, except one index row only
+   * cluster 1 has. The active wrote that index row on another region server for a data row HBase
+   * did not write to the WAL, so the killed region server took the data row and the standby never
+   * had it.
+   */
+  private static void assertIndexEqualAcrossClustersExceptLostRow(String indexName,
+    byte[] lostIndexRow) throws Exception {
+    TableName tn = TableName.valueOf(indexName);
+    try (
+      org.apache.hadoop.hbase.client.Connection hconn1 = ConnectionFactory.createConnection(conf1);
+      org.apache.hadoop.hbase.client.Connection hconn2 = ConnectionFactory.createConnection(conf2);
+      Table table1 = hconn1.getTable(tn); Table table2 = hconn2.getTable(tn);
+      ResultScanner scanner1 = table1.getScanner(new Scan().readAllVersions());
+      ResultScanner scanner2 = table2.getScanner(new Scan().readAllVersions())) {
+      List<Result> rows1 = new ArrayList<>();
+      scanner1.forEach(rows1::add);
+      List<Result> rows2 = new ArrayList<>();
+      scanner2.forEach(rows2::add);
+      assertTrue("Index " + indexName + " has no row " + Bytes.toStringBinary(lostIndexRow),
+        rows1.removeIf(r -> Bytes.equals(r.getRow(), lostIndexRow)));
+      assertEquals("Index " + indexName + " row count", rows1.size(), rows2.size());
+      for (int row = 0; row < rows1.size(); row++) {
+        try {
+          Result.compareResults(rows1.get(row), rows2.get(row), true);
+        } catch (Exception e) {
+          fail(String.format("Index %s row %d mismatch: %s", indexName, row, e.getMessage()));
+        }
+      }
+    }
+  }
+
   /** The latest value of each column of a row, keyed family:qualifier. */
   private static Map<String, String> latestValues(Result result) {
     Map<String, String> values = new TreeMap<>();
@@ -1489,6 +1594,26 @@ public class ReplicationLogGroupIT extends ReplicationLogGroupBaseIT {
       firstMutations.add(describe(first.getClass().getSimpleName(), first.getRow(),
         miniBatchOp.getOperationStatus(0).getOperationStatusCode().name(), written,
         miniBatchOp.size()));
+    }
+  }
+
+  /**
+   * Makes the Put of one row skip the WAL. HBase runs prePut for each mutation of a batch before
+   * preBatchMutate, so IndexRegionObserver sees the batch with that Put's durability already set.
+   */
+  public static class SkipWalObserver implements RegionCoprocessor, RegionObserver {
+    static volatile byte[] skipWalRow;
+
+    @Override
+    public Optional<RegionObserver> getRegionObserver() {
+      return Optional.of(this);
+    }
+
+    @Override
+    public void prePut(ObserverContext<RegionCoprocessorEnvironment> c, Put put, WALEdit edit) {
+      if (Bytes.equals(skipWalRow, put.getRow())) {
+        put.setDurability(Durability.SKIP_WAL);
+      }
     }
   }
 
