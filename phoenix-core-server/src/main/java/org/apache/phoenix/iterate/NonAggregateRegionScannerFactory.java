@@ -406,8 +406,9 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
     ) {
       iterator.setRowCountToOffset();
     } else if (restarted && iterator.getRemainingOffset() > 0) {
-      // Rewind to re-count offset rows from the original start, but only while some remain: with
-      // none left, a restart at start + 0x00 can follow the sent start row, so it would be resent.
+      // A restart mid-skip loses the count of rows already skipped for OFFSET, so re-scan from the
+      // original start to count them again. Not at offset 0, where the start row may already have
+      // been sent and would repeat.
       scan.setAttribute(QueryServices.PHOENIX_PAGING_NEW_SCAN_START_ROWKEY, prevScanStartRowKey);
       scan.setAttribute(QueryServices.PHOENIX_PAGING_NEW_SCAN_START_ROWKEY_INCLUDE,
         Bytes.toBytes(true));
