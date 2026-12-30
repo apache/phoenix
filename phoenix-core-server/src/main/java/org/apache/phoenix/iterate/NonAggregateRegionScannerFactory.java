@@ -412,7 +412,7 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
       scan.setAttribute(QueryServices.PHOENIX_PAGING_NEW_SCAN_START_ROWKEY_INCLUDE,
         Bytes.toBytes(true));
     }
-    final byte[] dummyKey = dummyRowKey(initStartRowKey, restarted);
+    final byte[] dummyKey = dummyRowKey(scan, initStartRowKey, restarted);
     try {
       Tuple tuple = iterator.next();
       if (tuple == null && !isLastScan) {
@@ -548,13 +548,13 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
   }
 
   /**
-   * A restarted forward scan starts at our dummy key plus a 0x00 pad; stripping the pad keeps every
-   * later restart on the same key, as in OrderedResultIterator.
+   * A sync-client restart is inclusive at our key plus a 0x00 pad; an async restart is exclusive at
+   * the key itself. Strip the pad only in the first case, keeping restarts on the same key.
    */
   @VisibleForTesting
-  static byte[] dummyRowKey(byte[] startRowKey, boolean stripPad) {
+  static byte[] dummyRowKey(Scan scan, byte[] startRowKey, boolean restarted) {
     int last = startRowKey.length - 1;
-    if (stripPad && last > 0 && startRowKey[last] == 0) {
+    if (restarted && scan.includeStartRow() && last > 0 && startRowKey[last] == 0) {
       return Bytes.copy(startRowKey, 0, last);
     }
     return startRowKey;
