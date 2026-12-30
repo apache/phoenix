@@ -1933,14 +1933,14 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   }
 
   /** The mutations of the mini-batch still pending ({@code NOT_RUN}). */
-  private static BitSet notRunMutations(MiniBatchOperationInProgress<Mutation> miniBatchOp) {
-    BitSet notRun = new BitSet(miniBatchOp.size());
+  private static BitSet pendingMutations(MiniBatchOperationInProgress<Mutation> miniBatchOp) {
+    BitSet pending = new BitSet(miniBatchOp.size());
     for (int i = 0; i < miniBatchOp.size(); i++) {
       if (miniBatchOp.getOperationStatus(i).getOperationStatusCode() == NOT_RUN) {
-        notRun.set(i);
+        pending.set(i);
       }
     }
-    return notRun;
+    return pending;
   }
 
   /**
@@ -1956,7 +1956,7 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   @VisibleForTesting
   static void recordWrittenMutations(MiniBatchOperationInProgress<Mutation> miniBatchOp,
     BatchMutateContext context) {
-    context.writtenMutations = notRunMutations(miniBatchOp);
+    context.writtenMutations = pendingMutations(miniBatchOp);
   }
 
   /**
@@ -2013,7 +2013,7 @@ public class IndexRegionObserver implements RegionCoprocessor, RegionObserver {
   @VisibleForTesting
   void capturePreImageCells(MiniBatchOperationInProgress<Mutation> miniBatchOp,
     BatchMutateContext context) throws IOException {
-    BitSet pending = notRunMutations(miniBatchOp);
+    BitSet pending = pendingMutations(miniBatchOp);
     int first = pending.nextSetBit(0);
     if (first < 0 || context.dataRowStates == null || context.dataRowStates.isEmpty()) {
       return;
