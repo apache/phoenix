@@ -765,6 +765,8 @@ public class ServerPagingWithRegionMovesIT extends ParallelStatsDisabledIT {
       while (rs.next()) {
         rows.append(rs.getString(1));
       }
+      rs.close();
+      assertServerPagingMetric(tablename, rs, true);
       assertEquals(0, DUMMY_MOVES_LEFT.get());
       return rows.toString();
     }
