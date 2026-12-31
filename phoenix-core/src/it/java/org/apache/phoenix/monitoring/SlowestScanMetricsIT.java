@@ -702,6 +702,10 @@ public class SlowestScanMetricsIT extends BaseTest {
       stmt.execute("CREATE UNCOVERED INDEX " + indexName + " ON " + tableName + " (v1)");
       conn.commit();
       TestUtil.flush(getUtility(), TableName.valueOf(indexName));
+      // On HBase 2.6.7+ (HBASE-27691) the index build leaves data table blocks cached.
+      // Clear the cache so the query reads both tables from disk.
+      getUtility().getAdmin().clearBlockCache(TableName.valueOf(tableName));
+      getUtility().getAdmin().clearBlockCache(TableName.valueOf(indexName));
     }
     Properties props = new Properties();
     props.setProperty(QueryServices.SLOWEST_SCAN_METRICS_COUNT, String.valueOf(topN));
