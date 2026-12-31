@@ -231,6 +231,13 @@
       <scope>test</scope>
     </dependency>
 
+    <!-- Keep ahead of the HBase test jars: hbase-common's tests jar ships a trimmed org.junit.Assert -->
+    <dependency>
+      <groupId>junit</groupId>
+      <artifactId>junit</artifactId>
+      <scope>test</scope>
+    </dependency>
+
     <!-- HBase test dependencies -->
     <dependency>
       <groupId>org.apache.hbase</groupId>
@@ -359,11 +366,6 @@
     <dependency>
       <groupId>org.hdrhistogram</groupId>
       <artifactId>HdrHistogram</artifactId>
-      <scope>test</scope>
-    </dependency>
-    <dependency>
-      <groupId>junit</groupId>
-      <artifactId>junit</artifactId>
       <scope>test</scope>
     </dependency>
     <dependency>

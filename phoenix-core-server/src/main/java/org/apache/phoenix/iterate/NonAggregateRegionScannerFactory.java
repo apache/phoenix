@@ -383,6 +383,11 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
         : region.getRegionInfo().getStartKey());
     byte[] prevScanStartRowKey =
       scan.getAttribute(BaseScannerRegionObserverConstants.SCAN_ACTUAL_START_ROW);
+    // Forward scans only, which restart just past our last dummy key. A reverse scan opens with an
+    // exclusive start and an actual start row taken before its bounds were swapped.
+    final boolean restarted = !scan.isReversed() && prevScanStartRowKey != null
+      && initStartRowKey.length > 0 && !ScanUtil.isLocalIndex(scan)
+      && (Bytes.compareTo(prevScanStartRowKey, initStartRowKey) != 0 || !scan.includeStartRow());
     // If the region has moved after server has returned dummy or valid row to client,
     // prevScanStartRowKey would be different from actual scan start rowkey.
     // If the region moves after dummy was returned, we do not need to set row count to
@@ -400,7 +405,15 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
           initStartRowKey) != 0
     ) {
       iterator.setRowCountToOffset();
+    } else if (restarted && iterator.getRemainingOffset() > 0) {
+      // A restart mid-skip loses the count of rows already skipped for OFFSET, so re-scan from the
+      // original start to count them again. Not at offset 0, where the start row may already have
+      // been sent and would repeat.
+      scan.setAttribute(QueryServices.PHOENIX_PAGING_NEW_SCAN_START_ROWKEY, prevScanStartRowKey);
+      scan.setAttribute(QueryServices.PHOENIX_PAGING_NEW_SCAN_START_ROWKEY_INCLUDE,
+        Bytes.toBytes(true));
     }
+    final byte[] dummyKey = dummyRowKey(scan, initStartRowKey, restarted);
     try {
       Tuple tuple = iterator.next();
       if (tuple == null && !isLastScan) {
@@ -503,7 +516,7 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
               }
               results.add(kv);
             } else {
-              updateDummyWithPrevRowKey(results, initStartRowKey, previousResultRowKey);
+              updateDummyWithPrevRowKey(results, dummyKey, previousResultRowKey);
             }
           }
           tuple = nextTuple;
@@ -533,6 +546,19 @@ public class NonAggregateRegionScannerFactory extends RegionScannerFactory {
         }
       }
     };
+  }
+
+  /**
+   * A sync-client restart is inclusive at our key plus a 0x00 pad; an async restart is exclusive at
+   * the key itself. Strip the pad only in the first case, keeping restarts on the same key.
+   */
+  @VisibleForTesting
+  static byte[] dummyRowKey(Scan scan, byte[] startRowKey, boolean restarted) {
+    int last = startRowKey.length - 1;
+    if (restarted && scan.includeStartRow() && last > 0 && startRowKey[last] == 0) {
+      return Bytes.copy(startRowKey, 0, last);
+    }
+    return startRowKey;
   }
 
   /**
