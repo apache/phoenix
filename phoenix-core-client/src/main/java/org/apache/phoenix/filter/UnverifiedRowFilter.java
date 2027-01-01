@@ -107,6 +107,11 @@ public class UnverifiedRowFilter extends DelegateFilter {
     return ret;
   }
 
+  // Leaving the row before its empty column would skip read repair.
+  public Cell getSkipHint(Cell skipped) throws IOException {
+    return verified ? super.getSkipHint(skipped) : null;
+  }
+
   @Override
   public void filterRowCells(List<Cell> kvs) throws IOException {
     if (verified) {

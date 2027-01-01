@@ -21,6 +21,8 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.KeyValue;
+import org.apache.hadoop.hbase.PrivateCellUtil;
 import org.apache.hadoop.hbase.exceptions.DeserializationException;
 import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.hadoop.hbase.util.Bytes;
@@ -30,6 +32,8 @@ import org.apache.phoenix.expression.Expression;
 import org.apache.phoenix.schema.tuple.BaseTuple;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import org.apache.phoenix.thirdparty.com.google.common.annotations.VisibleForTesting;
 
 /**
  * Filter for use when expressions only reference row key columns
@@ -41,6 +45,7 @@ public class RowKeyComparisonFilter extends BooleanExpressionFilter {
   private boolean keepRow = false;
   private final RowKeyTuple inputTuple = new RowKeyTuple();
   private byte[] essentialCF;
+  private transient boolean useRowHints = FilterHints.SUPPORTED;
 
   public RowKeyComparisonFilter() {
   }
@@ -50,6 +55,11 @@ public class RowKeyComparisonFilter extends BooleanExpressionFilter {
     this.essentialCF = essentialCF;
   }
 
+  @VisibleForTesting
+  void setUseRowHints(boolean useRowHints) {
+    this.useRowHints = useRowHints;
+  }
+
   @Override
   public void reset() {
     this.keepRow = false;
@@ -57,31 +67,61 @@ public class RowKeyComparisonFilter extends BooleanExpressionFilter {
     super.reset();
   }
 
-  /**
-   * Evaluate in filterKeyValue instead of filterRowKey, because HBASE-6562 causes filterRowKey to
-   * be called with deleted or partial row keys.
-   */
   // No @Override for HBase 3 compatibility
   public ReturnCode filterKeyValue(Cell v) {
     return filterCell(v);
   }
 
   /**
-   * Evaluate in filterKeyValue instead of filterRowKey, because HBASE-6562 causes filterRowKey to
-   * be called with deleted or partial row keys.
+   * Evaluates the row key in {@code filterRowKey} when row hints are on, else here (HBASE-6562). An
+   * error thrown there is deferred here, since HBase may still hide that row.
    */
   @Override
   public ReturnCode filterCell(Cell v) {
     if (evaluate) {
-      inputTuple.setKey(v.getRowArray(), v.getRowOffset(), v.getRowLength());
-      this.keepRow = Boolean.TRUE.equals(evaluate(inputTuple));
-      if (LOGGER.isTraceEnabled()) {
-        LOGGER.trace(
-          "RowKeyComparisonFilter: " + (this.keepRow ? "KEEP" : "FILTER") + " row " + inputTuple);
-      }
-      evaluate = false;
+      evaluateRow(v);
     }
     return keepRow ? ReturnCode.INCLUDE_AND_NEXT_COL : ReturnCode.NEXT_ROW;
+  }
+
+  @Override
+  public boolean filterRowKey(Cell cell) throws IOException {
+    if (!useRowHints || isReversed()) {
+      return false; // gate off or reversed: filterCell decides
+    }
+    if (!evaluate) {
+      return !keepRow;
+    }
+    if (isPlaceholder(cell)) {
+      return false; // seek target, not a real row start: filterCell decides
+    }
+    try {
+      evaluateRow(cell);
+    } catch (RuntimeException e) {
+      return false; // row may be hidden: filterCell re-evaluates, and throws if it survives
+    }
+    return !keepRow;
+  }
+
+  // No @Override: the hook does not exist on older HBase.
+  public Cell getHintForRejectedRow(Cell firstRowCell) throws IOException {
+    return PrivateCellUtil.createFirstOnNextRow(firstRowCell);
+  }
+
+  private void evaluateRow(Cell cell) {
+    inputTuple.setKey(cell.getRowArray(), cell.getRowOffset(), cell.getRowLength());
+    this.keepRow = Boolean.TRUE.equals(evaluate(inputTuple));
+    if (LOGGER.isTraceEnabled()) {
+      LOGGER.trace(
+        "RowKeyComparisonFilter: " + (this.keepRow ? "KEEP" : "FILTER") + " row " + inputTuple);
+    }
+    evaluate = false;
+  }
+
+  // Cell.getType() throws for these, so test the type byte.
+  private static boolean isPlaceholder(Cell cell) {
+    byte type = cell.getTypeByte();
+    return type == KeyValue.Type.Minimum.getCode() || type == KeyValue.Type.Maximum.getCode();
   }
 
   public static final class RowKeyTuple extends BaseTuple {
