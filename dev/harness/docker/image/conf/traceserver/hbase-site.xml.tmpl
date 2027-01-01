@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Licensed to the Apache Software Foundation (ASF) under one or more
+contributor license agreements.  See the NOTICE file distributed with
+this work for additional information regarding copyright ownership.
+The ASF licenses this file to You under the Apache License, Version 2.0
+(the "License"); you may not use this file except in compliance with
+the License.  You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<!--
+  Trace server configuration fragment. The entry point applies it as the
+  first overlay of the traceserver role, so its properties merge into the
+  hbase-site.xml of the role by name. It is not a base template.
+
+  The harness owns the listener posture, the store URL and the identity of
+  the trace server.
+  Each of these properties is final, so no later resource can change it, and
+  the name check of the entry point refuses them in a plug-in overlay.
+  Ingest and the UI serve plain HTTP with no authentication, as the other
+  services of the harness do. The UI binds every interface only when the
+  deployment publishes it on the host. The store URL is the external store of
+  the operator, or else the cluster under test.
+
+  The tuning properties are not final, so a plug-in overlay can change them.
+  The span queue uses the server defaults, which scale with the heap. The
+  rate properties hold the budget of all senders together, because every
+  sender shares one identity.
+-->
+<configuration>
+  <property>
+    <name>phoenix.traceserver.ingest.authentication</name>
+    <value>none</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.ingest.bind.address</name>
+    <value>0.0.0.0</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.http.bind.address</name>
+    <value>${PX_RENDER_TRACE_UI_BIND}</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.http.authentication</name>
+    <value>none</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.http.ssl.enabled</name>
+    <value>false</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.security.allow-insecure</name>
+    <value>true</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.security.require-secure-listeners</name>
+    <value>false</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.retention.days</name>
+    <value>1</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.server.id</name>
+    <value>traceserver-0:${PX_PORT_TRACESERVER_INGEST}</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.server.service.names</name>
+    <value>hbase-regionserver,hbase-master</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.jdbc.url</name>
+    <value>${PX_RENDER_TRACE_JDBC_URL}</value>
+    <final>true</final>
+  </property>
+  <property>
+    <name>phoenix.traceserver.ingest.max.attribute.value.bytes</name>
+    <value>65536</value>
+  </property>
+  <property>
+    <name>phoenix.traceserver.ingest.max.request.bytes</name>
+    <value>16777216</value>
+  </property>
+  <property>
+    <name>phoenix.traceserver.ingest.max.decompressed.bytes</name>
+    <value>33554432</value>
+  </property>
+  <property>
+    <name>phoenix.traceserver.ingest.rate.spans.per.second</name>
+    <value>50000</value>
+  </property>
+  <property>
+    <name>phoenix.traceserver.ingest.rate.burst.spans</name>
+    <value>200000</value>
+  </property>
+</configuration>

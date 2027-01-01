@@ -26,7 +26,6 @@ import java.sql.Array;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.Date;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -41,6 +40,7 @@ import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import org.apache.hadoop.hbase.coprocessor.RegionCoprocessorEnvironment;
+import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.phoenix.coprocessor.TaskRegionObserver;
 import org.apache.phoenix.mapreduce.index.automation.PhoenixMRJobSubmitter;
 import org.apache.phoenix.pherf.PherfConstants;
@@ -53,6 +53,7 @@ import org.apache.phoenix.pherf.configuration.Scenario;
 import org.apache.phoenix.pherf.result.DataLoadTimeSummary;
 import org.apache.phoenix.pherf.rules.DataValue;
 import org.apache.phoenix.pherf.rules.RulesApplier;
+import org.apache.phoenix.pherf.spi.Extensions;
 import org.apache.phoenix.query.QueryServicesOptions;
 import org.apache.phoenix.util.EnvironmentEdgeManager;
 import org.slf4j.Logger;
@@ -136,7 +137,7 @@ public class PhoenixUtil {
         LOGGER.debug("\nSetting tenantId to " + tenantId);
       }
       String url = "jdbc:phoenix:thin:url=" + queryServerUrl + ";serialization=PROTOBUF";
-      return DriverManager.getConnection(url, props);
+      return Extensions.connectionProvider().getConnection(url, props);
     } else {
       if (null == zookeeper) {
         throw new IllegalArgumentException("Zookeeper must be set before initializing connection!");
@@ -156,7 +157,7 @@ public class PhoenixUtil {
       }
 
       String url = "jdbc:phoenix:" + zookeeper + (testEnabled ? ";test=true" : "");
-      return DriverManager.getConnection(url, props);
+      return Extensions.connectionProvider().getConnection(url, props);
     }
   }
 
@@ -333,22 +334,20 @@ public class PhoenixUtil {
   public void executeScenarioDdl(List<Ddl> ddls, String tenantId,
     DataLoadTimeSummary dataLoadTimeSummary) throws Exception {
     if (null != ddls) {
-      Connection conn = null;
-      try {
-        for (Ddl ddl : ddls) {
-          LOGGER.info("\nExecuting DDL:" + ddl + " on tenantId:" + tenantId);
-          long startTime = EnvironmentEdgeManager.currentTimeMillis();
-          executeStatement(ddl.toString(), conn = getConnection(tenantId));
-          if (ddl.getStatement().toUpperCase().contains(ASYNC_KEYWORD)) {
-            waitForAsyncIndexToFinish(ddl.getTableName());
-          }
-          dataLoadTimeSummary.add(ddl.getTableName(), 0,
-            (int) (EnvironmentEdgeManager.currentTimeMillis() - startTime));
+      for (Ddl ddl : ddls) {
+        // Execute DDL statements configured for a global connection without binding them to the
+        // scenario tenant context.
+        String ddlTenantId = ddl.isUseGlobalConnection() ? null : tenantId;
+        LOGGER.info("\nExecuting DDL:" + ddl + " on tenantId:" + ddlTenantId);
+        long startTime = EnvironmentEdgeManager.currentTimeMillis();
+        try (Connection conn = getConnection(ddlTenantId)) {
+          executeStatement(ddl.toString(), conn);
         }
-      } finally {
-        if (null != conn) {
-          conn.close();
+        if (ddl.getStatement().toUpperCase().contains(ASYNC_KEYWORD)) {
+          waitForAsyncIndexToFinish(ddl.getTableName());
         }
+        dataLoadTimeSummary.add(ddl.getTableName(), 0,
+          (int) (EnvironmentEdgeManager.currentTimeMillis() - startTime));
       }
     }
   }
@@ -468,10 +467,30 @@ public class PhoenixUtil {
   public PreparedStatement buildStatement(RulesApplier rulesApplier, Scenario scenario,
     List<Column> columns, PreparedStatement statement, SimpleDateFormat simpleDateFormat)
     throws Exception {
+    return bindRow(rulesApplier, scenario, null, columns, statement, simpleDateFormat);
+  }
 
+  /**
+   * Binds a single row of precomputed values to the prepared statement in column order, using the
+   * same type conversion and parameter binding logic as the rule-based generation path.
+   */
+  public PreparedStatement buildStatement(List<Column> columns, List<DataValue> values,
+    PreparedStatement statement, SimpleDateFormat simpleDateFormat) throws Exception {
+    return bindRow(null, null, values, columns, statement, simpleDateFormat);
+  }
+
+  /**
+   * Binds a single row of parameters to the prepared statement, taking values from the provided
+   * list when present or generating them via the rules applier otherwise. An empty string value is
+   * bound as a SQL NULL.
+   */
+  private PreparedStatement bindRow(RulesApplier rulesApplier, Scenario scenario,
+    List<DataValue> values, List<Column> columns, PreparedStatement statement,
+    SimpleDateFormat simpleDateFormat) throws Exception {
     int count = 1;
     for (Column column : columns) {
-      DataValue dataValue = rulesApplier.getDataForRule(scenario, column);
+      DataValue dataValue =
+        values != null ? values.get(count - 1) : rulesApplier.getDataForRule(scenario, column);
       switch (column.getType()) {
         case VARCHAR:
           if (dataValue.getValue().equals("")) {
@@ -563,12 +582,47 @@ public class PhoenixUtil {
             statement.setTimestamp(count, ts);
           }
           break;
-        default:
+        case FLOAT_ARRAY:
+        case DOUBLE_ARRAY:
+          if (dataValue.getValue().equals("")) {
+            statement.setNull(count, Types.ARRAY);
+          } else {
+            statement.setArray(count,
+              createNumberArray(statement, column.getType(), dataValue.getValue().split(",")));
+          }
           break;
+        case VARBINARY_ENCODED:
+          // Decode the hexadecimal string produced by the data generator into raw bytes.
+          if (dataValue.getValue().equals("")) {
+            statement.setNull(count, Types.VARBINARY);
+          } else {
+            statement.setBytes(count, Bytes.fromHex(dataValue.getValue()));
+          }
+          break;
+        default:
+          throw new IllegalArgumentException(String.format(
+            "No JDBC binding for column %s of type %s", column.getName(), column.getType()));
       }
       count++;
     }
     return statement;
+  }
+
+  /**
+   * Constructs a JDBC FLOAT or DOUBLE array from the serialized element strings. Elements are boxed
+   * specifically as Float or Double instances because Phoenix casts each element of a FLOAT array
+   * directly to Float.
+   */
+  private static Array createNumberArray(PreparedStatement statement, DataTypeMapping type,
+    String[] tokens) throws SQLException {
+    boolean f = type == DataTypeMapping.FLOAT_ARRAY;
+    Object[] elements = f ? new Float[tokens.length] : new Double[tokens.length];
+    for (int i = 0; i < tokens.length; i++) {
+      // Cast the Float branch to Object so the ternary expression does not widen the Float value
+      // to a primitive double.
+      elements[i] = f ? (Object) Float.valueOf(tokens[i]) : Double.valueOf(tokens[i]);
+    }
+    return statement.getConnection().createArrayOf(f ? "FLOAT" : "DOUBLE", elements);
   }
 
   public String buildSql(final List<Column> columns, final String tableName) {

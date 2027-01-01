@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reads the REST API of the trace server. The trace collector runs this tool inside traceserver 0
+# through the substrate contract, and the tool prints the raw JSON of one API call.
+#
+# Three design rules govern this script:
+#   1. It launches no JVM and reads the API over the loopback interface. The Host header names the
+#      loopback address, which the Host header guard of the UI accepts in every UI mode.
+#   2. Every call has a connect bound and a total bound, so a stalled trace server gives exit 4
+#      and never holds the collector.
+#   3. It never returns the codes 124 to 127, which the substrate contract reserves. A trace server
+#      with no listener gives exit 6.
+
+TA_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=SCRIPTDIR/../lib/image.sh
+. "$TA_HOME/lib/image.sh"
+
+set -euo pipefail
+
+# The largest page of the trace list API.
+TA_PAGE=500
+
+## @description  Prints the command-line usage summary for the trace server API reader.
+## @return       Writes the usage text to stdout and exits 0.
+usage() {
+  cat <<'EOF'
+Usage: px-trace-api status
+       px-trace-api traces FROM TO [CURSOR]
+       px-trace-api slowest FROM TO LIMIT
+       px-trace-api errors FROM TO LIMIT
+       px-trace-api get ID
+       px-trace-api services|ops|servicemap FROM TO
+
+Prints the JSON answer of one call to the API of the trace server on this
+instance. FROM and TO are times in milliseconds since the epoch. traces
+gives one page of 500 traces in the order of their start, and CURSOR is the
+nextCursor of the previous page. slowest gives the LIMIT longest traces, and
+errors gives the LIMIT longest traces with an error, with LIMIT from 1 to
+500. get gives the spans of the trace with the 32 hex digit ID.
+
+Exit codes: 0 answered, 1 the trace server refused the call, 2 usage or an
+incomplete environment, 4 the trace server did not answer in time, 6 the
+trace server does not listen.
+EOF
+}
+
+## @description  Refuses a usage error with a message (text).
+## @return       Writes the message and the usage text to stderr and exits 2.
+ta_usage_error() {
+  img_error "$1"
+  usage >&2
+  exit "$IMG_EXIT_USAGE"
+}
+
+## @description  Checks that a value (name, value) is a time in milliseconds since the epoch.
+## @return       Returns 0, or exits 2 when the value is not a whole number.
+ta_time() {
+  [[ $2 =~ $IMG_RE_INT ]] || ta_usage_error "$1 '$2' is not a time in milliseconds"
+}
+
+## @description  Checks that a value is a list size from 1 to 500.
+## @return       Returns 0, or exits 2 when the value is outside that range.
+ta_limit() {
+  if ! [[ $1 =~ $IMG_RE_INT ]] || [ "$((10#$1))" -lt 1 ] || [ "$((10#$1))" -gt "$TA_PAGE" ]; then
+    ta_usage_error "LIMIT '$1' is not a whole number from 1 to $TA_PAGE"
+  fi
+}
+
+# Maps the curl status to the status vocabulary of the harness. Exit 7 means that no process
+# listens on the port, and exit 28 means that the bound of the call expired.
+## @description  Gets one API path (path, total bound in seconds) and prints the answer.
+## @return       Exits 0 on an answer, 1 on a refusal, 4 on a timeout, or 6 with no listener.
+ta_get() {
+  local port status=0
+  port="$(img_port traceserver http)" || exit "$IMG_EXIT_USAGE"
+  curl -fsS --noproxy '*' --connect-timeout 5 --max-time "$2" -H 'Host: 127.0.0.1' \
+    "http://127.0.0.1:$port$1" || status=$?
+  case "$status" in
+  0) exit 0 ;;
+  7)
+    img_error "the trace server does not listen on 127.0.0.1:$port"
+    exit "$IMG_EXIT_NO_OBJECT"
+    ;;
+  28)
+    img_error "the trace server did not answer $1 in $2 s"
+    exit "$IMG_EXIT_TIMEOUT"
+    ;;
+  *)
+    img_error "the trace server refused $1 (curl exit $status)"
+    exit "$IMG_EXIT_FAIL"
+    ;;
+  esac
+}
+
+TA_COMMAND=${1:-}
+[ "$#" -eq 0 ] || shift
+case "$TA_COMMAND" in
+-h | --help)
+  usage
+  exit 0
+  ;;
+status)
+  [ "$#" -eq 0 ] || ta_usage_error "status takes no argument"
+  ta_get /api/status 10
+  ;;
+traces)
+  [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || ta_usage_error "traces takes FROM TO and an optional CURSOR"
+  ta_time FROM "$1"
+  ta_time TO "$2"
+  TA_PATH="/api/traces?from=$1&to=$2&sort=start&limit=$TA_PAGE"
+  if [ -n "${3:-}" ]; then
+    [[ $3 =~ ^[0-9]+\.[0-9a-f]{32}$ ]] || ta_usage_error "CURSOR '$3' is not a trace list cursor"
+    TA_PATH="$TA_PATH&cursor=$3"
+  fi
+  ta_get "$TA_PATH" 30
+  ;;
+slowest | errors)
+  [ "$#" -eq 3 ] || ta_usage_error "$TA_COMMAND takes FROM TO LIMIT"
+  ta_time FROM "$1"
+  ta_time TO "$2"
+  ta_limit "$3"
+  TA_PATH="/api/traces?from=$1&to=$2"
+  if [ "$TA_COMMAND" = errors ]; then
+    TA_PATH="$TA_PATH&error=true"
+  fi
+  ta_get "$TA_PATH&sort=duration&limit=$((10#$3))" 30
+  ;;
+get)
+  [ "$#" -eq 1 ] || ta_usage_error "get takes one trace ID"
+  [[ $1 =~ ^[0-9a-f]{32}$ ]] || ta_usage_error "ID '$1' is not 32 lower case hex digits"
+  ta_get "/api/traces/$1" 60
+  ;;
+services | ops | servicemap)
+  [ "$#" -eq 2 ] || ta_usage_error "$TA_COMMAND takes FROM TO"
+  ta_time FROM "$1"
+  ta_time TO "$2"
+  ta_get "/api/$TA_COMMAND?from=$1&to=$2" 30
+  ;;
+'') ta_usage_error "name a command" ;;
+*) ta_usage_error "unknown command: $TA_COMMAND" ;;
+esac
