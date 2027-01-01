@@ -70,6 +70,10 @@ public class DistinctPrefixFilter extends FilterBase implements Writable {
     this.offset = offset;
   }
 
+  public int getPrefixLength() {
+    return prefixLength;
+  }
+
   // This is used when the DistinctPrefixFilter is present on a scan on an uncovered index
   public void reinitialize() {
     lastKey.set(ByteUtil.EMPTY_BYTE_ARRAY, -1, -1);
