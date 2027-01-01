@@ -72,13 +72,14 @@ public class SchemaReader {
 
   public String resourceToString(final Path file) throws Exception {
     String fName = PherfConstants.RESOURCE_DATAMODEL + "/" + file.getFileName().toString();
-    BufferedReader br =
-      new BufferedReader(new InputStreamReader(this.getClass().getResourceAsStream(fName)));
     StringBuffer sb = new StringBuffer();
 
-    String line;
-    while ((line = br.readLine()) != null) {
-      sb.append(line);
+    try (BufferedReader br =
+      new BufferedReader(new InputStreamReader(this.getClass().getResourceAsStream(fName)))) {
+      String line;
+      while ((line = br.readLine()) != null) {
+        sb.append(line);
+      }
     }
 
     return sb.toString();
@@ -97,3 +98,4 @@ public class SchemaReader {
     }
   }
 }
+

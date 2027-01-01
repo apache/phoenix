@@ -206,11 +206,12 @@ public class SchemaSynthesisProcessor implements SchemaProcessor {
   private List<String> getQueriesFromFile(String ddlFile) throws IOException {
     StringBuilder sb = new StringBuilder();
     File file = new File(ddlFile);
-    BufferedReader br =
-      new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8));
-    String st;
-    while ((st = br.readLine()) != null) {
-      sb.append(st).append("\n");
+    try (BufferedReader br =
+      new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+      String st;
+      while ((st = br.readLine()) != null) {
+        sb.append(st).append("\n");
+      }
     }
     String trimmedQuery = sb.toString().trim();
     if (trimmedQuery.contains("/*") && trimmedQuery.contains("*/")) {
@@ -231,3 +232,4 @@ public class SchemaSynthesisProcessor implements SchemaProcessor {
     return output;
   }
 }
+

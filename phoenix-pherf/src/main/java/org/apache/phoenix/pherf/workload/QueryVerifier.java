@@ -111,12 +111,10 @@ public class QueryVerifier {
   private static List<String> fileToLines(String filename) {
     List<String> lines = new LinkedList<String>();
     String line = "";
-    try {
-      BufferedReader in = new BufferedReader(new FileReader(filename));
+    try (BufferedReader in = new BufferedReader(new FileReader(filename))) {
       while ((line = in.readLine()) != null) {
         lines.add(line);
       }
-      in.close();
     } catch (IOException e) {
       e.printStackTrace();
     }
@@ -148,3 +146,4 @@ public class QueryVerifier {
     }
   }
 }
+
