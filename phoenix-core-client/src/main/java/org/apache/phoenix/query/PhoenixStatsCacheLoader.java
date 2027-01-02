@@ -22,11 +22,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.phoenix.job.ThreadGroupSafeThreadFactory;
 import org.apache.phoenix.schema.stats.GuidePostsInfo;
 import org.apache.phoenix.schema.stats.GuidePostsKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.phoenix.thirdparty.com.google.common.annotations.VisibleForTesting;
 import org.apache.phoenix.thirdparty.com.google.common.cache.CacheLoader;
 import org.apache.phoenix.thirdparty.com.google.common.util.concurrent.Futures;
 import org.apache.phoenix.thirdparty.com.google.common.util.concurrent.ListenableFuture;
@@ -53,11 +55,17 @@ public class PhoenixStatsCacheLoader extends CacheLoader<GuidePostsKey, GuidePos
             config.getInt(QueryServices.STATS_CACHE_THREAD_POOL_SIZE,
               QueryServicesOptions.DEFAULT_STATS_CACHE_THREAD_POOL_SIZE);
           final ThreadFactory threadFactory = new ThreadFactoryBuilder().setDaemon(true)
-            .setNameFormat("PHOENIX-STATS-CACHE-LOADER-thread-%s").build();
+            .setNameFormat("PHOENIX-STATS-CACHE-LOADER-thread-%s")
+            .setThreadFactory(new ThreadGroupSafeThreadFactory()).build();
           executor = Executors.newFixedThreadPool(statsCacheThreadPoolSize, threadFactory);
         }
       }
     }
+  }
+
+  @VisibleForTesting
+  static synchronized void resetExecutor() {
+    executor = null;
   }
 
   @Override
