@@ -18,7 +18,10 @@
 package org.apache.phoenix.query;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 
 import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
@@ -26,6 +29,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.io.ImmutableBytesWritable;
 import org.apache.phoenix.schema.stats.GuidePostsInfo;
@@ -36,6 +40,7 @@ import org.junit.Test;
 import org.apache.phoenix.thirdparty.com.google.common.cache.CacheBuilder;
 import org.apache.phoenix.thirdparty.com.google.common.cache.LoadingCache;
 import org.apache.phoenix.thirdparty.com.google.common.cache.Weigher;
+import org.apache.phoenix.thirdparty.com.google.common.util.concurrent.ListenableFuture;
 
 /**
  * Test class around the PhoenixStatsCacheLoader.
@@ -146,7 +151,7 @@ public class PhoenixStatsCacheLoaderTest {
       guidePostsInfo = getStats(cache, guidePostsKey);
       // Refresh has been triggered for its first time, but still could get the old value
       assertTrue(guidePostsInfo.getMaxLength() >= 1);
-      firstTimeRefreshedSignal.await();
+      assertTrue("First refresh did not run", firstTimeRefreshedSignal.await(30, TimeUnit.SECONDS));
 
       sleep(150);
       guidePostsInfo = getStats(cache, guidePostsKey);
@@ -154,9 +159,48 @@ public class PhoenixStatsCacheLoaderTest {
       // Refresh has completed
       // and the cache entry has been updated for sure.
       assertTrue(guidePostsInfo.getMaxLength() >= 2);
-      secondTimeRefreshedSignal.await();
+      assertTrue("Second refresh did not run",
+        secondTimeRefreshedSignal.await(30, TimeUnit.SECONDS));
     } catch (InterruptedException e) {
       assertFalse(true);
+    }
+  }
+
+  @Test
+  public void testReloadSurvivesDestroyedCreatorThreadGroup() throws Exception {
+    Configuration config = HBaseFactoryProvider.getConfigurationFactory().getConfiguration();
+    CountDownLatch refreshed = new CountDownLatch(1);
+    TestStatsLoaderImpl statsLoader = new TestStatsLoaderImpl(refreshed, new CountDownLatch(1));
+    GuidePostsKey key = new GuidePostsKey(new byte[4], new byte[4]);
+
+    ThreadGroup creatorGroup = new ThreadGroup("PhoenixStatsCacheLoaderTest-creator");
+    AtomicReference<PhoenixStatsCacheLoader> loader = new AtomicReference<>();
+    AtomicReference<Throwable> creatorError = new AtomicReference<>();
+    try {
+      // The first loader in a JVM creates the shared pool, on whichever thread builds it.
+      PhoenixStatsCacheLoader.resetExecutor();
+      Thread creator = new Thread(creatorGroup, () -> {
+        try {
+          loader.set(new PhoenixStatsCacheLoader(statsLoader, config));
+        } catch (Throwable t) {
+          creatorError.set(t);
+        }
+      }, "PhoenixStatsCacheLoaderTest-creator");
+      creator.start();
+      creator.join();
+      assertNull(creatorError.get());
+      creatorGroup.destroy();
+      // ThreadGroup.destroy() is a no-op on JDK 19+, so the problem cannot occur there.
+      assumeTrue(creatorGroup.isDestroyed());
+
+      ListenableFuture<GuidePostsInfo> future =
+        loader.get().reload(key, GuidePostsInfo.NO_GUIDEPOST);
+      assertNotNull(future.get(30, TimeUnit.SECONDS));
+      assertTrue(refreshed.await(30, TimeUnit.SECONDS));
+    } finally {
+      // Leave a healthy pool behind for the other tests sharing this JVM.
+      PhoenixStatsCacheLoader.resetExecutor();
+      new PhoenixStatsCacheLoader(statsLoader, config);
     }
   }
 }
